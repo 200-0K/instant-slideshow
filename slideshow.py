@@ -154,17 +154,10 @@ _EXIF_TRANSPOSE = {
 _AXIS_SWAPS = frozenset({Image.Transpose.TRANSPOSE, Image.Transpose.TRANSVERSE,
                          Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270})
 
-# How long a slide may be decoding before the centred "Loading..." indicator
-# appears.  Short enough to catch a slow photo, long enough that quick ones
-# don't flash a spinner.
-_LOADER_DELAY_MS = 120
-
 # How often the resume position is checkpointed to disk while running, so a
 # crash or power loss costs at most this much progress.  Writes are skipped
 # when the position hasn't moved, so this is cheap on a paused slideshow.
 _CHECKPOINT_MS = 15000
-
-_FONT_PATH = os.path.join(core.SCRIPT_DIR, 'fonts', 'Noto_Sans', 'NotoSans-Regular.ttf')
 
 
 class SlideshowError(Exception):
@@ -172,9 +165,9 @@ class SlideshowError(Exception):
 
 
 def load_local_font(size):
-    if os.path.exists(_FONT_PATH):
+    if os.path.exists(core.FONT_PATH):
         try:
-            return pygame.font.Font(_FONT_PATH, size)
+            return pygame.font.Font(core.FONT_PATH, size)
         except (OSError, pygame.error) as e:
             print(f"Failed to load local font: {e}")
     return None
@@ -1530,7 +1523,7 @@ class InstantSlideshow:
         # been decoding longer than the flicker threshold.
         show_loader = (awaiting_first
                        and pygame.time.get_ticks() - job.start_ticks
-                       >= _LOADER_DELAY_MS)
+                       >= core.LOADER_DELAY_MS)
         decoding = bool(job and not job.done)
         playing_gif = self.is_gif and len(self.scaled_gif_frames) > 1
         animating = show_loader or decoding or playing_gif
@@ -2062,7 +2055,7 @@ class FilePicker:
                 if is_hover:
                     pygame.draw.rect(self.surface, self.ROW_HOVER, row, border_radius=4)
 
-                filename = os.path.basename(entry['path']) or entry['path']
+                filename = core.row_name(entry)
                 color = self.TEXT if self._existence[ri] else self.TEXT_MISSING
                 text_max_w = row.width - 62
                 filename_r = self.font.render(self._truncate(filename, text_max_w, self.font), True, color)
@@ -2102,16 +2095,9 @@ class FilePicker:
         pygame.draw.line(self.surface, self.BORDER, (0, self.path_bar_y), (self.width, self.path_bar_y))
         lines = []
         if self.hover_row >= 0:
-            entry = self.recents[self.hover_row]
-            path = entry['path']
-            if not self._existence[self.hover_row]:
-                path += "  (missing — click to remove)"
-            lines.append(path)
-            if entry['last_used']:
-                lines.append(f"last used: {entry['last_used']} | saved: {entry['duration']}s {entry['sort']}")
+            lines = core.row_details(self.recents[self.hover_row], self._existence[self.hover_row])
         elif cont_hover:
-            name = os.path.basename(cont_entry['path']) or cont_entry['path']
-            lines.append(f"Resume where you left off: {name}")
+            lines.append(f"Resume where you left off: {core.row_name(cont_entry)}")
         else:
             lines.append("Click a recent list to resume, or click the restart icon "
                          "to start fresh. Browse uses the settings below.")

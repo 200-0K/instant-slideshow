@@ -1,3 +1,4 @@
+import gzip
 import http.client
 import io
 import json
@@ -97,10 +98,25 @@ def test_ui_is_public_and_sets_cookie_only_for_the_right_token(client):
     assert "font-src 'self'" in resp.getheader('Content-Security-Policy')
 
 
-def test_font_is_public_and_cacheable(client):
+def test_font_is_public_cacheable_and_compressed(client):
     resp, body = client.request('GET', W.FONT_URL, token=None)
     assert resp.status == 200 and resp.getheader('Content-Type') == 'font/ttf'
     assert body[:4] == b'\x00\x01\x00\x00' and 'max-age' in resp.getheader('Cache-Control')
+    resp, zipped = client.request('GET', W.FONT_URL, token=None, headers={'Accept-Encoding': 'gzip'})
+    assert resp.getheader('Content-Encoding') == 'gzip' and gzip.decompress(zipped) == body
+    assert len(zipped) < len(body) * 0.6
+    resp, _ = client.request('GET', W.FONT_URL, token=None,
+                             headers={'If-None-Match': resp.getheader('ETag')})
+    assert resp.status == 304
+
+
+def test_page_gets_the_shared_limits(client):
+    _, body = client.request('GET', '/')
+    tag = b'<script id="config" type="application/json">'
+    start = body.index(tag) + len(tag)
+    config = json.loads(body[start:body.index(b'</script>', start)])
+    assert config == {'default_duration': core.DEFAULT_DURATION, 'max_duration': core.MAX_DURATION,
+                      'loader_delay_ms': core.LOADER_DELAY_MS}
 
 
 def test_unknown_paths_404(client):
@@ -115,7 +131,8 @@ def test_recents_listing(client, slideshow):
     status, data = client.json('GET', '/api/recents')
     item = data['items'][0]
     assert status == 200 and item['id'] == slideshow['id'] and item['exists']
-    assert item['meta'].startswith('not started') and item['last_used'] == ''
+    assert item['meta'].startswith('not started')
+    assert item['details'] == [slideshow['list']]           # never used: no settings line
     assert item['name'] == os.path.basename(slideshow['list'])
 
 
@@ -213,8 +230,7 @@ def test_item_reports_how_long_an_animation_holds_its_slide(client, make_image, 
     lp = make_list([gif, make_image('still.jpg')])
     core.save_recents([core.clean_entry({'path': lp, 'sort': 'file'})])
     ss = {'id': W.encode_id(lp)}
-    holds = [client.json('GET', f"/api/item?{urllib.parse.urlencode({'id': ss['id'], 'sort': 'file', 'i': i})}")[1]['hold_ms']
-             for i in range(2)]
+    holds = [client.json('GET', f'/api/item?{q(ss, sort="file", i=i)}')[1]['hold_ms'] for i in range(2)]
     assert holds == [3000, 0]
 
 

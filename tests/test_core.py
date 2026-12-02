@@ -266,29 +266,32 @@ def _pillow_animation_ms(path):
     ('a.webp', [16, 33, 100, 250, 40, 40, 40]),
     ('a.png', [16, 33, 100, 250, 40, 40, 40]),
 ])
-def test_animation_ms_matches_pillow(tmp_path, name, delays):
-    from PIL import Image
-    frames = [Image.new('RGB', (30, 20), (i * 35, 20, 90)) for i in range(7)]
-    path = str(tmp_path / name)
-    frames[0].save(path, save_all=True, append_images=frames[1:], duration=delays, loop=0)
+def test_animation_ms_matches_pillow(make_image, name, delays):
+    path = make_image(name, (30, 20), frames=7, duration=delays)
     assert core.animation_ms(path) == _pillow_animation_ms(path) > 0
 
 
-def test_animation_ms_for_stills_and_damaged_files(tmp_path):
-    from PIL import Image
-    still = tmp_path / 's.png'
-    Image.new('RGB', (8, 8)).save(still)
-    assert core.animation_ms(str(still)) == 0
+def test_animation_ms_for_stills_and_damaged_files(make_image, tmp_path):
+    assert core.animation_ms(make_image('s.png', (8, 8))) == 0
     assert core.animation_ms(str(tmp_path / 'missing.gif')) == 0
     junk = tmp_path / 'junk.gif'
     junk.write_bytes(b'GIF89a' + b'\xff' * 3)
     assert core.animation_ms(str(junk)) == 0
-    frames = [Image.new('RGB', (40, 40), (i * 20, 0, 0)) for i in range(10)]
-    gif = tmp_path / 'g.gif'
-    frames[0].save(gif, save_all=True, append_images=frames[1:], duration=100, loop=0)
-    data = gif.read_bytes()
-    gif.write_bytes(data[: len(data) * 2 // 3])
-    assert 0 < core.animation_ms(str(gif)) < 1000      # frames before the damage
+    gif = make_image('g.gif', (40, 40), frames=10, duration=100)
+    with open(gif, 'rb') as f:
+        data = f.read()
+    with open(gif, 'wb') as f:
+        f.write(data[: len(data) * 2 // 3])
+    assert 0 < core.animation_ms(gif) < 1000            # frames before the damage
+
+
+def test_row_text(tmp_path):
+    entry = core.clean_entry({'path': str(tmp_path / 'trip.txt'), 'duration': 5, 'sort': 'name',
+                              'last_used': '2026-01-02T03:04:05'})
+    assert core.row_name(entry) == 'trip.txt'
+    assert core.row_details(entry, True) == [entry['path'], 'last used: 2026-01-02T03:04:05 | saved: 5s name']
+    never_used = core.clean_entry({'path': '/x/a.txt'})
+    assert core.row_details(never_used, False) == ['/x/a.txt  (missing \u2014 click to remove)']
 
 
 def test_order_paths():

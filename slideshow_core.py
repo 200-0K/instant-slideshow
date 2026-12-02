@@ -40,6 +40,8 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 # and every function below resolves it at call time.
 RECENTS_FILE = os.path.join(SCRIPT_DIR, 'recents.json')
 LEGACY_STATE_FILE = os.path.join(SCRIPT_DIR, 'last_selected_list.txt')
+# The bundled font: the desktop draws with it and the web page loads it.
+FONT_PATH = os.path.join(SCRIPT_DIR, 'fonts', 'Noto_Sans', 'NotoSans-Regular.ttf')
 MAX_RECENTS = 50
 
 SORT_ORDERS = ('random', 'name', 'file')
@@ -50,6 +52,11 @@ DEFAULT_SORT = 'random'
 DEFAULT_DURATION = 30
 MIN_DURATION = 0.1
 MAX_DURATION = 3600
+
+# How long a slide may be decoding before the centred "Loading..." indicator
+# appears.  Short enough to catch a slow photo, long enough that quick ones
+# don't flash a spinner.
+LOADER_DELAY_MS = 120
 
 VALID_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif',
                     '.webp', '.pcx', '.tga')
@@ -422,6 +429,19 @@ def progress_percent(entry):
     return int(round((entry['last_index'] or 0) / total * 100))
 
 
+def row_name(entry):
+    """A recents row's title: the list file's name."""
+    return os.path.basename(entry['path']) or entry['path']
+
+
+def row_details(entry, exists):
+    """The hover lines for a recents row: where the list is, and its settings."""
+    lines = [entry['path'] + ('' if exists else '  (missing \u2014 click to remove)')]
+    if entry['last_used']:
+        lines.append(f"last used: {entry['last_used']} | saved: {entry['duration']}s {entry['sort']}")
+    return lines
+
+
 def row_meta(entry):
     """The one-line summary shown under a recents row on both front ends.
 
@@ -568,13 +588,14 @@ def animation_ms(path):
     try:
         with open(path, 'rb') as f:
             head = f.read(12)
-            if head[:6] in (b'GIF87a', b'GIF89a'):
-                is_gif = True
-                delays = _gif_delays(head + f.read())
+            is_gif = head[:6] in (b'GIF87a', b'GIF89a')
+            if is_gif:
+                f.seek(0)
+                delays = _gif_delays(f.read())
             elif head[:4] == b'RIFF' and head[8:12] == b'WEBP':
-                is_gif, delays = False, _webp_delays(f)
+                delays = _webp_delays(f)
             elif head[:8] == b'\x89PNG\r\n\x1a\n':
-                is_gif, delays = False, _apng_delays(f)
+                delays = _apng_delays(f)
             else:
                 return 0
     except OSError:

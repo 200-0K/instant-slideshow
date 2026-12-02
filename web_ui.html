@@ -80,8 +80,15 @@
     border-radius: 4px;
   }
   #continueBtn:disabled { color: var(--missing); cursor: default; }
+  /* Outside both views, so errors raised in the viewer are seen too. */
   .banner {
-    margin: 6px 8px 0;
+    position: fixed;
+    z-index: 30;
+    left: 0;
+    right: 0;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 56px);
+    width: min(496px, calc(100% - 24px));
+    margin: 0 auto;
     padding: 6px 10px;
     background: var(--panel);
     border: 1px solid var(--border);
@@ -90,13 +97,6 @@
     font-size: 12px;
     overflow-wrap: anywhere;
     cursor: pointer;
-  }
-  body.viewer-open .banner {
-    position: fixed;
-    bottom: calc(env(safe-area-inset-bottom, 0px) + 12px);
-    left: 12px;
-    right: 12px;
-    z-index: 30;
   }
   #rows {
     flex: 1;
@@ -170,14 +170,6 @@
     object-fit: contain;
     -webkit-user-drag: none;
   }
-  .center-text {
-    position: absolute;
-    inset: 0;
-    display: grid;
-    place-items: center;
-    color: #fff;
-    font-size: 16px;
-  }
   .overlay {
     position: absolute;
     inset: 0;
@@ -190,6 +182,7 @@
     font-size: 16px;
   }
   .busy { background: rgba(0, 0, 0, 0.55); color: #fff; }
+  .plain { background: none; color: #fff; }
   .spinner {
     width: 47px;
     height: 47px;
@@ -295,7 +288,6 @@
       Continue
     </button>
   </header>
-  <div id="banner" class="banner" hidden></div>
   <ul id="rows"></ul>
   <footer class="p-path" id="pathBar"></footer>
 </div>
@@ -303,7 +295,7 @@
 <section id="viewer" hidden aria-label="Slideshow">
   <div id="stage">
     <img id="slideImg" alt="" draggable="false">
-    <div id="noImage" class="center-text" hidden>Could not load image</div>
+    <div id="noImage" class="overlay plain" hidden>Could not load image</div>
     <div id="loader" class="overlay" hidden><div class="spinner"></div><div>Loading...</div></div>
     <div id="busy" class="overlay busy" hidden>Deleting...</div>
   </div>
@@ -339,7 +331,9 @@
   </header>
 </section>
 
+<div id="banner" class="banner" hidden></div>
 <div id="tip" hidden></div>
+<script id="config" type="application/json">{}</script>
 
 <template id="rowTemplate">
   <li class="row">
@@ -370,9 +364,9 @@
     trashBtn: $('trashBtn'), mediaBtn: $('mediaBtn'), tip: $('tip'),
   };
 
-  // The desktop's timings (slideshow.py / slideshow_core.py).
-  const LOADER_DELAY_MS = 120;
-  const MAX_DURATION_S = 3600;
+  // Limits shared with the desktop app, filled in by the server from
+  // slideshow_core: default_duration, max_duration, loader_delay_ms.
+  const CONFIG = JSON.parse($('config').textContent);
   const touchOnly = matchMedia('(hover: none)').matches;
 
   // ---------- helpers ----------
@@ -402,23 +396,30 @@
     return data;
   }
 
-  const post = (url, body) => getJSON(url, {
+  const post = (url, body, options) => getJSON(url, Object.assign({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  });
+  }, options));
 
-  // Tooltips follow the mouse, as on the desktop (none for touch).
+  // Tooltips follow the mouse, as on the desktop (none for touch).  The tip
+  // is measured once per target, not on every move.
+  let tipFor = null, tipW = 0, tipH = 0;
+  function hideTip() { els.tip.hidden = true; tipFor = null; }
   document.addEventListener('pointermove', (e) => {
     const target = e.pointerType === 'mouse' && e.target.closest && e.target.closest('[data-tip]');
-    if (!target || target.disabled) { els.tip.hidden = true; return; }
-    els.tip.textContent = target.dataset.tip;
-    els.tip.hidden = false;
-    const w = els.tip.offsetWidth, h = els.tip.offsetHeight;
-    els.tip.style.left = Math.min(e.clientX + 12, innerWidth - 4 - w) + 'px';
-    els.tip.style.top = Math.min(e.clientY + 12, innerHeight - 4 - h) + 'px';
+    if (!target || target.disabled) { hideTip(); return; }
+    if (target !== tipFor) {
+      tipFor = target;
+      els.tip.textContent = target.dataset.tip;
+      els.tip.hidden = false;
+      tipW = els.tip.offsetWidth;
+      tipH = els.tip.offsetHeight;
+    }
+    els.tip.style.left = Math.min(e.clientX + 12, innerWidth - 4 - tipW) + 'px';
+    els.tip.style.top = Math.min(e.clientY + 12, innerHeight - 4 - tipH) + 'px';
   });
-  document.documentElement.addEventListener('mouseleave', () => { els.tip.hidden = true; });
+  document.documentElement.addEventListener('mouseleave', hideTip);
 
   // ---------- picker ----------
 
@@ -455,10 +456,7 @@
       row.querySelector('.row-main').onclick = () => (item.exists ? openViewer(item) : removeRecent(item));
       row.querySelector('.restart').onclick = () => (item.exists ? restartRecent(item) : removeRecent(item));
       row.querySelector('.remove').onclick = () => removeRecent(item);
-      row.onmouseenter = () => setPathBar([
-        item.path + (item.exists ? '' : '  (missing — click to remove)'),
-        'last used: ' + item.last_used + ' | saved: ' + item.duration + 's ' + item.sort,
-      ]);
+      row.onmouseenter = () => setPathBar(item.details);
       els.rows.appendChild(row);
     }
   }
@@ -509,7 +507,6 @@
   };
   const preloaded = new Set();
   let viewerOpen = false;
-  let pushed = false;
   let raf = null;
 
   const wrap = (i) => ((i % state.total) + state.total) % state.total;
@@ -541,7 +538,7 @@
     if (!total) return false;
     state.total = total;
     state.version = version || '';
-    show(i, { save: save });
+    show(i, save);
     return true;
   }
 
@@ -571,14 +568,12 @@
       }
       state.id = data.id;
       state.sort = data.sort;
-      state.durationMs = Math.round((data.duration || 30) * 1000);
+      state.durationMs = Math.round((data.duration || CONFIG.default_duration) * 1000);
       state.paused = false;
       viewerOpen = true;
       els.picker.hidden = true;
       els.viewer.hidden = false;
-      document.body.classList.add('viewer-open');
       history.pushState({ viewer: true }, '');
-      pushed = true;
       renderDuration();
       applyPlaylist(data.total, data.version, data.index, false);
       state.lastTick = performance.now();
@@ -598,23 +593,17 @@
     els.viewer.hidden = true;
     els.picker.hidden = false;
     els.slideImg.removeAttribute('src');
-    els.tip.hidden = true;
-    document.body.classList.remove('viewer-open');
+    hideTip();
     // Refresh once the position has been written back, so the row's
     // "stopped at" line is already up to date.
     Promise.resolve(saved).then(loadRecents, loadRecents);
   }
 
-  function leaveViewer() {
-    if (pushed) history.back(); else closeViewer();
-  }
+  // Opening the viewer pushed a history entry, so leaving it is "back" -
+  // the phone's back gesture and the home button do the same thing.
+  window.addEventListener('popstate', () => { if (viewerOpen) closeViewer(); });
 
-  window.addEventListener('popstate', () => {
-    if (viewerOpen) { pushed = false; closeViewer(); }
-  });
-
-  function show(i, opts) {
-    opts = opts || {};
+  function show(i, save = true) {
     state.index = wrap(i);
     state.elapsed = 0;
     renderCaption();
@@ -622,7 +611,7 @@
     loadImage(state.index);
     preload(state.index + 1);
     preload(state.index - 1);
-    if (opts.save !== false) scheduleSessionSave();
+    if (save) scheduleSessionSave();
   }
 
   // The desktop keeps the previous slide on screen until the next one has
@@ -635,7 +624,7 @@
     const im = new Image();
     state.ready = false;
     clearTimeout(loaderTimer);
-    loaderTimer = setTimeout(() => { if (seq === loadSeq) els.loader.hidden = false; }, LOADER_DELAY_MS);
+    loaderTimer = setTimeout(() => { if (seq === loadSeq) els.loader.hidden = false; }, CONFIG.loader_delay_ms);
     const settle = (ok) => {
       if (seq !== loadSeq) return;
       clearTimeout(loaderTimer);
@@ -673,7 +662,10 @@
       if (state.id !== id || state.version !== version) return;
       state.items.set(i, data);
       if (viewerOpen && state.index === i) renderCaption();
-    } catch (e) { /* the caption is optional */ }
+    } catch (e) {
+      // Optional: without it the caption lacks the path and an animation
+      // gets the plain slide duration instead of its full loop (hold_ms).
+    }
   }
 
   // -- timer --
@@ -707,7 +699,7 @@
   function stepDuration(steps) {
     const s = state.durationMs / 1000;
     const floor = Math.min(s, 1);
-    state.durationMs = Math.round(Math.max(floor, Math.min(MAX_DURATION_S, s + steps)) * 1000);
+    state.durationMs = Math.round(Math.max(floor, Math.min(CONFIG.max_duration, s + steps)) * 1000);
     renderDuration();
     scheduleSessionSave();
   }
@@ -747,7 +739,7 @@
 
   els.minusBtn.addEventListener('click', () => stepDuration(-1));
   els.plusBtn.addEventListener('click', () => stepDuration(1));
-  els.backBtn.addEventListener('click', leaveViewer);
+  els.backBtn.addEventListener('click', () => history.back());
   // Acts on the slide that was showing when the button went down.
   els.trashBtn.addEventListener('click', () => {
     deleteSlide(pendingDelete >= 0 ? pendingDelete : state.index);
@@ -835,14 +827,10 @@
     const key = [state.id, state.sort, state.version, state.index, duration].join('|');
     if (key === lastSent) return null;
     lastSent = key;
-    return fetch(withK('/api/session'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      // No version: a position save is index-based and is kept even if the
-      // mapping just moved on (the server would otherwise refuse it).
-      body: JSON.stringify({ id: state.id, sort: state.sort, i: state.index, duration }),
-      keepalive: !!keepalive,
-    }).catch(() => {});
+    // No version: a position save is index-based and is kept even if the
+    // mapping just moved on (the server would otherwise refuse it).
+    return post('/api/session', { id: state.id, sort: state.sort, i: state.index, duration },
+                { keepalive: !!keepalive }).catch(() => {});
   }
 
   window.addEventListener('pagehide', () => flushSession(true));

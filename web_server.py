@@ -22,8 +22,8 @@ Design notes:
 import argparse
 import base64
 import functools
+import gzip
 import io
-import random
 import json
 import os
 import re
@@ -34,6 +34,7 @@ import sys
 import threading
 import traceback
 import urllib.parse
+import zlib
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -56,7 +57,8 @@ TOKEN_FILE = os.path.join(SCRIPT_DIR, 'web_token.txt')
 UI_FILE = os.path.join(SCRIPT_DIR, 'web_ui.html')
 # The desktop app's own font, so the page renders text the same way.
 FONT_URL = '/fonts/NotoSans-Regular.ttf'
-FONT_FILE = os.path.join(SCRIPT_DIR, 'fonts', 'Noto_Sans', 'NotoSans-Regular.ttf')
+# Where web_ui.html receives the limits it shares with the desktop app.
+_CONFIG_SLOT = b'<script id="config" type="application/json">{}</script>'
 
 # Formats every browser renders natively; anything else gets transcoded to
 # PNG on the way out so the web playlist matches the desktop one exactly.
@@ -173,6 +175,17 @@ def locate_media(raw, list_path):
     if os.path.exists(sibling):
         return sibling
     return cwd_candidate
+
+
+@functools.lru_cache(maxsize=1)
+def _font_bytes():
+    """(ttf, gzipped ttf, etag), read once: the file never changes at runtime.
+
+    gzip halves the 614 KB download; there is no WOFF2 encoder in the stdlib.
+    """
+    with open(core.FONT_PATH, 'rb') as f:
+        data = f.read()
+    return data, gzip.compress(data, 9), f'"{len(data):x}-{zlib.crc32(data):08x}"'
 
 
 @functools.lru_cache(maxsize=512)
@@ -532,6 +545,13 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         except OSError as e:
             print(f"{Fore.RED}Cannot read {UI_FILE}: {e}")
             raise ApiError(500, 'web_ui.html is missing next to web_server.py') from None
+        # The limits the page shares with the desktop app, from the one place
+        # they are defined, so the two can't drift apart.
+        body = body.replace(_CONFIG_SLOT, _CONFIG_SLOT.replace(b'{}', json.dumps({
+            'default_duration': core.DEFAULT_DURATION,
+            'max_duration': core.MAX_DURATION,
+            'loader_delay_ms': core.LOADER_DELAY_MS,
+        }).encode()))
         extra = {'Content-Security-Policy': (
             "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; font-src 'self'; "
             "script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; "
@@ -546,23 +566,32 @@ class SlideshowHandler(BaseHTTPRequestHandler):
     def _serve_font(self):
         """The bundled Noto Sans; public like the page itself (an OFL font)."""
         try:
-            with open(FONT_FILE, 'rb') as f:
-                body = f.read()
+            data, gzipped, etag = _font_bytes()
         except OSError:
             raise ApiError(404, 'font not found') from None
-        self._send(200, body, 'font/ttf', cache='public, max-age=604800')
+        if self.headers.get('If-None-Match') == etag:
+            self._send_not_modified(etag)
+            return
+        headers = {'ETag': etag, 'Vary': 'Accept-Encoding'}
+        if 'gzip' in (self.headers.get('Accept-Encoding') or ''):
+            data = gzipped
+            headers['Content-Encoding'] = 'gzip'
+        self._send(200, data, 'font/ttf', cache='public, max-age=604800',
+                   extra_headers=headers)
 
     def _api_recents(self):
-        self._send_json(200, {'items': [{
-            'id': encode_id(entry['path']),
-            'name': os.path.basename(entry['path']) or entry['path'],
-            'path': entry['path'],
-            'sort': entry['sort'],
-            'duration': entry['duration'],
-            'last_used': entry['last_used'],
-            'meta': core.row_meta(entry),
-            'exists': os.path.exists(entry['path']),
-        } for entry in core.load_recents()]})
+        items = []
+        for entry in core.load_recents():
+            exists = os.path.exists(entry['path'])
+            items.append({
+                'id': encode_id(entry['path']),
+                'name': core.row_name(entry),
+                'sort': entry['sort'],
+                'meta': core.row_meta(entry),
+                'details': core.row_details(entry, exists),
+                'exists': exists,
+            })
+        self._send_json(200, {'items': items})
 
     def _api_playlist(self, params):
         entry, pl = self._resolve_params(params)
@@ -706,12 +735,11 @@ class SlideshowHandler(BaseHTTPRequestHandler):
     def _api_restart(self, data):
         """Start a session over, like the picker's restart icon on the PC.
 
-        A random-order list is dealt a new shuffle (a fresh seed), and the
-        position goes back to the first slide.
+        Clearing the seed has the next playlist request deal a fresh shuffle
+        (_resolve -> ensure_seed); the position goes back to the first slide.
         """
         entry = self._find_entry(data)
-        seed = random.randrange(2**31) if entry['sort'] == 'random' else None
-        core.upsert_session(entry['path'], entry['sort'], seed=seed,
+        core.upsert_session(entry['path'], entry['sort'], seed=None,
                             last_image=None, last_index=0)
         self._send_json(200, {'ok': True})
 
