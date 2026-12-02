@@ -1,10 +1,13 @@
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/
 
 # User-local state
 recents.json
 recents.json.bak
+recents.json*.tmp
 last_selected_list.txt
 web_token.txt
 *.bat

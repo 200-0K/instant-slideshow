@@ -5,7 +5,7 @@ A lightweight, borderless image slideshow viewer written in Python using Pygame.
 ## Features
 
 *   **Instant Start:** Reads paths directly from a text file (no pre-loading).
-*   **Format Support:** JPG, PNG, BMP, WEBP, and **Animated GIFs** (streamed and prefetched in the background for near-instant playback).
+*   **Format Support:** JPG, PNG, BMP, WEBP, TIFF, PCX, TGA and **Animated GIFs** / animated WebP / APNG (streamed and prefetched in the background for near-instant playback). Phone photos are shown upright (EXIF orientation is applied).
 *   **Smart Rendering:** Borderless window, automatic scaling, and centering.
 *   **Font Support:** Handles filenames with CJK (Chinese/Japanese/Korean) characters and Emojis.
 *   **Modern UI:** Minimalist overlay with transparent title bar, close button, "Open Folder", and "Open Media" buttons.
@@ -23,8 +23,8 @@ pip install -r requirements.txt
 
 ## Usage
 
-### 1. Interactive Mode
-Run the script without arguments. It will prompt you for the text file path and slide duration.
+### 1. Picker
+Run the script without arguments to open the picker: resume a recent list, start one fresh, or browse for a new list file (using the duration and sort order shown at the bottom).
 
 ```bash
 python slideshow.py
@@ -38,7 +38,7 @@ python slideshow.py "C:\path\to\list.txt"
 ```
 
 ### 3. Custom Duration
-Specify the slide duration in seconds using the `-d` flag.
+Specify the slide duration in seconds using the `-d` flag. Fractions such as `-d 0.5` work (minimum 0.1s, maximum 3600s) and are remembered for Continue.
 
 ```bash
 python slideshow.py "C:\path\to\list.txt" -d 5
@@ -56,15 +56,18 @@ Resume any recent slideshow exactly where you left off: same list, saved duratio
 
 ```bash
 python slideshow.py --last
+python slideshow.py "C:\path\to\list.txt" --last   # resume that particular list
 ```
 
-Or open the picker: the **Recent** list shows each saved slideshow with its filename, where you stopped (`42/1500 (3%)`), duration, sort order, and how long ago it was used. Click a row to resume it, or click the restart icon on the right to start that list fresh. The header **Continue** button is a shortcut for the most recent list. The current slide and shuffle order are saved per list and sort order in `recents.json` whenever the slideshow exits (Esc, close button, or back button). `-d`/`-s` can be combined with `--last` to override the saved settings.
+Without `--last`, passing a list file starts it fresh (a new shuffle from slide 1). If the image you stopped on is no longer in the list, the slideshow resumes at the same slide number instead of starting over.
+
+Or open the picker: the **Recent** list shows each saved slideshow with its filename, where you stopped (`42/1500 (3%)`), duration, sort order, and how long ago it was used. Click a row to resume it, or click the restart icon on the right to start that list fresh. The header **Continue** button is a shortcut for the most recent list. The current slide and shuffle order are saved per list and sort order in `recents.json` every 15 seconds while it moves and whenever the slideshow exits (close button or back button). `-d`/`-s` can be combined with `--last` to override the saved settings.
 
 ## Controls
 
 | Input | Action |
 | :--- | :--- |
-| **Esc** | Exit |
+| **Esc** | Nothing (disabled so it can't close the slideshow by accident) |
 | **Space** | Pause / Resume |
 | **Left Arrow** | Previous Image |
 | **Right Arrow** | Next Image |
@@ -99,12 +102,17 @@ What it does:
     button or Space, auto-advance using the saved duration.
 *   **Delete:** the trash button moves the current image to the Recycle Bin,
     exactly like the desktop trash button. The list file on disk is never
-    edited, so a deleted image only disappears from the current session.
-*   **Sync:** the position is written back to `recents.json`, so the desktop
-    app's Continue resumes where the phone stopped - and vice versa.
+    edited, so a deleted image only disappears from the current session. If
+    the list file changed on the PC since the viewer loaded it, the delete is
+    refused (nothing is trashed) and the list reloads, so you never delete a
+    different image than the one you confirmed.
+*   **Sync:** the position is written back to `recents.json` and the list
+    moves to the top of the recents, so the desktop app's Continue resumes
+    where the phone stopped - and vice versa.
 *   GIFs and animated WebP/PNG play natively in the browser; TIFF/PCX/TGA are
     converted to PNG on the fly. A GIF longer than the slide timer advances
-    with the timer (use pause to keep watching it).
+    with the timer (use pause to keep watching it). The timer only starts once
+    the image has loaded, so a slow connection never skips a slide unseen.
 
 Options: `--port 8765`, `--host 0.0.0.0`, `--token <value>`,
 `--recents <path>`. For a different port, remember to open that port in
@@ -115,3 +123,16 @@ Windows Firewall (the first launch usually asks).
 *   **Image Icon:** Opens the current image/media in the default system viewer.
 *   **X Icon:** Closes the application.
 *   **Duration Controls:** +/- buttons to adjust slide duration on the fly.
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest          # unit + live-HTTP + headless pygame tests
+ruff check .
+```
+
+`slideshow_core.py` holds everything the two front ends share - list file
+reading, slide ordering, resume positions and `recents.json` - so the desktop
+app and the web view always agree. The tests run headless (`SDL_VIDEODRIVER`
+is set to `dummy`) and never touch your real `recents.json`.

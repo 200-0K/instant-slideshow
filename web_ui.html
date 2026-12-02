@@ -83,6 +83,16 @@
     cursor: pointer;
     overflow-wrap: anywhere;
   }
+  /* The banner lives in the list view, which the full-screen viewer covers;
+     float it above the viewer so errors raised there are actually seen. */
+  body.viewer-open .banner {
+    position: fixed;
+    top: calc(env(safe-area-inset-top, 0px) + 72px);
+    left: 12px;
+    right: 12px;
+    z-index: 40;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  }
   .recent-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
   .card {
     display: block;
@@ -422,7 +432,11 @@
     const res = await fetch(withK(url), Object.assign({ cache: 'no-store' }, options));
     let data = null;
     try { data = await res.json(); } catch (e) { /* non-JSON error body */ }
-    if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+    if (!res.ok) {
+      const err = new Error((data && data.error) || ('HTTP ' + res.status));
+      err.status = res.status;
+      throw err;
+    }
     return data;
   }
 
@@ -527,9 +541,12 @@
       state.sort = data.sort;
       state.total = data.total;
       state.version = data.version || '';
-      state.durationMs = Math.max(1000, (data.duration || 30) * 1000);
+      state.durationMs = Math.max(100, (data.duration || 30) * 1000);
       state.names.clear();
       preloaded.clear();
+      // A fresh session: the dedupe below compares indices only, so a value
+      // left over from the previous list would skip this list's first save.
+      lastSent = -1;
 
       viewerOpen = true;
       els.viewer.hidden = false;
@@ -586,9 +603,14 @@
       els.captionName.textContent = state.names.get(i);
       return;
     }
+    // The answer describes index i of *this* list and version.  If a delete
+    // or another list replaced that mapping while the request was in flight,
+    // caching it would label a slide with a neighbour's (or a trashed) name.
+    const id = state.id, version = state.version;
     try {
-      const data = await getJSON('/api/item?id=' + encodeURIComponent(state.id) +
+      const data = await getJSON('/api/item?id=' + encodeURIComponent(id) +
                                  '&sort=' + encodeURIComponent(state.sort) + '&i=' + i);
+      if (state.id !== id || state.version !== version) return;
       state.names.set(i, data.name);
       if (viewerOpen && state.index === i) els.captionName.textContent = data.name;
     } catch (e) { /* caption is optional */ }
@@ -610,7 +632,10 @@
     if (!viewerOpen) return;
     const dt = Math.min(1000, now - state.lastTick);
     state.lastTick = now;
-    if (state.playing && state.total && els.modal.hidden) {
+    // img.complete is true once the image has loaded or failed.  Counting
+    // while it is still downloading would skip a slow image unseen on a
+    // weak Wi-Fi link - the desktop app waits for the decode the same way.
+    if (state.playing && state.total && els.modal.hidden && els.slideImg.complete) {
       state.elapsed += dt;
       if (state.elapsed >= state.durationMs) show(state.index + 1);
     }
@@ -678,7 +703,7 @@
       const data = await getJSON('/api/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: state.id, sort: state.sort, i }),
+        body: JSON.stringify({ id: state.id, sort: state.sort, i, v: state.version }),
       });
       state.names.clear();
       preloaded.clear();
@@ -695,7 +720,28 @@
       lastSent = -1;
       show(data.index, { reset: true });
     } catch (e) {
-      showBanner('Delete failed: ' + e.message, true);
+      if (e.status === 409) {
+        await reloadPlaylist();
+        showBanner('The list changed on the PC, so nothing was deleted. ' +
+                   'It has been reloaded - check the image and try again.');
+      } else {
+        showBanner('Delete failed: ' + e.message, true);
+      }
+    }
+  }
+
+  async function reloadPlaylist() {
+    try {
+      const data = await getJSON('/api/playlist?id=' + encodeURIComponent(state.id) +
+                                 '&sort=' + encodeURIComponent(state.sort));
+      state.names.clear();
+      preloaded.clear();
+      if (!data.total) { closeViewer(); return; }
+      state.total = data.total;
+      state.version = data.version || '';
+      show(Math.min(state.index, data.total - 1), { reset: true, save: false });
+    } catch (e) {
+      showBanner('Could not reload the slideshow: ' + e.message, true);
     }
   }
 

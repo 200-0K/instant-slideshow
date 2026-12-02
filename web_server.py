@@ -4,7 +4,7 @@
 Serves the recents list from recents.json and lets a phone or tablet on the
 same network browse the slideshows the desktop app plays.  Ordering (shuffle
 seed, name sort, file order) and resume positions match the desktop app,
-because both read the same list files and the same recents.json.
+because both use slideshow_core for the list files and recents.json.
 
 Design notes:
 
@@ -13,8 +13,8 @@ Design notes:
   Both are already dependencies of the desktop app.
 * Images are addressed as "slideshow id + index" and the server resolves the
   file from its own playlist, so a URL can never name an arbitrary file.
-* Every request needs the secret token.  It is generated once and kept in
-  web_token.txt, so a phone bookmark keeps working across restarts.
+* Every data request needs the secret token.  It is generated once and kept
+  in web_token.txt, so a phone bookmark keeps working across restarts.
 * Deletes mutate an in-memory playlist, mirroring the desktop app: the list
   file on disk is never edited, and a server restart reloads it as-is.
 """
@@ -24,41 +24,34 @@ import base64
 import io
 import json
 import os
-import random
 import re
 import secrets
 import shutil
 import socket
 import sys
 import threading
+import traceback
 import urllib.parse
-from datetime import datetime
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from colorama import init, Fore, Style
+from colorama import Fore, Style, init
+
+import slideshow_core as core
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageOps
 except ImportError:
-    Image = None
+    Image = ImageOps = None
 
 try:
     from send2trash import send2trash
 except ImportError:
     send2trash = None
 
-init(autoreset=True)
-
-# --- Paths and constants (mirrored from slideshow.py) ------------------------
-
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-RECENTS_FILE = os.path.join(SCRIPT_DIR, 'recents.json')
 TOKEN_FILE = os.path.join(SCRIPT_DIR, 'web_token.txt')
 UI_FILE = os.path.join(SCRIPT_DIR, 'web_ui.html')
-MAX_RECENTS = 50
-
-VALID_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif',
-                    '.webp', '.pcx', '.tga')
 
 # Formats every browser renders natively; anything else gets transcoded to
 # PNG on the way out so the web playlist matches the desktop one exactly.
@@ -73,8 +66,14 @@ NATIVE_TYPES = {
 
 # Token placed in the cookie once the phone opens the ?k= URL.
 COOKIE_NAME = 'istk'
+# What a token may contain: it is echoed into a Set-Cookie header and URLs.
+_TOKEN_CHARS = re.compile(r'^[A-Za-z0-9_\-.~]{1,128}$')
 
 DEFAULT_PORT = 8765
+MAX_JSON_BODY = 1024 * 1024
+
+_FORBIDDEN = ('forbidden - open the full URL printed by the server '
+              '(it contains your token)')
 
 
 class ApiError(Exception):
@@ -86,188 +85,7 @@ class ApiError(Exception):
         self.message = message
 
 
-# --- recents.json (same shape and cleaning rules as slideshow.py) ------------
-
-def load_recents():
-    """Load the recents list, recovering the backup like slideshow.py does.
-
-    Same crash-recovery rules as the desktop app: a stale .tmp is tidied
-    away, and a missing or unreadable recents.json falls back to the .bak
-    that save_recents keeps.
-    """
-    # A process killed mid-write can leave the temp file behind.  It's never
-    # read (os.replace is what publishes a write), so just tidy it away.
-    tmp = f'{RECENTS_FILE}.tmp'
-    if os.path.exists(tmp):
-        try:
-            os.remove(tmp)
-        except Exception:
-            pass
-
-    if not os.path.exists(RECENTS_FILE):
-        # Main file missing but a backup survived (e.g. crash between the
-        # backup copy and the rename) - recover from it.
-        if os.path.exists(f'{RECENTS_FILE}.bak'):
-            try:
-                recovered = _read_recents_file(f'{RECENTS_FILE}.bak')
-                if recovered is not None:
-                    print(f"{Fore.YELLOW}Recovered recents from backup.")
-                    return recovered
-            except Exception:
-                pass
-        return []
-
-    try:
-        cleaned = _read_recents_file(RECENTS_FILE)
-        if cleaned is not None:
-            return cleaned
-        print(f"{Fore.YELLOW}Warning: recents.json has unexpected contents.")
-    except Exception as e:
-        print(f"{Fore.YELLOW}Warning: could not read recents.json: {e}")
-
-    # Main file is corrupt or truncated - try the backup before giving up.
-    if os.path.exists(f'{RECENTS_FILE}.bak'):
-        try:
-            recovered = _read_recents_file(f'{RECENTS_FILE}.bak')
-            if recovered is not None:
-                print(f"{Fore.YELLOW}Recovered recents from backup.")
-                return recovered
-        except Exception as e:
-            print(f"{Fore.YELLOW}Warning: backup unreadable too: {e}")
-    return []
-
-
-def save_recents(recents):
-    """Write recents.json atomically, exactly like the desktop app does."""
-    data = json.dumps(recents[:MAX_RECENTS], indent=2, ensure_ascii=False)
-    tmp = f'{RECENTS_FILE}.tmp'
-    try:
-        with open(tmp, 'w', encoding='utf-8') as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        if os.path.exists(RECENTS_FILE):
-            try:
-                shutil.copy2(RECENTS_FILE, f'{RECENTS_FILE}.bak')
-            except Exception:
-                pass
-        os.replace(tmp, RECENTS_FILE)
-    except Exception as e:
-        print(f"{Fore.YELLOW}Warning: could not save recents.json: {e}")
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except Exception:
-            pass
-
-
-def _read_recents_file(path):
-    """Parse one recents file, returning a cleaned list or None if unusable."""
-    with open(path, 'r', encoding='utf-8') as f:
-        data = json.load(f)
-    if not isinstance(data, list):
-        return None
-    cleaned = []
-    for item in data:
-        if isinstance(item, dict) and 'path' in item:
-            try:
-                duration = int(item.get('duration', 30))
-            except (TypeError, ValueError):
-                duration = 30
-            cleaned.append({
-                'path': item['path'],
-                'last_used': item.get('last_used', ''),
-                'duration': duration,
-                'sort': item.get('sort', 'random'),
-                'seed': item.get('seed'),
-                'last_image': item.get('last_image'),
-                'last_index': item.get('last_index'),
-                'total': item.get('total'),
-            })
-    return cleaned
-
-
-def format_ago(iso):
-    """Friendly relative time, mirroring slideshow._format_ago."""
-    if not iso:
-        return ''
-    try:
-        then = datetime.fromisoformat(iso)
-        delta = datetime.now() - then
-    except Exception:
-        return ''
-    seconds = max(0, int(delta.total_seconds()))
-    if seconds < 60:
-        return 'just now'
-    if seconds < 3600:
-        return f'{seconds // 60}m ago'
-    if seconds < 86400:
-        return f'{seconds // 3600}h ago'
-    if seconds < 2592000:
-        return f'{seconds // 86400}d ago'
-    return then.strftime('%Y-%m-%d')
-
-
-def row_meta(entry):
-    """The small info line for a recents card, mirroring FilePicker._row_meta."""
-    last_image = entry.get('last_image')
-    last_index = entry.get('last_index')
-    total = entry.get('total')
-    parts = []
-    if last_image is None:
-        if total:
-            parts.append(f'{total} images')
-        parts.append('not started')
-    elif last_index is not None and total:
-        pct = int(round(last_index / total * 100))
-        parts.append(f'stopped at {last_index + 1}/{total} ({pct}%)')
-    elif total:
-        parts.append(f'{total} images')
-    dur = entry.get('duration')
-    if dur is not None:
-        parts.append(f'{dur}s')
-    sort = entry.get('sort')
-    if sort:
-        parts.append(sort)
-    ago = format_ago(entry.get('last_used'))
-    if ago:
-        parts.append(ago)
-    return ' • '.join(parts) if parts else ''
-
-
-def entry_progress(entry):
-    """(percent, started) for the card's progress bar."""
-    last_image = entry.get('last_image')
-    total = entry.get('total')
-    if last_image is None or not total:
-        return (0, False)
-    try:
-        last_index = int(entry.get('last_index') or 0)
-    except (TypeError, ValueError):
-        last_index = 0
-    return (int(round(last_index / total * 100)), True)
-
-
-# --- Playlists (same ordering rules as InstantSlideshow.load_paths) ----------
-
-def read_list_file(path):
-    """Read a slideshow list file, trying the desktop app's encodings."""
-    encodings = ['utf-8', 'utf-16', 'cp1252', 'latin-1']
-    content = None
-    for enc in encodings:
-        try:
-            with open(path, 'r', encoding=enc) as f:
-                content = f.read()
-            break
-        except UnicodeError:
-            continue
-    if content is None:
-        with open(path, 'r', encoding='utf-8', errors='ignore') as f:
-            content = f.read()
-    lines = [line.strip().lstrip('\ufeff')
-             for line in content.splitlines() if line.strip()]
-    return [p for p in lines if p.lower().endswith(VALID_EXTENSIONS)]
-
+# --- Playlists ----------------------------------------------------------------
 
 class Playlist:
     """One ordered slide list, shared by every request for a recents entry.
@@ -279,40 +97,29 @@ class Playlist:
     `version` changes whenever the index -> file mapping does: it is derived
     from the list file's stamp at build time and incremented by every delete.
     Clients append it to image URLs so a browser cache can never answer with
-    a stale file (an index alone is not a stable key - after a delete it
-    points at the next slide instead).
+    a stale file, and send it with a delete so the server can refuse one
+    aimed at an index that now names a different file.
     """
 
-    __slots__ = ('list_path', 'sort', 'seed', 'paths', 'stamp', 'versions')
+    __slots__ = ('list_path', 'sort', 'seed', 'paths', 'stamp', 'deletes')
 
     def __init__(self, list_path, sort, seed, stamp):
         self.list_path = list_path
         self.sort = sort
         self.stamp = stamp
-        self.versions = 0
-        self.paths = read_list_file(list_path)
-        if sort == 'name':
-            self.paths.sort(key=lambda p: p.lower())
-            self.seed = None
-        elif sort == 'file':
-            self.seed = None
-        else:
-            self.seed = seed if seed is not None else random.randrange(2**31)
-            random.Random(self.seed).shuffle(self.paths)
+        self.deletes = 0
+        self.paths, _, _ = core.read_list_file(list_path)
+        self.seed = core.order_paths(self.paths, sort, seed)
 
     @property
     def version(self):
-        mtime, size = self.stamp or (0, 0)
-        return f'{mtime:x}-{size:x}-{self.versions}'
+        mtime, size = self.stamp
+        return f'{mtime:x}-{size:x}-{self.deletes}'
 
 
-_playlists = {}
+_playlists = OrderedDict()   # least recently used first
 _playlists_lock = threading.Lock()
 _MAX_CACHED_PLAYLISTS = 8
-
-
-def normalize_path(path):
-    return os.path.normcase(os.path.abspath(path))
 
 
 def get_playlist(list_path, sort, seed):
@@ -323,60 +130,22 @@ def get_playlist(list_path, sort, seed):
     """
     try:
         st = os.stat(list_path)
-        stamp = (st.st_mtime_ns, st.st_size)
     except OSError:
-        raise ApiError(404, f'list file not found: {list_path}')
+        raise ApiError(404, f'list file not found: {list_path}') from None
+    stamp = (st.st_mtime_ns, st.st_size)
 
-    key = (normalize_path(list_path), sort, seed)
+    key = (core.normalize_path(list_path), sort, seed)
     with _playlists_lock:
         pl = _playlists.get(key)
         if pl is not None and pl.stamp == stamp:
+            _playlists.move_to_end(key)
             return pl
+        _playlists.pop(key, None)
         while len(_playlists) >= _MAX_CACHED_PLAYLISTS:
-            _playlists.pop(next(iter(_playlists)))
+            _playlists.popitem(last=False)
         pl = Playlist(list_path, sort, seed, stamp)
         _playlists[key] = pl
         return pl
-
-
-def resume_index(entry, paths):
-    """Where to resume: by last image path first, like the desktop app."""
-    if not paths:
-        return 0
-    last_image = entry.get('last_image')
-    if last_image:
-        try:
-            return paths.index(last_image)
-        except ValueError:
-            pass
-    try:
-        idx = int(entry.get('last_index') or 0)
-    except (TypeError, ValueError):
-        idx = 0
-    return max(0, min(idx, len(paths) - 1))
-
-
-def persist_generated_seed(entry):
-    """Give a seed-less random entry a stable seed, like the desktop app.
-
-    The desktop shuffles with a generated seed and stores it in recents.json
-    (add_recent).  An entry that predates that - legacy or migrated - would
-    otherwise get a different order on every rebuild and never match the
-    desktop app, so the seed is written back before it is used.
-    """
-    seed = random.randrange(2**31)
-    recents = load_recents()
-    for r in recents:
-        if (normalize_path(r['path']) == normalize_path(entry['path'])
-                and r.get('sort', 'random') == entry.get('sort', 'random')):
-            if r.get('seed') is None:
-                r['seed'] = seed
-                save_recents(recents)
-            else:
-                seed = r['seed']
-            break
-    entry['seed'] = seed
-    return seed
 
 
 def locate_media(raw, list_path):
@@ -410,16 +179,28 @@ def redact_token(text):
     return _TOKEN_IN_URL.sub(r'\1<redacted>', text)
 
 
+def token_matches(candidate):
+    """Constant-time token check that also accepts arbitrary client input.
+
+    Compared as bytes: compare_digest raises TypeError on non-ASCII str, so a
+    request carrying ?k=%C3%A9 used to come back as a 500.
+    """
+    return bool(TOKEN) and secrets.compare_digest(
+        candidate.encode('utf-8', 'surrogatepass'), TOKEN.encode('utf-8'))
+
+
 def get_or_create_token(path):
     """Read the persistent token, generating it on first run."""
-    if os.path.exists(path):
-        try:
-            with open(path, 'r', encoding='utf-8') as f:
-                token = f.read().strip()
-            if token:
-                return token
-        except OSError:
-            pass
+    try:
+        with open(path, encoding='utf-8') as f:
+            token = f.read().strip()
+        if _TOKEN_CHARS.match(token):
+            return token
+        if token:
+            print(f"{Fore.YELLOW}Ignoring the token in {path}: it may only use "
+                  "A-Z a-z 0-9 - _ . ~; generating a new one.")
+    except OSError:
+        pass
     token = secrets.token_urlsafe(12)
     try:
         with open(path, 'w', encoding='utf-8') as f:
@@ -438,8 +219,8 @@ def decode_id(value):
     try:
         padded = value + '=' * (-len(value) % 4)
         return base64.urlsafe_b64decode(padded.encode('ascii')).decode('utf-8')
-    except Exception:
-        raise ApiError(400, 'invalid slideshow id')
+    except (ValueError, UnicodeError):
+        raise ApiError(400, 'invalid slideshow id') from None
 
 
 def detect_lan_ips():
@@ -453,14 +234,12 @@ def detect_lan_ips():
     except OSError:
         pass
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            # UDP connect sends nothing; it just picks the outbound interface.
             s.connect(('8.8.8.8', 80))
             ip = s.getsockname()[0]
             if not ip.startswith('127.'):
                 ips.add(ip)
-        finally:
-            s.close()
     except OSError:
         pass
     return sorted(ips)
@@ -469,27 +248,40 @@ def detect_lan_ips():
 # --- HTTP handler ------------------------------------------------------------
 
 class SlideshowHandler(BaseHTTPRequestHandler):
-    server_version = 'InstantSlideshowWeb/1.0'
+    server_version = 'InstantSlideshowWeb/1.1'
     protocol_version = 'HTTP/1.1'
     timeout = 60
+    # Headers and body go out as separate writes.  With Nagle's algorithm on,
+    # the body of a small response waits for the client to ACK the headers,
+    # and clients delay that ACK (40ms on Linux/Android, up to 200ms on
+    # Windows) - so every request on a kept-alive connection, which is what
+    # browsers use, stalled for the delayed-ACK timer.  Measured 44ms per
+    # /api/item before, well under 1ms after.
+    disable_nagle_algorithm = True
 
     # -- plumbing ---------------------------------------------------------
 
-    def log_message(self, fmt, *args):
+    def log_message(self, format, *args):  # noqa: A002 - base class signature
         # Never write the query string verbatim: ?k= carries the only secret,
         # and this console's scrollback should not hold it.
-        sys.stderr.write(f"{self.address_string()} - {redact_token(fmt % args)}\n")
+        sys.stderr.write(f"{self.address_string()} - {redact_token(format % args)}\n")
 
-    def _send(self, status, body=b'', ctype=None, etag=None, cache=None,
-              extra_headers=None):
+    def send_response(self, code, message=None):
+        self._response_started = True
+        super().send_response(code, message)
+
+    def _common_headers(self):
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        if self.close_connection:
+            self.send_header('Connection', 'close')
+
+    def _send(self, status, body=b'', ctype=None, cache=None, extra_headers=None):
         self.send_response(status)
         if ctype:
             self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Referrer-Policy', 'no-referrer')
-        if etag:
-            self.send_header('ETag', etag)
+        self._common_headers()
         if cache:
             self.send_header('Cache-Control', cache)
         for key, value in (extra_headers or {}).items():
@@ -502,20 +294,68 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
         self._send(status, body, 'application/json; charset=utf-8', cache='no-store')
 
-    def _send_file(self, full, st, ctype, etag):
-        """Stream a file from disk, so big images never sit in memory twice."""
-        self.send_response(200)
-        self.send_header('Content-Type', ctype)
-        self.send_header('Content-Length', str(st.st_size))
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        # no-cache, not a max-age: an index in the URL points at a different
-        # file after a delete, so stale bytes must never be reused without a
-        # revalidation.  The ETag makes that revalidation a cheap 304.
-        self.send_header('Cache-Control', 'private, no-cache')
+    def _send_not_modified(self, etag):
+        # No Content-Length: on a 304 it must describe the 200 body or be
+        # absent, and "0" would claim the image is empty.
+        self.send_response(304)
         self.send_header('ETag', etag)
+        self.send_header('Cache-Control', 'private, no-cache')
+        self._common_headers()
         self.end_headers()
-        with open(full, 'rb') as f:
+
+    def _send_file(self, full, ctype, etag):
+        """Stream a file from disk, so big images never sit in memory twice.
+
+        Opened before any header goes out: once the status line is sent, a
+        failure can no longer be reported as a clean error response.
+        """
+        try:
+            f = open(full, 'rb')
+        except OSError:
+            raise ApiError(404, f'file not found: {os.path.basename(full)}') from None
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(size))
+            # no-cache, not a max-age: an index in the URL points at a
+            # different file after a delete, so stale bytes must never be
+            # reused without a revalidation.  The ETag makes that a cheap 304.
+            self.send_header('Cache-Control', 'private, no-cache')
+            self.send_header('ETag', etag)
+            self._common_headers()
+            self.end_headers()
             shutil.copyfileobj(f, self.wfile, 256 * 1024)
+
+    def _dispatch(self, handler):
+        """Run one request handler, turning failures into a JSON response.
+
+        A client that goes away mid-response (a phone swiping past an image
+        that is still loading - routine) raises ConnectionAbortedError on
+        Windows and BrokenPipe/ConnectionReset elsewhere; all are
+        ConnectionError and need nothing but closing the socket.  An error
+        after the status line was sent can't be reported either: a second
+        response would corrupt the stream, so the connection is dropped.
+        """
+        self._response_started = False
+        try:
+            handler()
+        except ConnectionError:
+            self.close_connection = True
+        except ApiError as e:
+            self._fail(e.status, e.message)
+        except Exception:
+            traceback.print_exc()
+            self._fail(500, 'internal error (details in the server console)')
+
+    def _fail(self, status, message):
+        if self._response_started:
+            self.close_connection = True
+            return
+        try:
+            self._send_json(status, {'error': message})
+        except ConnectionError:
+            self.close_connection = True
 
     def _transcode(self, full):
         """Convert a format browsers cannot show (TIFF/PCX/TGA) to PNG."""
@@ -524,62 +364,59 @@ class SlideshowHandler(BaseHTTPRequestHandler):
             raise ApiError(415, f'Pillow is not installed; cannot serve {ext} files')
         try:
             with Image.open(full) as im:
-                try:
-                    frame = im.convert('RGBA')
-                except Exception:
-                    frame = im.convert('RGB')
+                # Browsers apply EXIF orientation to the formats they render
+                # themselves; do the same here so a converted TIFF agrees.
+                frame = ImageOps.exif_transpose(im)
+                frame = frame.convert('RGBA' if 'A' in frame.getbands()
+                                      or 'transparency' in frame.info else 'RGB')
             buf = io.BytesIO()
             frame.save(buf, 'PNG')
             return buf.getvalue()
-        except ApiError:
-            raise
-        except Exception as e:
-            raise ApiError(500, f'could not convert {os.path.basename(full)}: {e}')
+        except (OSError, ValueError, Image.DecompressionBombError) as e:
+            raise ApiError(500, f'could not convert {os.path.basename(full)}: {e}') from None
 
     @staticmethod
     def _first(params, name):
         values = params.get(name)
         return values[0] if values else None
 
-    def _int_value(self, data, name):
+    @staticmethod
+    def _int(value, name):
+        if isinstance(value, bool):
+            value = None
         try:
-            return int(data[name])
-        except (KeyError, TypeError, ValueError):
-            raise ApiError(400, f'missing or invalid "{name}"')
-
-    def _int_param(self, params, name):
-        try:
-            return int(self._first(params, name))
+            return int(value)
         except (TypeError, ValueError):
-            raise ApiError(400, f'missing or invalid "{name}"')
+            raise ApiError(400, f'missing or invalid "{name}"') from None
 
     def _is_authorized(self, params):
         """Token from ?k=, the X-Auth-Token header, or the cookie."""
-        candidates = []
-        k = self._first(params, 'k')
-        if k:
-            candidates.append(k)
-        header = self.headers.get('X-Auth-Token')
-        if header:
-            candidates.append(header)
+        candidates = [self._first(params, 'k'), self.headers.get('X-Auth-Token')]
         for part in (self.headers.get('Cookie') or '').split(';'):
             name, _, value = part.strip().partition('=')
-            if name == COOKIE_NAME and value:
+            if name == COOKIE_NAME:
                 candidates.append(value)
-        return any(secrets.compare_digest(c, TOKEN) for c in candidates)
+        return any(token_matches(c) for c in candidates if c)
 
-    def _read_json(self):
+    def _read_body(self):
+        """The request body as bytes, bounded by MAX_JSON_BODY."""
         try:
             length = int(self.headers.get('Content-Length') or 0)
         except ValueError:
-            length = 0
-        if length <= 0 or length > 1024 * 1024:
+            length = -1
+        if length < 0 or length > MAX_JSON_BODY:
+            # The body is left unread, so this connection can't carry
+            # another request: its bytes would be parsed as one.
+            self.close_connection = True
             raise ApiError(400, 'expected a JSON body under 1 MB')
-        raw = self.rfile.read(length)
+        return self.rfile.read(length)
+
+    @staticmethod
+    def _parse_json(raw):
         try:
             data = json.loads(raw.decode('utf-8'))
-        except Exception:
-            raise ApiError(400, 'invalid JSON body')
+        except (UnicodeDecodeError, ValueError):
+            raise ApiError(400, 'invalid JSON body') from None
         if not isinstance(data, dict):
             raise ApiError(400, 'expected a JSON object')
         return data
@@ -591,69 +428,70 @@ class SlideshowHandler(BaseHTTPRequestHandler):
             raise ApiError(400, 'missing "id"')
         list_path = decode_id(raw_id)
         wanted_sort = data.get('sort')
+        if wanted_sort not in core.SORT_ORDERS:
+            wanted_sort = None
 
-        recents = load_recents()
-        entry = None
-        for r in recents:
-            if normalize_path(r['path']) != normalize_path(list_path):
-                continue
-            if wanted_sort is not None and r.get('sort', 'random') != wanted_sort:
-                continue
-            entry = r
-            break
+        entry = core.find_entry(core.load_recents(), list_path, wanted_sort)
         if entry is None:
             raise ApiError(404, 'slideshow is no longer in recents.json')
 
-        sort = entry.get('sort', 'random')
-        seed = entry.get('seed')
-        if sort == 'random' and seed is None:
-            seed = persist_generated_seed(entry)
-        pl = get_playlist(entry['path'], sort, seed)
-        return entry, pl
+        seed = entry['seed']
+        if entry['sort'] == 'random' and seed is None:
+            seed = core.ensure_seed(entry['path'], entry['sort'])
+            entry['seed'] = seed
+        return entry, get_playlist(entry['path'], entry['sort'], seed)
+
+    def _resolve_params(self, params):
+        return self._resolve({'id': self._first(params, 'id'),
+                              'sort': self._first(params, 'sort')})
+
+    @staticmethod
+    def _path_at(pl, idx):
+        with _playlists_lock:
+            if not 0 <= idx < len(pl.paths):
+                raise ApiError(404, 'index out of range')
+            return pl.paths[idx]
 
     # -- GET --------------------------------------------------------------
 
     def do_GET(self):
-        try:
-            parsed = urllib.parse.urlsplit(self.path)
-            params = urllib.parse.parse_qs(parsed.query)
-            # The shell page itself is public - it holds no data, and serving
-            # it lets a tokenless visitor see a friendly error instead of raw
-            # JSON.  Every data endpoint below requires the token.
-            if parsed.path.startswith('/api/') and not self._is_authorized(params):
-                raise ApiError(403, 'forbidden - open the full URL printed by the '
-                                    'server (it contains your token)')
-            if parsed.path == '/':
-                self._serve_ui(params)
-            elif parsed.path == '/api/recents':
-                self._api_recents()
-            elif parsed.path == '/api/playlist':
-                self._api_playlist(params)
-            elif parsed.path == '/api/item':
-                self._api_item(params)
-            elif parsed.path == '/api/image':
-                self._api_image(params)
-            else:
-                raise ApiError(404, 'not found')
-        except ApiError as e:
-            self._send_json(e.status, {'error': e.message})
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception as e:
-            self._send_json(500, {'error': f'internal error: {e}'})
+        self._dispatch(self._handle_get)
+
+    def _handle_get(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        params = urllib.parse.parse_qs(parsed.query)
+        # The shell page itself is public - it holds no data, and serving it
+        # lets a tokenless visitor see a friendly error instead of raw JSON.
+        # Every data endpoint below requires the token.
+        if parsed.path == '/':
+            return self._serve_ui(params)
+        if not parsed.path.startswith('/api/'):
+            raise ApiError(404, 'not found')
+        if not self._is_authorized(params):
+            raise ApiError(403, _FORBIDDEN)
+        route = {
+            '/api/recents': self._api_recents,
+            '/api/playlist': lambda: self._api_playlist(params),
+            '/api/item': lambda: self._api_item(params),
+            '/api/image': lambda: self._api_image(params),
+        }.get(parsed.path)
+        if route is None:
+            raise ApiError(404, 'not found')
+        route()
 
     def _serve_ui(self, params):
         try:
             with open(UI_FILE, 'rb') as f:
                 body = f.read()
         except OSError as e:
-            raise ApiError(500, f'web_ui.html not found next to web_server.py ({e})')
+            print(f"{Fore.RED}Cannot read {UI_FILE}: {e}")
+            raise ApiError(500, 'web_ui.html is missing next to web_server.py') from None
         extra = {'Content-Security-Policy': (
             "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; "
             "script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; "
             "form-action 'none'")}
         k = self._first(params, 'k')
-        if k and secrets.compare_digest(k, TOKEN):
+        if k and token_matches(k):
             extra['Set-Cookie'] = (f'{COOKIE_NAME}={TOKEN}; Path=/; HttpOnly; '
                                    'SameSite=Lax; Max-Age=31536000')
         self._send(200, body, 'text/html; charset=utf-8', cache='no-store',
@@ -661,127 +499,115 @@ class SlideshowHandler(BaseHTTPRequestHandler):
 
     def _api_recents(self):
         items = []
-        for entry in load_recents():
-            pct, started = entry_progress(entry)
+        for entry in core.load_recents():
+            pct = core.progress_percent(entry)
             items.append({
                 'id': encode_id(entry['path']),
                 'name': os.path.basename(entry['path']),
                 'path': entry['path'],
-                'sort': entry.get('sort', 'random'),
-                'duration': entry.get('duration'),
-                'last_index': entry.get('last_index'),
-                'total': entry.get('total'),
-                'pct': pct,
-                'started': started,
-                'meta': row_meta(entry),
+                'sort': entry['sort'],
+                'duration': entry['duration'],
+                'last_index': entry['last_index'],
+                'total': entry['total'],
+                'pct': pct or 0,
+                'started': pct is not None,
+                'meta': core.row_meta(entry),
                 'exists': os.path.exists(entry['path']),
             })
         self._send_json(200, {'items': items})
 
     def _api_playlist(self, params):
-        entry, pl = self._resolve({
-            'id': self._first(params, 'id'),
-            'sort': self._first(params, 'sort'),
-        })
+        entry, pl = self._resolve_params(params)
         with _playlists_lock:
             total = len(pl.paths)
-            seed = pl.seed
-            index = resume_index(entry, pl.paths)
+            index = core.resume_index(pl.paths, entry['last_image'],
+                                      entry['last_index'])
             version = pl.version
         self._send_json(200, {
             'id': encode_id(entry['path']),
             'name': os.path.basename(entry['path']),
             'path': entry['path'],
             'sort': pl.sort,
-            'seed': seed,
+            'seed': pl.seed,
             'total': total,
             'index': index,
             'version': version,
-            'duration': entry.get('duration') or 30,
-            'meta': row_meta(entry),
+            'duration': entry['duration'],
+            'meta': core.row_meta(entry),
         })
 
     def _api_item(self, params):
-        entry, pl = self._resolve({
-            'id': self._first(params, 'id'),
-            'sort': self._first(params, 'sort'),
-        })
-        idx = self._int_param(params, 'i')
-        with _playlists_lock:
-            if idx < 0 or idx >= len(pl.paths):
-                raise ApiError(404, 'index out of range')
-            raw = pl.paths[idx]
-        full = locate_media(raw, pl.list_path)
+        _, pl = self._resolve_params(params)
+        idx = self._int(self._first(params, 'i'), 'i')
+        raw = self._path_at(pl, idx)
         self._send_json(200, {
             'i': idx,
             'name': os.path.basename(raw),
             'path': raw,
-            'exists': os.path.exists(full),
+            'exists': os.path.exists(locate_media(raw, pl.list_path)),
         })
 
     def _api_image(self, params):
-        _, pl = self._resolve({
-            'id': self._first(params, 'id'),
-            'sort': self._first(params, 'sort'),
-        })
-        idx = self._int_param(params, 'i')
-        with _playlists_lock:
-            if idx < 0 or idx >= len(pl.paths):
-                raise ApiError(404, 'index out of range')
-            raw = pl.paths[idx]
+        _, pl = self._resolve_params(params)
+        idx = self._int(self._first(params, 'i'), 'i')
+        raw = self._path_at(pl, idx)
         full = locate_media(raw, pl.list_path)
         try:
             st = os.stat(full)
         except OSError:
-            raise ApiError(404, f'file not found: {os.path.basename(raw)}')
+            raise ApiError(404, f'file not found: {os.path.basename(raw)}') from None
 
         etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
         if self.headers.get('If-None-Match') == etag:
-            self._send(304, b'', etag=etag)
+            self._send_not_modified(etag)
             return
 
         ext = os.path.splitext(full)[1].lower()
         if ext in NATIVE_TYPES:
-            self._send_file(full, st, NATIVE_TYPES[ext], etag)
+            self._send_file(full, NATIVE_TYPES[ext], etag)
         else:
             # The ETag describes the source file, which is what the client
             # gets a fresh conversion of; it must match the value compared
             # above, or revalidation could never produce a 304.
-            body = self._transcode(full)
-            self._send(200, body, 'image/png', etag=etag,
-                       cache='private, no-cache')
+            self._send(200, self._transcode(full), 'image/png',
+                       cache='private, no-cache', extra_headers={'ETag': etag})
 
     # -- POST -------------------------------------------------------------
 
     def do_POST(self):
-        try:
-            parsed = urllib.parse.urlsplit(self.path)
-            params = urllib.parse.parse_qs(parsed.query)
-            body = self._read_json()
-            if not self._is_authorized(params):
-                raise ApiError(403, 'forbidden - open the full URL printed by the '
-                                    'server (it contains your token)')
-            if parsed.path == '/api/delete':
-                self._api_delete(body)
-            elif parsed.path == '/api/session':
-                self._api_session(body)
-            else:
-                raise ApiError(404, 'not found')
-        except ApiError as e:
-            self._send_json(e.status, {'error': e.message})
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception as e:
-            self._send_json(500, {'error': f'internal error: {e}'})
+        self._dispatch(self._handle_post)
+
+    def _handle_post(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        params = urllib.parse.parse_qs(parsed.query)
+        # Consume the (bounded) body before anything can fail, so the reply
+        # goes out on a clean connection instead of racing a TCP reset.
+        raw = self._read_body()
+        if not self._is_authorized(params):
+            raise ApiError(403, _FORBIDDEN)
+        body = self._parse_json(raw)
+        if parsed.path == '/api/delete':
+            self._api_delete(body)
+        elif parsed.path == '/api/session':
+            self._api_session(body)
+        else:
+            raise ApiError(404, 'not found')
 
     def _api_delete(self, data):
         _, pl = self._resolve(data)
-        idx = self._int_value(data, 'i')
+        idx = self._int(data.get('i'), 'i')
         if send2trash is None:
             raise ApiError(501, 'send2trash is not installed on the server')
 
         with _playlists_lock:
-            if idx < 0 or idx >= len(pl.paths):
+            # The index is only meaningful against the mapping the client
+            # was looking at.  If the list file was regenerated or another
+            # device deleted a slide since, index i now names a different
+            # file than the one the user confirmed - refuse, don't guess.
+            if data.get('v') != pl.version:
+                raise ApiError(409, 'the playlist changed since it was loaded; '
+                                    'reload it and try again')
+            if not 0 <= idx < len(pl.paths):
                 raise ApiError(404, 'index out of range')
             raw = pl.paths[idx]
         full = locate_media(raw, pl.list_path)
@@ -789,7 +615,7 @@ class SlideshowHandler(BaseHTTPRequestHandler):
             send2trash(os.path.normpath(full))
             print(f"{Fore.YELLOW}Moved to Recycle Bin: {Style.BRIGHT}{raw}")
         except Exception as e:
-            raise ApiError(500, f'could not delete {os.path.basename(raw)}: {e}')
+            raise ApiError(500, f'could not delete {os.path.basename(raw)}: {e}') from None
 
         # Drop it from the in-memory playlist, mirroring delete_image_at, so
         # the client's indices stay aligned with the rest of the session.
@@ -798,25 +624,19 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         with _playlists_lock:
             if idx < len(pl.paths) and pl.paths[idx] == raw:
                 del pl.paths[idx]
-            else:
-                try:
-                    pl.paths.remove(raw)
-                except ValueError:
-                    pass
+            elif raw in pl.paths:
+                pl.paths.remove(raw)
+            pl.deletes += 1
             total = len(pl.paths)
-            pl.versions += 1
             version = pl.version
 
         # Deleting the current slide leaves the index pointing at what was the
         # next one; deleting the last one wraps to the first, like the desktop
         # app's delete_image_at does.
-        new_index = idx
-        if new_index >= total:
-            new_index = 0
         self._send_json(200, {
             'ok': True,
             'total': total,
-            'index': new_index,
+            'index': idx if idx < total else 0,
             'version': version,
             'path': raw,
         })
@@ -824,26 +644,15 @@ class SlideshowHandler(BaseHTTPRequestHandler):
     def _api_session(self, data):
         """Checkpoint the web viewer's position into recents.json."""
         entry, pl = self._resolve(data)
-        idx = self._int_value(data, 'i')
+        idx = self._int(data.get('i'), 'i')
         with _playlists_lock:
             if not pl.paths:
                 raise ApiError(404, 'playlist is empty')
             idx = max(0, min(idx, len(pl.paths) - 1))
             raw = pl.paths[idx]
             total = len(pl.paths)
-
-        recents = load_recents()
-        updated = False
-        for r in recents:
-            if (normalize_path(r['path']) == normalize_path(entry['path'])
-                    and r.get('sort', 'random') == entry.get('sort', 'random')):
-                r['last_image'] = raw
-                r['last_index'] = idx
-                r['total'] = total
-                updated = True
-                break
-        if updated:
-            save_recents(recents)
+        updated = core.upsert_session(entry['path'], entry['sort'],
+                                      last_image=raw, last_index=idx, total=total)
         self._send_json(200, {'ok': updated, 'index': idx, 'total': total})
 
 
@@ -851,17 +660,13 @@ class SlideshowHandler(BaseHTTPRequestHandler):
 
 def print_banner(host, port, token, token_source):
     print(f"{Fore.CYAN}{Style.BRIGHT}Instant Slideshow - web view{Style.RESET_ALL}")
-    print(f"Serving recents from: {RECENTS_FILE}")
+    print(f"Serving recents from: {core.RECENTS_FILE}")
     print()
     print(f"{Style.BRIGHT}Open on your phone (same Wi-Fi):{Style.RESET_ALL}")
-    if host in ('0.0.0.0', '::'):
-        ips = detect_lan_ips()
-        if not ips:
-            ips = ['<this-pc-ip>']
-        for ip in ips:
-            print(f"  {Fore.GREEN}http://{ip}:{port}/?k={token}{Style.RESET_ALL}")
-    else:
-        print(f"  {Fore.GREEN}http://{host}:{port}/?k={token}{Style.RESET_ALL}")
+    wildcard = host in ('0.0.0.0', '::')
+    hosts = (detect_lan_ips() or ['<this-pc-ip>']) if wildcard else [host]
+    for h in hosts:
+        print(f"  {Fore.GREEN}http://{h}:{port}/?k={token}{Style.RESET_ALL}")
     print()
     print(f"Token: {token}  ({token_source})")
     if Image is None:
@@ -871,7 +676,14 @@ def print_banner(host, port, token, token_source):
     print("Press Ctrl+C to stop.")
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def main(argv=None):
+    global TOKEN
+    init(autoreset=True)
     parser = argparse.ArgumentParser(
         description='Instant Slideshow LAN web view: browse recents from any device.')
     parser.add_argument('--host', default='0.0.0.0',
@@ -882,20 +694,18 @@ def main(argv=None):
     parser.add_argument('--recents', help='path to recents.json (default: next to this script)')
     args = parser.parse_args(argv)
 
-    global RECENTS_FILE, TOKEN
     if args.recents:
-        RECENTS_FILE = os.path.abspath(args.recents)
+        core.RECENTS_FILE = os.path.abspath(args.recents)
+    core.cleanup_stale_temp_files()
 
     if args.token:
+        if not _TOKEN_CHARS.match(args.token):
+            parser.error('--token may only use the characters A-Z a-z 0-9 - _ . ~')
         TOKEN = args.token
         token_source = 'from --token'
     else:
         TOKEN = get_or_create_token(TOKEN_FILE)
         token_source = f'stored in {os.path.basename(TOKEN_FILE)}'
-
-    class Server(ThreadingHTTPServer):
-        daemon_threads = True
-        allow_reuse_address = True
 
     try:
         httpd = Server((args.host, args.port), SlideshowHandler)
