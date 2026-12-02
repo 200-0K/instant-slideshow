@@ -118,7 +118,7 @@ class Playlist:
 
 
 _playlists = OrderedDict()   # least recently used first
-_playlists_lock = threading.Lock()
+_playlists_lock = threading.RLock()   # reentrant: _path_at nests under callers
 _MAX_CACHED_PLAYLISTS = 8
 
 
@@ -366,7 +366,12 @@ class SlideshowHandler(BaseHTTPRequestHandler):
             with Image.open(full) as im:
                 # Browsers apply EXIF orientation to the formats they render
                 # themselves; do the same here so a converted TIFF agrees.
-                frame = ImageOps.exif_transpose(im)
+                # Read after load(): some loaders (TIFF in newer Pillow)
+                # rotate while loading, and what's left is what to apply.
+                im.load()
+                frame = im
+                if im.getexif().get(0x0112, 1) != 1:
+                    frame = ImageOps.exif_transpose(im)
                 frame = frame.convert('RGBA' if 'A' in frame.getbands()
                                       or 'transparency' in frame.info else 'RGB')
             buf = io.BytesIO()
@@ -446,8 +451,19 @@ class SlideshowHandler(BaseHTTPRequestHandler):
                               'sort': self._first(params, 'sort')})
 
     @staticmethod
-    def _path_at(pl, idx):
+    def _path_at(pl, idx, version=None):
+        """The file at index idx, checked against the client's version.
+
+        An index only means something against the mapping the client was
+        looking at.  Once the list file is regenerated or another device
+        deletes a slide, index i names a different file; with a version
+        given, that is refused (409) instead of silently answering about -
+        or deleting - the wrong file.
+        """
         with _playlists_lock:
+            if version is not None and version != pl.version:
+                raise ApiError(409, 'the playlist changed since it was loaded; '
+                                    'reload it and try again')
             if not 0 <= idx < len(pl.paths):
                 raise ApiError(404, 'index out of range')
             return pl.paths[idx]
@@ -539,7 +555,7 @@ class SlideshowHandler(BaseHTTPRequestHandler):
     def _api_item(self, params):
         _, pl = self._resolve_params(params)
         idx = self._int(self._first(params, 'i'), 'i')
-        raw = self._path_at(pl, idx)
+        raw = self._path_at(pl, idx, self._first(params, 'v'))
         self._send_json(200, {
             'i': idx,
             'name': os.path.basename(raw),
@@ -599,17 +615,9 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         if send2trash is None:
             raise ApiError(501, 'send2trash is not installed on the server')
 
-        with _playlists_lock:
-            # The index is only meaningful against the mapping the client
-            # was looking at.  If the list file was regenerated or another
-            # device deleted a slide since, index i now names a different
-            # file than the one the user confirmed - refuse, don't guess.
-            if data.get('v') != pl.version:
-                raise ApiError(409, 'the playlist changed since it was loaded; '
-                                    'reload it and try again')
-            if not 0 <= idx < len(pl.paths):
-                raise ApiError(404, 'index out of range')
-            raw = pl.paths[idx]
+        # The version is required here: a missing one never matches, so a
+        # delete can't land on whatever file the index names by now.
+        raw = self._path_at(pl, idx, str(data.get('v')))
         full = locate_media(raw, pl.list_path)
         try:
             send2trash(os.path.normpath(full))
@@ -645,12 +653,12 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         """Checkpoint the web viewer's position into recents.json."""
         entry, pl = self._resolve(data)
         idx = self._int(data.get('i'), 'i')
-        with _playlists_lock:
-            if not pl.paths:
-                raise ApiError(404, 'playlist is empty')
-            idx = max(0, min(idx, len(pl.paths) - 1))
-            raw = pl.paths[idx]
+        with _playlists_lock:   # clamp and look up against one snapshot
             total = len(pl.paths)
+            if not total:
+                raise ApiError(404, 'playlist is empty')
+            idx = max(0, min(idx, total - 1))
+            raw = self._path_at(pl, idx, data.get('v'))
         updated = core.upsert_session(entry['path'], entry['sort'],
                                       last_image=raw, last_index=idx, total=total)
         self._send_json(200, {'ok': updated, 'index': idx, 'total': total})
@@ -696,7 +704,6 @@ def main(argv=None):
 
     if args.recents:
         core.RECENTS_FILE = os.path.abspath(args.recents)
-    core.cleanup_stale_temp_files()
 
     if args.token:
         if not _TOKEN_CHARS.match(args.token):

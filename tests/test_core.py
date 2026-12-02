@@ -1,8 +1,9 @@
 import codecs
 import json
 import os
+import subprocess
+import sys
 import threading
-import time
 from datetime import datetime
 
 import pytest
@@ -11,10 +12,8 @@ import slideshow_core as core
 
 
 def entry(path, **kw):
-    base = {'path': path, 'last_used': '', 'duration': 30, 'sort': 'random', 'seed': None,
-            'last_image': None, 'last_index': None, 'total': None}
-    base.update(kw)
-    return base
+    """A cleaned recents entry; clean_entry fills in every other field."""
+    return core.clean_entry({'path': path, **kw})
 
 
 # --- values -----------------------------------------------------------------
@@ -26,6 +25,13 @@ def entry(path, **kw):
 ])
 def test_clamp_duration(value, expected):
     assert core.clamp_duration(value) == expected
+
+
+@pytest.mark.parametrize('seconds, steps, expected', [
+    (30, 1, 31), (1, -1, 1), (0.5, -1, 0.5), (0.5, 1, 1.5), (3600, 1, 3600), (1.5, -1, 1),
+])
+def test_step_duration(seconds, steps, expected):
+    assert core.step_duration(seconds, steps) == expected
 
 
 def test_duration_for_storage_keeps_fractions_and_tidies_integers():
@@ -47,7 +53,7 @@ def test_clean_entry_rejects_and_repairs_bad_fields():
 
 
 def test_same_session_matches_path_and_optional_sort(tmp_path):
-    e = core.clean_entry(entry(str(tmp_path / 'L.txt'), sort='name'))
+    e = entry(str(tmp_path / 'L.txt'), sort='name')
     assert core.same_session(e, str(tmp_path / 'L.txt'))
     assert core.same_session(e, str(tmp_path / 'L.txt'), 'name')
     assert not core.same_session(e, str(tmp_path / 'L.txt'), 'random')
@@ -61,7 +67,7 @@ def test_load_missing_is_empty():
 
 
 def test_save_then_load_round_trip_without_leftovers(isolated_recents):
-    data = [core.clean_entry(entry(f'/l{i}.txt')) for i in range(core.MAX_RECENTS + 5)]
+    data = [entry(f'/l{i}.txt') for i in range(core.MAX_RECENTS + 5)]
     assert core.save_recents(data)
     loaded = core.load_recents()
     assert loaded == data[:core.MAX_RECENTS]
@@ -70,7 +76,7 @@ def test_save_then_load_round_trip_without_leftovers(isolated_recents):
 
 
 def test_corrupt_main_file_recovers_from_backup(isolated_recents):
-    good = [core.clean_entry(entry('/good.txt'))]
+    good = [entry('/good.txt')]
     core.save_recents(good)
     core.save_recents(good)          # second save copies the first to .bak
     isolated_recents.write_text('[{"path": "/trunc', encoding='utf-8')
@@ -82,7 +88,7 @@ def test_non_list_json_falls_back_to_backup_or_empty(isolated_recents):
     assert core.load_recents() == []
 
 
-def test_update_recents_serialises_concurrent_writers():
+def test_concurrent_threads_do_not_lose_updates():
     """Each thread adds its own session; none may be lost to an interleaving."""
     def worker(i):
         core.upsert_session(f'/list{i}.txt', 'file', create=True, last_index=i)
@@ -97,7 +103,7 @@ def test_update_recents_serialises_concurrent_writers():
 
 
 def test_ensure_seed_is_consistent_under_concurrency(isolated_recents):
-    core.save_recents([core.clean_entry(entry('/l.txt'))])
+    core.save_recents([entry('/l.txt')])
     seeds = []
     threads = [threading.Thread(target=lambda: seeds.append(core.ensure_seed('/l.txt', 'random')))
                for _ in range(16)]
@@ -114,7 +120,7 @@ def test_ensure_seed_unknown_session_returns_none():
 
 
 def test_upsert_session_moves_to_top_and_stamps(isolated_recents):
-    core.save_recents([core.clean_entry(entry('/a.txt')), core.clean_entry(entry('/b.txt'))])
+    core.save_recents([entry('/a.txt'), entry('/b.txt')])
     assert core.upsert_session('/b.txt', 'random', last_index=4, total=10, duration=0.5)
     first = core.load_recents()[0]
     assert first['path'] == os.path.abspath('/b.txt')
@@ -128,22 +134,36 @@ def test_upsert_session_without_create_ignores_unknown_sessions():
 
 
 def test_remove_session_only_removes_that_sort():
-    core.save_recents([core.clean_entry(entry('/a.txt', sort='name')),
-                       core.clean_entry(entry('/a.txt', sort='random'))])
+    core.save_recents([entry('/a.txt', sort='name'),
+                       entry('/a.txt', sort='random')])
     remaining = core.remove_session('/a.txt', 'name')
     assert [e['sort'] for e in remaining] == ['random']
 
 
-def test_cleanup_stale_temp_files_keeps_fresh_ones(isolated_recents):
-    old = f'{isolated_recents}.abc.tmp'
-    fresh = f'{isolated_recents}.def.tmp'
-    for p in (old, fresh):
-        with open(p, 'w') as f:
-            f.write('x')
-    past = time.time() - 3600
-    os.utime(old, (past, past))
-    core.cleanup_stale_temp_files()
-    assert not os.path.exists(old) and os.path.exists(fresh)
+def test_edits_from_separate_processes_are_not_lost(isolated_recents):
+    """The desktop app and the web server are two processes on one file."""
+    script = (
+        'import sys; sys.path.insert(0, sys.argv[1]); import slideshow_core as core; '
+        'core.RECENTS_FILE = sys.argv[2]; '
+        '[core.upsert_session(f"/p{sys.argv[3]}_{i}.txt", "file", create=True) for i in range(10)]'
+    )
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    procs = [subprocess.Popen([sys.executable, '-c', script, root, str(isolated_recents), str(n)])
+             for n in range(4)]
+    assert all(p.wait(60) == 0 for p in procs)
+    assert len(core.load_recents()) == 40
+
+
+def test_edit_recents_discards_on_error_and_skips_unchanged_saves(isolated_recents):
+    core.save_recents([entry('/a.txt')])
+    mtime = os.stat(isolated_recents).st_mtime_ns
+    with core.edit_recents():
+        pass
+    assert os.stat(isolated_recents).st_mtime_ns == mtime
+    with pytest.raises(RuntimeError), core.edit_recents() as recents:
+        recents.clear()
+        raise RuntimeError
+    assert len(core.load_recents()) == 1
 
 
 def test_migrate_legacy_state(isolated_recents):

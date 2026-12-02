@@ -52,20 +52,29 @@ def start(show):
     return show
 
 
+class StepClock:
+    """Replaces the frame clock: no waiting, and a hook on every iteration."""
+
+    def __init__(self, on_tick):
+        self.count = 0
+        self.on_tick = on_tick
+
+    def tick(self, fps=0):
+        self.count += 1
+        self.on_tick(self.count)
+        return 0
+
+
 def drive(show, iterations, events=()):
     """Run the real main loop for a number of iterations."""
     for event in events:
         pygame.event.post(event)
-    count = [0]
 
-    class Clock:
-        def tick(self, fps=0):
-            count[0] += 1
-            if count[0] >= iterations:
-                show.running = False
-            return 0
+    def stop_after(count):
+        if count >= iterations:
+            show.running = False
 
-    show.clock = Clock()
+    show.clock = StepClock(stop_after)
     show.running = True
     show.run()
 
@@ -102,7 +111,7 @@ def test_static_decode_fits_window(make_image):
 @pytest.mark.parametrize('orientation, expected', [(1, (800, 400)), (3, (800, 400)), (6, (300, 600)), (8, (300, 600))])
 def test_exif_orientation_is_applied(make_image, orientation, expected):
     job = finish(make_job(make_image(f'o{orientation}.jpg', (400, 200), orientation=orientation)))
-    assert (job.display_w, job.display_h) == expected
+    assert job.display_size == expected
     assert job.surfaces[0].get_size() == expected
 
 
@@ -197,13 +206,13 @@ def test_duration_is_clamped(make_list, duration, expected_ms):
     assert show.slide_duration == expected_ms
 
 
-def test_adjust_duration_never_raises_a_short_duration(make_list):
+def test_step_duration_never_raises_a_short_duration(make_list):
     show = S.InstantSlideshow(make_list(['a.jpg']), duration=0.5)
-    show._adjust_duration(-1000)
+    show._step_duration(-1)
     assert show.slide_duration == 500
-    show._adjust_duration(1000)
+    show._step_duration(1)
     assert show.slide_duration == 1500
-    show._adjust_duration(-1000)
+    show._step_duration(-1)
     assert show.slide_duration == 1000
 
 
@@ -250,16 +259,12 @@ def test_play_cancels_workers_and_saves_position(make_image, make_list):
     before = threading.active_count()
     show = S.InstantSlideshow(path, sort_order='file')
 
-    count = [0]
+    def on_tick(count):
+        if count == 3:
+            show.next_image()
+            pygame.event.post(pygame.event.Event(pygame.QUIT))
 
-    class Clock:
-        def tick(self, fps=0):
-            count[0] += 1
-            if count[0] == 3:
-                show.next_image()
-                pygame.event.post(pygame.event.Event(pygame.QUIT))
-
-    show.clock = Clock()
+    show.clock = StepClock(on_tick)
     assert show.play() == 'exit'
     wait_for(lambda: threading.active_count() <= before, timeout=3)
     entry = core.load_recents()[0]
@@ -288,7 +293,7 @@ def test_keyboard_and_buttons_through_the_loop(make_image, make_list):
     assert show.current_index == 1
     drive(show, 2, events=[pygame.event.Event(pygame.KEYDOWN, key=pygame.K_SPACE, mod=0, unicode=' ', scancode=0)])
     assert show.paused
-    pos = show.hit_rects['back'].center
+    pos = show.buttons['back'][0].center
     drive(show, 2, events=[pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=pos),
                            pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=pos)])
     assert not show.running and show.next_action == 'picker'
@@ -337,3 +342,27 @@ def test_main_last_with_file_resumes_that_list(make_list, monkeypatch):
 def test_main_without_recents_or_selection_exits_cleanly(monkeypatch):
     monkeypatch.setattr(S.FilePicker, 'run', lambda self: None)
     assert S.main(['--last']) == 0
+
+
+def test_picker_reuses_existence_checks_when_removing(make_list, monkeypatch):
+    lists = [make_list([f'{i}.jpg']) for i in range(3)]
+    for path in lists:
+        core.upsert_session(path, 'file', create=True)
+    picker = S.FilePicker()
+    checked = []
+    real_exists = os.path.exists
+    monkeypatch.setattr(S.os.path, 'exists', lambda p: (checked.append(p), real_exists(p))[1])
+    picker._remove_recent(0)
+    assert not set(checked) & set(lists)       # no list file re-checked
+    assert len(picker.recents) == 2 and all(picker._existence)
+
+
+def test_window_drag_needs_a_real_move():
+    drag = S.WindowDrag()
+    drag.press((10, 10))
+    drag.motion((12, 13))
+    assert not drag.dragging
+    drag.motion((10, 17))
+    assert drag.dragging
+    drag.reset()
+    assert not drag.pending and not drag.dragging

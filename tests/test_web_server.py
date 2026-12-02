@@ -139,12 +139,19 @@ def test_concurrent_first_requests_agree_on_one_order(client, slideshow):
 
 # --- images --------------------------------------------------------------------
 
+def jpeg_index(client, slideshow):
+    """An index holding a JPEG (the order is a fresh shuffle each test)."""
+    return next(i for i in range(12)
+                if client.json('GET', f'/api/item?{q(slideshow, i=i)}')[1]['name'].endswith('.jpg'))
+
+
 def test_image_is_streamed_and_revalidates_with_304(client, slideshow):
-    resp, body = client.request('GET', f'/api/image?{q(slideshow, i=0, v="1")}')
+    i = jpeg_index(client, slideshow)
+    resp, body = client.request('GET', f'/api/image?{q(slideshow, i=i, v="1")}')
     assert resp.status == 200 and resp.getheader('Content-Type') == 'image/jpeg'
     assert body[:2] == b'\xff\xd8' and int(resp.getheader('Content-Length')) == len(body)
     etag = resp.getheader('ETag')
-    resp, body = client.request('GET', f'/api/image?{q(slideshow, i=0, v="1")}',
+    resp, body = client.request('GET', f'/api/image?{q(slideshow, i=i, v="1")}',
                                 headers={'If-None-Match': etag})
     assert resp.status == 304 and body == b''
     # A 304 must not claim a zero-length representation.
@@ -185,6 +192,15 @@ def test_delete_checks_the_version(client, slideshow, monkeypatch):
     assert status == 200 and data['total'] == 11 and data['index'] == 3
     assert data['version'] != pl['version']
     assert [os.path.basename(p) for p in trashed] == [item['name']]
+
+
+def test_stale_version_is_refused_for_items_and_sessions(client, slideshow):
+    _, pl = client.json('GET', f'/api/playlist?{q(slideshow)}')
+    assert client.json('GET', f'/api/item?{q(slideshow, i=0, v=pl["version"])}')[0] == 200
+    assert client.json('GET', f'/api/item?{q(slideshow, i=0, v="stale")}')[0] == 409
+    status, _ = client.json('POST', '/api/session',
+                            body={'id': slideshow['id'], 'sort': 'random', 'i': 2, 'v': 'stale'})
+    assert status == 409 and core.load_recents()[0]['last_index'] is None
 
 
 def test_delete_after_list_regenerated_is_refused(client, slideshow, monkeypatch):

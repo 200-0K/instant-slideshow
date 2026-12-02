@@ -7,9 +7,9 @@ __pycache__/
 # User-local state
 recents.json
 recents.json.bak
-recents.json*.tmp
+recents.json.tmp
 last_selected_list.txt
 web_token.txt
 *.bat
 !run_web.bat
-bak
+bakrecents.json.lock

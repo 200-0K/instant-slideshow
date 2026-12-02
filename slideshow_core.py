@@ -17,16 +17,20 @@ two entries, each with its own position.
 """
 
 import codecs
-import glob
 import json
 import math
 import os
 import random
 import shutil
-import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
+
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
 
 from colorama import Fore
 
@@ -49,11 +53,13 @@ MAX_DURATION = 3600
 VALID_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif',
                     '.webp', '.pcx', '.tga')
 
-# Serialises read-modify-write cycles on recents.json within one process.  The
-# web server handles requests on many threads; without this two of them can
-# both read, both change different fields, and the second save silently drops
-# the first one's change.
-_recents_lock = threading.RLock()
+# Read-modify-write cycles on recents.json are serialised (see edit_recents):
+# by this lock between the web server's request threads, and by an OS lock on
+# recents.json.lock between the desktop app and the web server.  Without it
+# two writers both read, both change different entries, and the second save
+# silently drops the first one's change.
+_recents_lock = threading.Lock()
+_LOCK_TIMEOUT = 2.0
 
 
 def warn(message):
@@ -67,15 +73,25 @@ def normalize_path(path):
     return os.path.normcase(os.path.abspath(path))
 
 
-def clamp_duration(seconds, default=DEFAULT_DURATION):
+def clamp_duration(seconds):
     """Slide duration in seconds as a float within [MIN, MAX]."""
     try:
         seconds = float(seconds)
     except (TypeError, ValueError):
-        seconds = float(default)
+        seconds = float(DEFAULT_DURATION)
     if math.isnan(seconds):
-        seconds = float(default)
+        seconds = float(DEFAULT_DURATION)
     return min(MAX_DURATION, max(MIN_DURATION, seconds))
+
+
+def step_duration(seconds, steps):
+    """Move a duration by whole seconds, as the +/- controls and wheel do.
+
+    Steps stop at 1s, but never raise a shorter duration set with -d:
+    stepping down from 0.5s leaves it at 0.5s.
+    """
+    floor = min(seconds, 1)
+    return max(floor, min(MAX_DURATION, seconds + steps))
 
 
 def duration_for_storage(seconds):
@@ -205,20 +221,17 @@ def _replace(src, dst):
 def save_recents(recents):
     """Write recents.json atomically; returns True on success.
 
-    The data goes to a uniquely named temp file in the same directory, is
-    flushed to disk, and is renamed over the real file, so a reader sees the
-    whole old file or the whole new one.  The temp name is unique per write:
-    a shared name let two concurrent writers interleave into one file, and let
-    one writer's cleanup delete another's file before its rename.
+    The data goes to a temp file in the same directory, is flushed to disk,
+    and is renamed over the real file, so a reader sees the whole old file or
+    the whole new one.  Callers that read first go through edit_recents,
+    whose lock is also what keeps two writers off the one temp file; a temp
+    file left by a killed writer is simply overwritten by the next save.
     """
     path = RECENTS_FILE
+    tmp = f'{path}.tmp'
     data = json.dumps(recents[:MAX_RECENTS], indent=2, ensure_ascii=False)
-    directory = os.path.dirname(path) or '.'
-    tmp = None
     try:
-        fd, tmp = tempfile.mkstemp(prefix=f'{os.path.basename(path)}.',
-                                   suffix='.tmp', dir=directory)
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        with open(tmp, 'w', encoding='utf-8') as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())   # survive power loss, not just process death
@@ -232,54 +245,80 @@ def save_recents(recents):
         return True
     except OSError as e:
         warn(f'Warning: could not save {os.path.basename(path)}: {e}')
-        if tmp:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
         return False
 
 
-def update_recents(mutate):
-    """Load, mutate in place, save if mutate returned truthy; returns the list.
+@contextmanager
+def _interprocess_lock():
+    """Exclusive OS lock on recents.json.lock, shared with the other app.
 
-    The whole cycle runs under one lock, so concurrent updates in this
-    process apply one after the other instead of overwriting each other.
+    Best effort: if it can't be had within _LOCK_TIMEOUT (a stuck process,
+    a filesystem without locking) the edit goes ahead unlocked rather than
+    losing the save altogether.
     """
-    with _recents_lock:
+    fd = None
+    try:
+        fd = os.open(f'{RECENTS_FILE}.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + _LOCK_TIMEOUT
+        while True:
+            try:
+                if os.name == 'nt':
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.01)
+    except OSError as e:
+        warn(f'Warning: could not lock {os.path.basename(RECENTS_FILE)}: {e}')
+        if fd is not None:
+            os.close(fd)
+        fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                if os.name == 'nt':
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            finally:
+                os.close(fd)     # closing also releases a flock
+
+
+@contextmanager
+def edit_recents():
+    """Load recents for changing in place; saves on exit if anything changed.
+
+        with edit_recents() as recents:
+            recents.insert(0, entry)
+
+    The whole cycle holds the locks above, so concurrent edits - other
+    request threads, or the other app - apply one after the other.  Not
+    reentrant.  An exception inside the block discards the edit.
+    """
+    with _recents_lock, _interprocess_lock():
         recents = load_recents()
-        if mutate(recents):
+        before = [dict(e) for e in recents]
+        yield recents
+        if recents != before:
             save_recents(recents)
-        return recents
-
-
-def cleanup_stale_temp_files(max_age=60):
-    """Remove temp files a killed writer left behind.
-
-    Only files older than max_age seconds: a younger one may belong to a
-    write in progress in the other app.  Run once at startup, not per load.
-    """
-    pattern = f'{glob.escape(RECENTS_FILE)}.*tmp'
-    cutoff = time.time() - max_age
-    for tmp in glob.glob(pattern):
-        try:
-            if os.path.getmtime(tmp) < cutoff:
-                os.remove(tmp)
-        except OSError:
-            pass
 
 
 def migrate_legacy_state():
     """Turn the pre-recents last_selected_list.txt into a recents entry."""
-    if os.path.exists(RECENTS_FILE) or not os.path.exists(LEGACY_STATE_FILE):
+    if not os.path.exists(LEGACY_STATE_FILE):
         return
     try:
         with open(LEGACY_STATE_FILE, encoding='utf-8') as f:
             legacy_path = f.read().strip()
         if legacy_path:
-            save_recents([clean_entry({'path': legacy_path,
-                                       'last_used': now_iso()})])
-            print('Migrated legacy state file to recents.json')
+            with edit_recents() as recents:
+                if not recents:
+                    recents.append(clean_entry({'path': legacy_path,
+                                                'last_used': now_iso()}))
+                    print('Migrated legacy state file to recents.json')
     except OSError as e:
         warn(f'Warning: could not migrate legacy state file: {e}')
     try:
@@ -298,9 +337,7 @@ def upsert_session(path, sort, create=False, **fields):
     whether an entry was written.
     """
     path = os.path.abspath(path)
-    written = []
-
-    def mutate(recents):
+    with edit_recents() as recents:
         entry = find_entry(recents, path, sort)
         if entry is None:
             if not create:
@@ -313,22 +350,16 @@ def upsert_session(path, sort, create=False, **fields):
         if 'duration' in fields:
             entry['duration'] = duration_for_storage(fields['duration'])
         recents.insert(0, entry)
-        written.append(entry)
-        return True
-
-    update_recents(mutate)
-    return bool(written)
+    return True
 
 
 def remove_session(path, sort):
-    """Drop one session from recents.json."""
-    def mutate(recents):
+    """Drop one session from recents.json; returns the remaining list."""
+    with edit_recents() as recents:
         entry = find_entry(recents, path, sort)
-        if entry is None:
-            return False
-        recents.remove(entry)
-        return True
-    return update_recents(mutate)
+        if entry is not None:
+            recents.remove(entry)
+    return recents
 
 
 def ensure_seed(path, sort):
@@ -338,23 +369,15 @@ def ensure_seed(path, sort):
     rebuild deals the slides out in a new order and saved indices point at
     different files.  Check and write happen under the lock: two requests
     that both saw "no seed" used to save different ones, and each built its
-    playlist from its own.
+    playlist from its own.  Returns None for an unknown session.
     """
-    result = []
-
-    def mutate(recents):
+    with edit_recents() as recents:
         entry = find_entry(recents, path, sort)
         if entry is None:
-            return False
+            return None
         if entry['seed'] is None:
             entry['seed'] = random.randrange(2**31)
-            result.append(entry['seed'])
-            return True
-        result.append(entry['seed'])
-        return False
-
-    update_recents(mutate)
-    return result[0] if result else None
+    return entry['seed']
 
 
 # --- Display text -------------------------------------------------------------
@@ -382,31 +405,30 @@ def format_ago(iso, now=None):
 
 def progress_percent(entry):
     """Rounded percentage through the list, or None if not started."""
-    total = entry.get('total')
-    if entry.get('last_image') is None or not total:
+    total = entry['total']
+    if entry['last_image'] is None or not total:
         return None
-    return int(round((entry.get('last_index') or 0) / total * 100))
+    return int(round((entry['last_index'] or 0) / total * 100))
 
 
 def row_meta(entry):
-    """The one-line summary shown under a recents row on both front ends."""
-    total = entry.get('total')
-    last_index = entry.get('last_index')
+    """The one-line summary shown under a recents row on both front ends.
+
+    Takes a cleaned entry (see clean_entry), so every field is present.
+    """
+    total = entry['total']
     parts = []
-    if entry.get('last_image') is None:
+    if entry['last_image'] is None:
         if total:
             parts.append(f'{total} images')
         parts.append('not started')
-    elif last_index is not None and total:
-        parts.append(f'stopped at {last_index + 1}/{total} '
+    elif entry['last_index'] is not None and total:
+        parts.append(f"stopped at {entry['last_index'] + 1}/{total} "
                      f'({progress_percent(entry)}%)')
     elif total:
         parts.append(f'{total} images')
-    if entry.get('duration') is not None:
-        parts.append(f"{entry['duration']}s")
-    if entry.get('sort'):
-        parts.append(entry['sort'])
-    ago = format_ago(entry.get('last_used'))
+    parts += [f"{entry['duration']}s", entry['sort']]
+    ago = format_ago(entry['last_used'])
     if ago:
         parts.append(ago)
     return ' • '.join(parts)

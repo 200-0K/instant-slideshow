@@ -433,6 +433,10 @@
     let data = null;
     try { data = await res.json(); } catch (e) { /* non-JSON error body */ }
     if (!res.ok) {
+      // 409: the server's index -> file mapping moved on (the list file was
+      // regenerated, or another device deleted a slide).  Every request that
+      // names a slide by index can see it, so it is handled here, once.
+      if (res.status === 409 && viewerOpen) reloadPlaylist();
       const err = new Error((data && data.error) || ('HTTP ' + res.status));
       err.status = res.status;
       throw err;
@@ -529,24 +533,49 @@
     im.src = imageUrl(n);
   }
 
+  function playlistUrl(id, sort) {
+    return '/api/playlist?id=' + encodeURIComponent(id) + '&sort=' + encodeURIComponent(sort);
+  }
+
+  // Adopt a playlist mapping and show slide i of it.  Everything cached per
+  // index described the old mapping, so it goes.  False if the list is empty.
+  function applyPlaylist(total, version, i, save) {
+    state.names.clear();
+    preloaded.clear();
+    if (!total) return false;
+    state.total = total;
+    state.version = version || '';
+    show(i, { reset: true, save: save });
+    return true;
+  }
+
+  let reloading = null;
+
+  // Re-read the playlist after a 409, keeping the position.  Several
+  // in-flight requests can hit the same 409, so one reload serves them all.
+  function reloadPlaylist() {
+    if (!reloading) {
+      reloading = getJSON(playlistUrl(state.id, state.sort))
+        .then((data) => {
+          if (!applyPlaylist(data.total, data.version,
+                             Math.min(state.index, data.total - 1), false)) closeViewer();
+        })
+        .catch((e) => showBanner('Could not reload the slideshow: ' + e.message, true))
+        .finally(() => { reloading = null; });
+    }
+    return reloading;
+  }
+
   async function openViewer(item) {
     try {
-      const data = await getJSON('/api/playlist?id=' + encodeURIComponent(item.id) +
-                                 '&sort=' + encodeURIComponent(item.sort));
+      const data = await getJSON(playlistUrl(item.id, item.sort));
       if (!data.total) {
         showBanner('This slideshow list is empty.');
         return;
       }
       state.id = data.id;
       state.sort = data.sort;
-      state.total = data.total;
-      state.version = data.version || '';
       state.durationMs = Math.max(100, (data.duration || 30) * 1000);
-      state.names.clear();
-      preloaded.clear();
-      // A fresh session: the dedupe below compares indices only, so a value
-      // left over from the previous list would skip this list's first save.
-      lastSent = -1;
 
       viewerOpen = true;
       els.viewer.hidden = false;
@@ -554,7 +583,7 @@
       history.pushState({ viewer: true }, '');
       pushed = true;
 
-      show(data.index, { reset: true, save: false });
+      applyPlaylist(data.total, data.version, data.index, false);
       state.lastTick = performance.now();
       raf = requestAnimationFrame(tick);
       setPlaying(true, true);
@@ -609,7 +638,8 @@
     const id = state.id, version = state.version;
     try {
       const data = await getJSON('/api/item?id=' + encodeURIComponent(id) +
-                                 '&sort=' + encodeURIComponent(state.sort) + '&i=' + i);
+                                 '&sort=' + encodeURIComponent(state.sort) + '&i=' + i +
+                                 '&v=' + encodeURIComponent(version));
       if (state.id !== id || state.version !== version) return;
       state.names.set(i, data.name);
       if (viewerOpen && state.index === i) els.captionName.textContent = data.name;
@@ -705,43 +735,20 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: state.id, sort: state.sort, i, v: state.version }),
       });
-      state.names.clear();
-      preloaded.clear();
-      if (!data.total) {
+      // The new version also makes the next session save go out even though
+      // the index is unchanged, so recents.json stops naming the trashed file.
+      if (!applyPlaylist(data.total, data.version, data.index, true)) {
         closeViewer();
         showBanner('Playlist is empty now.');
-        return;
       }
-      state.total = data.total;
-      state.version = data.version || state.version;
-      // The deleted slide had the same index as this one, so without this
-      // the dedup in flushSession would skip the write and recents.json
-      // would keep pointing at the file we just trashed.
-      lastSent = -1;
-      show(data.index, { reset: true });
     } catch (e) {
       if (e.status === 409) {
-        await reloadPlaylist();
+        await reloadPlaylist();    // already started by getJSON; this waits for it
         showBanner('The list changed on the PC, so nothing was deleted. ' +
                    'It has been reloaded - check the image and try again.');
       } else {
         showBanner('Delete failed: ' + e.message, true);
       }
-    }
-  }
-
-  async function reloadPlaylist() {
-    try {
-      const data = await getJSON('/api/playlist?id=' + encodeURIComponent(state.id) +
-                                 '&sort=' + encodeURIComponent(state.sort));
-      state.names.clear();
-      preloaded.clear();
-      if (!data.total) { closeViewer(); return; }
-      state.total = data.total;
-      state.version = data.version || '';
-      show(Math.min(state.index, data.total - 1), { reset: true, save: false });
-    } catch (e) {
-      showBanner('Could not reload the slideshow: ' + e.message, true);
     }
   }
 
@@ -822,7 +829,10 @@
   // -- session sync --
 
   let sessionTimer = 0;
-  let lastSent = -1;
+  // What the last save described.  Keyed on the list and its version as well
+  // as the index: the same index in another list, or after a delete, is a
+  // different slide and must still be saved.
+  let lastSent = '';
 
   function scheduleSessionSave() {
     clearTimeout(sessionTimer);
@@ -831,12 +841,14 @@
 
   function flushSession(keepalive) {
     clearTimeout(sessionTimer);
-    if (!state.id || !state.total || state.index === lastSent) return null;
-    lastSent = state.index;
+    if (!state.id || !state.total) return null;
+    const key = [state.id, state.sort, state.version, state.index].join('|');
+    if (key === lastSent) return null;
+    lastSent = key;
     return fetch(withK('/api/session'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: state.id, sort: state.sort, i: state.index }),
+      body: JSON.stringify({ id: state.id, sort: state.sort, i: state.index, v: state.version }),
       keepalive: !!keepalive,
     }).catch(() => {});
   }
