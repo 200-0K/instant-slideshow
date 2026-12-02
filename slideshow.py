@@ -1,27 +1,38 @@
-import pygame
-import sys
-import os
-import shutil
-import json
-import random
-import ctypes
-import subprocess
-import threading
-import queue
-from datetime import datetime
-from PIL import Image
+"""Instant Slideshow - borderless desktop viewer for a text file of image paths.
+
+Run without arguments for the picker, or see --help for the command line.
+Settings, positions and the recents list are shared with web_server.py
+through slideshow_core.
+"""
+
 import argparse
+import base64
+import ctypes
+import itertools
 import math
-from colorama import init, Fore, Style
+import os
+import queue
+import subprocess
+import sys
+import threading
+
+import pygame
+from colorama import Fore, Style, init
+from PIL import Image
 from send2trash import send2trash
 
-# --- Resampling filter compatibility (Pillow 8.x vs 9+) ----------------------
-try:
-    _LANCZOS = Image.Resampling.LANCZOS
-    _BILINEAR = Image.Resampling.BILINEAR
-except AttributeError:
-    _LANCZOS = getattr(Image, 'LANCZOS', getattr(Image, 'ANTIALIAS', Image.BICUBIC))
-    _BILINEAR = getattr(Image, 'BILINEAR', Image.LINEAR)
+import slideshow_core as core
+
+_LANCZOS = Image.Resampling.LANCZOS
+_BILINEAR = Image.Resampling.BILINEAR
+
+
+def fit_within(size, box):
+    """Largest (w, h) with size's aspect ratio that fits inside box."""
+    w, h = size
+    box_w, box_h = box
+    ratio = min(box_w / w, box_h / h)
+    return max(1, int(w * ratio)), max(1, int(h * ratio))
 
 
 def _cap_pixels(size, max_pixels):
@@ -48,7 +59,7 @@ def _is_opaque(rgba_frame):
     """
     try:
         return rgba_frame.getchannel('A').getextrema()[0] == 255
-    except Exception:
+    except (ValueError, OSError):
         return False
 
 
@@ -109,20 +120,18 @@ _DECODE_QUEUE_BYTES = 64 * 1024 * 1024
 _DECODE_QUEUE_MIN = 2
 _DECODE_QUEUE_MAX = 64
 
-# GIF stores delays in centiseconds, so under 20ms means "unspecified" rather
-# than "as fast as possible"; browsers substitute 100ms.  That is a GIF quirk
-# only - a 60fps WebP or APNG with real 16ms delays must not be dragged to
-# 10fps - so the floor is applied per format.  A zero or missing delay falls
-# back for every format: the frame advance loop steps its clock by the frame's
-# own duration, so a literal 0 would wedge it.
-_GIF_MIN_FRAME_MS = 20
-_GIF_DEFAULT_FRAME_MS = 100
+# How many images may be decoding at once, process-wide.  Normal playback
+# needs two (the current slide and the prefetch).  A cancelled job keeps
+# decoding until its current frame is done - a big photo has no cancellation
+# point at all - so without a cap, scrolling quickly through large photos
+# ran one full-resolution decode per notch side by side: a dozen threads and
+# a few hundred MB of pixels, all fighting the slide actually wanted.
+_DECODE_SLOTS = threading.BoundedSemaphore(2)
 
 # Ceilings on full-loop playback, applied by _gif_holds_slide: a GIF whose
 # length is not known yet is held for at most FACTOR slide durations, and
-# nothing is held past MS.
+# nothing is held past core.ANIMATION_MAX_HOLD_MS.
 _GIF_MAX_HOLD_FACTOR = 3
-_GIF_MAX_HOLD_MS = 60000
 
 # gif_total_duration while the worker has not reached EOF.
 _GIF_DURATION_UNKNOWN = float('inf')
@@ -132,143 +141,41 @@ _GIF_DURATION_UNKNOWN = float('inf')
 # anyone opening a TIFF wants.
 _ANIMATED_FORMATS = ('GIF', 'WEBP', 'PNG')
 
-# How long a slide may be decoding before the centred "Loading..." indicator
-# appears.  Short enough to catch a slow photo, long enough that quick ones
-# don't flash a spinner.
-_LOADER_DELAY_MS = 120
+# EXIF orientation -> the transpose that undoes it (as ImageOps.exif_transpose).
+_EXIF_TRANSPOSE = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
+_AXIS_SWAPS = frozenset({Image.Transpose.TRANSPOSE, Image.Transpose.TRANSVERSE,
+                         Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270})
 
 # How often the resume position is checkpointed to disk while running, so a
 # crash or power loss costs at most this much progress.  Writes are skipped
 # when the position hasn't moved, so this is cheap on a paused slideshow.
 _CHECKPOINT_MS = 15000
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-STATE_FILE = os.path.join(SCRIPT_DIR, 'last_selected_list.txt')
-RECENTS_FILE = os.path.join(SCRIPT_DIR, 'recents.json')
-MAX_RECENTS = 50
+
+class SlideshowError(Exception):
+    """A list that can't be played (missing file, no images)."""
 
 
-def load_recents():
-    """Load recents list, migrating the legacy STATE_FILE on first run."""
-    if not os.path.exists(RECENTS_FILE) and os.path.exists(STATE_FILE):
+def load_local_font(size):
+    if os.path.exists(core.FONT_PATH):
         try:
-            with open(STATE_FILE, 'r', encoding='utf-8') as f:
-                legacy_path = f.read().strip()
-            if legacy_path:
-                entry = {
-                    'path': legacy_path,
-                    'last_used': datetime.now().isoformat(timespec='seconds'),
-                    'duration': 30,
-                    'sort': 'random',
-                }
-                save_recents([entry])
-                print(f"{Fore.CYAN}Migrated legacy state file to recents.json")
-        except Exception as e:
-            print(f"{Fore.YELLOW}Warning: could not migrate legacy state file: {e}")
-        try:
-            os.remove(STATE_FILE)
-        except Exception:
-            pass
-
-    # A process killed mid-write can leave the temp file behind.  It's never
-    # read (os.replace is what publishes a write), so just tidy it away.
-    tmp = f'{RECENTS_FILE}.tmp'
-    if os.path.exists(tmp):
-        try:
-            os.remove(tmp)
-        except Exception:
-            pass
-
-    if not os.path.exists(RECENTS_FILE):
-        # Main file missing but a backup survived (e.g. crash between the
-        # backup copy and the rename) - recover from it.
-        if os.path.exists(f'{RECENTS_FILE}.bak'):
-            try:
-                recovered = _read_recents_file(f'{RECENTS_FILE}.bak')
-                if recovered is not None:
-                    print(f"{Fore.YELLOW}Recovered recents from backup.")
-                    return recovered
-            except Exception:
-                pass
-        return []
-
-    try:
-        cleaned = _read_recents_file(RECENTS_FILE)
-        if cleaned is not None:
-            return cleaned
-        print(f"{Fore.YELLOW}Warning: recents.json has unexpected contents.")
-    except Exception as e:
-        print(f"{Fore.YELLOW}Warning: could not read recents.json: {e}")
-
-    # Main file is corrupt or truncated - try the backup before giving up.
-    if os.path.exists(f'{RECENTS_FILE}.bak'):
-        try:
-            recovered = _read_recents_file(f'{RECENTS_FILE}.bak')
-            if recovered is not None:
-                print(f"{Fore.YELLOW}Recovered recents from backup.")
-                return recovered
-        except Exception as e:
-            print(f"{Fore.YELLOW}Warning: backup unreadable too: {e}")
-    return []
+            return pygame.font.Font(core.FONT_PATH, size)
+        except (OSError, pygame.error) as e:
+            print(f"Failed to load local font: {e}")
+    return None
 
 
-def save_recents(recents):
-    """Write recents.json atomically so a crash can't leave a truncated file.
-
-    Writes to a temp file in the same directory, flushes it all the way to
-    disk, keeps the previous good copy as a .bak, then renames into place.
-    os.replace is atomic on POSIX and on Windows, so a reader either sees the
-    whole old file or the whole new one - never a half-written one.
-    """
-    data = json.dumps(recents[:MAX_RECENTS], indent=2, ensure_ascii=False)
-    tmp = f'{RECENTS_FILE}.tmp'
-    try:
-        with open(tmp, 'w', encoding='utf-8') as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())   # survive power loss, not just process death
-
-        # Keep the last known-good file so a torn rename still leaves a copy.
-        if os.path.exists(RECENTS_FILE):
-            try:
-                shutil.copy2(RECENTS_FILE, f'{RECENTS_FILE}.bak')
-            except Exception:
-                pass
-
-        os.replace(tmp, RECENTS_FILE)
-    except Exception as e:
-        print(f"{Fore.YELLOW}Warning: could not save recents.json: {e}")
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except Exception:
-            pass
-
-
-def _read_recents_file(path):
-    """Parse one recents file, returning a cleaned list or None if unusable."""
-    with open(path, 'r', encoding='utf-8') as f:
-        data = json.load(f)
-    if not isinstance(data, list):
-        return None
-    cleaned = []
-    for item in data:
-        if isinstance(item, dict) and 'path' in item:
-            try:
-                duration = int(item.get('duration', 30))
-            except (TypeError, ValueError):
-                duration = 30
-            cleaned.append({
-                'path': item['path'],
-                'last_used': item.get('last_used', ''),
-                'duration': duration,
-                'sort': item.get('sort', 'random'),
-                'seed': item.get('seed'),
-                'last_image': item.get('last_image'),
-                'last_index': item.get('last_index'),
-                'total': item.get('total'),
-            })
-    return cleaned
+def ui_font(size, bold=False):
+    """The bundled font, or Arial when it is missing."""
+    return load_local_font(size) or pygame.font.SysFont('arial', size, bold=bold)
 
 
 def draw_close_x(surface, rect, color, pad=6, width=2):
@@ -276,18 +183,10 @@ def draw_close_x(surface, rect, color, pad=6, width=2):
     pygame.draw.line(surface, color, (rect.left + pad, rect.bottom - pad), (rect.right - pad, rect.top + pad), width)
 
 
-def _same_session(entry, path, sort=None):
-    """Check whether a recents entry matches the given path and optional sort."""
-    if os.path.abspath(entry['path']) != os.path.abspath(path):
-        return False
-    if sort is not None and entry.get('sort', 'random') != sort:
-        return False
-    return True
-
-
-def draw_tooltip(surface, font, mouse_pos, text, width, height):
-    """Draw a small tooltip near the cursor, clamped to the given surface size."""
+def draw_tooltip(surface, font, mouse_pos, text):
+    """Draw a small tooltip near the cursor, clamped to the surface."""
     pad = 6
+    width, height = surface.get_size()
     tooltip_surf = font.render(text, True, (255, 255, 255))
     tw, th = tooltip_surf.get_size()
     rect = pygame.Rect(mouse_pos[0] + 12, mouse_pos[1] + 12, tw + pad * 2, th + pad * 2)
@@ -298,56 +197,90 @@ def draw_tooltip(surface, font, mouse_pos, text, width, height):
     surface.blit(tooltip_surf, (rect.left + pad, rect.top + pad))
 
 
-def load_local_font(size):
-    path = os.path.join(SCRIPT_DIR, 'fonts', 'Noto_Sans', 'NotoSans-Regular.ttf')
-    if os.path.exists(path):
-        try:
-            return pygame.font.Font(path, size)
-        except Exception as e:
-            print(f"Failed to load local font: {e}")
-    return None
-
-
-def add_recent(path, duration, sort_order, seed=None, last_image=None, last_index=None, total=None):
-    '''Add or update a recent entry, moving it to the top.'''
-    path = os.path.abspath(path)
-    recents = load_recents()
-    recents = [r for r in recents if not _same_session(r, path, sort_order)]
-    recents.insert(0, {
-        'path': path,
-        'last_used': datetime.now().isoformat(timespec='seconds'),
-        'duration': int(duration),
-        'sort': sort_order,
-        'seed': seed,
-        'last_image': last_image,
-        'last_index': last_index,
-        'total': total,
-    })
-    save_recents(recents)
-
-
-def save_session_state(path, duration, sort_order, seed, last_image, last_index=None, total=None):
-    '''Update the session state of an existing recent entry, in place.'''
-    recents = load_recents()
-    entry = next((r for r in recents if _same_session(r, path, sort_order)), None)
-    if entry is None:
-        return
-    entry['duration'] = int(duration)
-    entry['sort'] = sort_order
-    entry['seed'] = seed
-    entry['last_image'] = last_image
-    entry['last_index'] = last_index
-    entry['total'] = total
-    save_recents(recents)
-
-init(autoreset=True)
+def draw_spinner_arc(surface, center, radius, width):
+    """One quarter-circle arc that rotates with the clock."""
+    cx, cy = center
+    start = math.radians((pygame.time.get_ticks() / 3) % 360)
+    pygame.draw.arc(surface, (255, 255, 255),
+                    (cx - radius, cy - radius, radius * 2, radius * 2),
+                    start, start + math.radians(90), width)
 
 
 class POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
-pygame.init()
+def move_window_to_cursor(offset):
+    """Drag the borderless window so `offset` stays under the cursor.
+
+    Windows only: SDL has no portable way to move a window it didn't
+    decorate, and other platforms simply don't drag.
+    """
+    if os.name != 'nt':
+        return
+    pt = POINT()
+    ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+    hwnd = pygame.display.get_wm_info()['window']
+    swp_nosize, swp_nozorder = 0x0001, 0x0004
+    ctypes.windll.user32.SetWindowPos(hwnd, 0, pt.x - offset[0], pt.y - offset[1],
+                                      0, 0, swp_nosize | swp_nozorder)
+
+
+def button_at(buttons, pos):
+    """Name of the first button whose rect contains pos.
+
+    `buttons` maps name -> (rect, tooltip) in hit-test priority order.
+    """
+    return next((name for name, (rect, _) in buttons.items()
+                 if rect.collidepoint(pos)), None)
+
+
+class WindowDrag:
+    """Drag-to-move for a borderless window, from a press on its title bar.
+
+    The press only becomes a drag once the mouse travels a few pixels, so a
+    plain click is still a click.
+    """
+
+    THRESHOLD = 6
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.pending = False
+        self.dragging = False
+        self.start = (0, 0)
+
+    def press(self, pos):
+        self.pending = True
+        self.dragging = False
+        self.start = pos
+
+    def motion(self, pos):
+        if self.pending and not self.dragging:
+            dx = abs(pos[0] - self.start[0])
+            dy = abs(pos[1] - self.start[1])
+            self.dragging = max(dx, dy) >= self.THRESHOLD
+        if self.dragging:
+            move_window_to_cursor(self.start)
+
+
+def open_with_system(path, reveal=False):
+    """Open `path` in its default app, or with reveal, show it in its folder."""
+    try:
+        if os.name == 'nt':
+            if reveal:
+                subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
+            else:
+                os.startfile(path)
+            return
+        # Selecting the file isn't portable outside Windows; open the folder.
+        target = os.path.dirname(path) if reveal else path
+        opener = 'open' if sys.platform == 'darwin' else 'xdg-open'
+        subprocess.Popen([opener, target])
+    except OSError as e:
+        print(f"Error opening {path}: {e}")
 
 
 class MediaLoadJob:
@@ -361,11 +294,13 @@ class MediaLoadJob:
     because SDL surfaces are not thread-safe.
     """
 
-    def __init__(self, path, native_size, display_size, is_gif, start_ticks):
+    def __init__(self, path, native_size, window_size, is_gif, start_ticks):
         self.path = path
         self.native_size = native_size
-        self.display_size = display_size
-        self.display_w, self.display_h = display_size
+        self.window_size = window_size
+        # Where the slide lands on screen.  Like the worker size below, the
+        # worker may change it before the first frame (EXIF rotation).
+        self.display_size = fit_within(native_size, window_size)
         self.is_gif = is_gif
         self.start_ticks = start_ticks
         # Frame count is discovered by the worker as it decodes.  Asking Pillow
@@ -381,10 +316,10 @@ class MediaLoadJob:
         # unresized at the display-size offset: a zoomed top-left crop.)
         # An animation may shrink this again once the worker knows how many
         # frames it has to hold at once - see _decode_gif.
-        if is_gif and display_size[0] >= native_size[0]:
+        if is_gif and self.display_size[0] >= native_size[0]:
             self._set_worker_size(native_size)
         else:
-            self._set_worker_size(display_size)
+            self._set_worker_size(self.display_size)
 
         # Bounded queue - see _DECODE_QUEUE_BYTES for why.
         self.cancel_event = threading.Event()
@@ -400,7 +335,7 @@ class MediaLoadJob:
         # reach in and clear it, and a viewer that adopts the job later simply
         # starts from the value it finds.
         self.shrink_total = 1
-        self._logged = False
+        self.logged = False
 
         self.done = False
         self.error = None
@@ -430,17 +365,27 @@ class MediaLoadJob:
         self.needs_display_scale = (size != self.display_size)
 
     def _run(self):
+        # Wait for a decode slot (see _DECODE_SLOTS), giving up as soon as the
+        # job is cancelled.  The file isn't opened until a slot is held, so a
+        # queued job never keeps a handle that would block a delete.
+        while not _DECODE_SLOTS.acquire(timeout=0.05):
+            if self.cancel_event.is_set():
+                return
         try:
+            if self.cancel_event.is_set():
+                return
             with Image.open(self.path) as im:
                 if self.is_gif:
                     self._decode_gif(im)
                 else:
                     self._decode_static(im)
         except Exception as e:
-            # _put, not queue.put: the queue is bounded now, and a cancelled
-            # job has nobody draining it - a plain put would block this thread
+            # _put, not queue.put: the queue is bounded, and a cancelled job
+            # has nobody draining it - a plain put would block this thread
             # forever with the source file still open.
             self._put(('error', str(e)))
+        finally:
+            _DECODE_SLOTS.release()
 
     def _put(self, item):
         """Blocking put that still honours cancellation.
@@ -457,22 +402,49 @@ class MediaLoadJob:
         return False
 
     def _decode_static(self, im):
+        # The orientation read before loading only steers draft() below; for
+        # most formats it's in the header (PNG may load here, in the worker).
+        stored_orientation = core.exif_orientation(im)
+
         # draft() lets JPEGs decode at a reduced DCT scale when we're
         # downscaling anyway - roughly 2x faster on a large photo, and visually
         # identical once LANCZOS runs. It's a no-op for formats that can't do
-        # it, and passing mode=None leaves the mode alone.
+        # it, and passing mode=None leaves the mode alone.  The request is in
+        # stored (pre-rotation) pixels, so a quarter-turned photo asks for the
+        # target the other way round.
+        draft_size = self.worker_size
+        if stored_orientation in (5, 6, 7, 8):
+            draft_size = draft_size[::-1]
         try:
-            im.draft(None, self.worker_size)
-        except Exception:
+            im.draft(None, draft_size)
+        except (ValueError, OSError):
             pass
+
+        # Phone photos are stored sideways with an EXIF tag saying so;
+        # browsers (and so the web view) honour it.  load_oriented says what
+        # is left to do once loaded - some loaders (TIFF, depending on the
+        # Pillow version) rotate while loading.  The rotation runs on the
+        # display-size result rather than the full-size source.
+        transpose = _EXIF_TRANSPOSE.get(core.load_oriented(im))
+        # So the on-screen box comes from the loaded pixels, not from the
+        # header the job was sized with: a rotating loader changes the shape
+        # during load(), and a quarter turn still to do swaps it again.  The
+        # main thread reads the box only once this frame arrives.
+        swaps = transpose in _AXIS_SWAPS
+        self.display_size = fit_within(im.size[::-1] if swaps else im.size,
+                                       self.window_size)
+        self._set_worker_size(self.display_size)
+        target = self.display_size[::-1] if swaps else self.display_size
 
         frame = im
         # Palette / bilevel / LA modes must be promoted before a smooth resize,
         # or we'd interpolate palette indices instead of colours.
         if frame.mode not in ('RGB', 'RGBA', 'L'):
             frame = frame.convert('RGBA')
-        if frame.size != self.worker_size:
-            frame = frame.resize(self.worker_size, _LANCZOS)
+        if frame.size != target:
+            frame = frame.resize(target, _LANCZOS)
+        if transpose is not None:
+            frame = frame.transpose(transpose)
         frame = frame.convert('RGBA')
 
         if self._put(('frame', frame.tobytes(), 0, _is_opaque(frame))):
@@ -498,7 +470,6 @@ class MediaLoadJob:
         # The "delay under 20ms means unspecified" rule is a GIF centisecond
         # quirk; WebP and APNG store honest millisecond delays.
         src_is_gif = (im.format == 'GIF')
-        gif_delays = src_is_gif
 
         # Ask for the frame count first: it decides both how big the frames
         # are stored and how many of them are kept.  n_frames walks the frame
@@ -568,10 +539,8 @@ class MediaLoadJob:
                 except Exception:
                     pass
 
-                duration = im.info.get('duration') or 0
-                if (duration <= 0
-                        or (gif_delays and duration < _GIF_MIN_FRAME_MS)):
-                    duration = _GIF_DEFAULT_FRAME_MS
+                # Delay rules shared with the web view (core.frame_delay_ms).
+                duration = core.frame_delay_ms(im.info.get('duration'), src_is_gif)
                 total_duration += duration
                 count += 1
                 if n_frames > count:
@@ -625,11 +594,10 @@ class MediaLoadJob:
         except Exception as e:
             err = e
 
-        if group:
-            # Trailing partial group, so the last frames aren't dropped.
-            if not self._put(('frame', pending_bytes, pending_duration,
-                              pending_opaque)):
-                return
+        # Trailing partial group, so the last frames aren't dropped.
+        if group and not self._put(('frame', pending_bytes, pending_duration,
+                                    pending_opaque)):
+            return
 
         self._put(('done', count, total_duration))
         if err is not None:
@@ -659,19 +627,15 @@ class MediaLoadJob:
                              for i in range(0, len(self.durations), factor)]
         self.shrink_total *= factor
 
-    def drain(self, max_frames, max_ms=None):
-        """Convert queued raw frames into pygame surfaces.
+    def drain(self, max_ms):
+        """Convert queued raw frames into pygame surfaces for up to max_ms.
 
-        Returns True if at least one new surface was produced.
-
-        `max_ms` time-boxes the work so the main thread doesn't starve the
-        decoder with big frombytes() copies.
+        The time box keeps the main thread from starving the decoder with big
+        frombytes() copies.  Returns True if at least one surface was added.
         """
         added = 0
         start = pygame.time.get_ticks()
-        while added < max_frames:
-            if max_ms is not None and pygame.time.get_ticks() - start >= max_ms:
-                break
+        while pygame.time.get_ticks() - start < max_ms:
             try:
                 item = self.queue.get_nowait()
             except queue.Empty:
@@ -718,74 +682,85 @@ class MediaLoadJob:
                 break
 
 
+def _char_kind(char):
+    """Which font renders a character: 0 Latin/local, 1 CJK, 2 emoji/symbol."""
+    code = ord(char)
+    # Supplementary planes (most emoji), Misc Symbols and Dingbats.
+    if code > 0xFFFF or 0x2600 <= code <= 0x27BF:
+        return 2
+    if (0x4E00 <= code <= 0x9FFF        # CJK Unified Ideographs
+            or 0x3000 <= code <= 0x30FF  # CJK punctuation, Hiragana, Katakana
+            or 0x1100 <= code <= 0x11FF  # Hangul Jamo
+            or 0x3130 <= code <= 0x318F  # Hangul Compatibility Jamo
+            or 0xAC00 <= code <= 0xD7AF):  # Hangul Syllables
+        return 1
+    return 0
+
+
 class InstantSlideshow:
-    def __init__(self, file_path=None, duration=None, sort_order=None, start_image=None, seed=None):
-        self.file_path_arg = file_path
-        self.duration_arg = duration
-        self.sort_order_arg = sort_order
-        self.start_image = start_image
-        self.seed = seed
-        
-        self.image_paths = []
+    """One slideshow session: a list file, its order, and the window."""
+
+    # Header buttons and tooltips, right to left on screen: hit-test order.
+    _BUTTON_TIPS = {
+        'close': 'Close',
+        'folder': 'Open folder',
+        'media': 'Open image',
+        'trash': 'Move to trash',
+        'back': 'Back to picker',
+        'plus': 'Increase duration',
+        'minus': 'Decrease duration',
+    }
+
+    def __init__(self, file_path, duration=None, sort_order=None,
+                 start_image=None, seed=None, start_index=None):
+        """Load and order the list.  Raises SlideshowError if unplayable.
+
+        start_image / start_index resume a saved session: the image is looked
+        up first and the index is the fallback, like the web view does.
+        """
+        self.list_path = os.path.abspath(file_path.strip().strip('"'))
+        self.slide_duration = int(core.clamp_duration(
+            core.DEFAULT_DURATION if duration is None else duration) * 1000)
+        self.sort_order = sort_order if sort_order in core.SORT_ORDERS else core.DEFAULT_SORT
+        self.resumed = start_image is not None or start_index is not None
+
+        self.image_paths = self._load_paths()
+        self.seed = core.order_paths(self.image_paths, self.sort_order, seed)
+        print(f"{Fore.MAGENTA}Order: {self.sort_order}"
+              + (f" (seed {self.seed})" if self.seed is not None else ''))
+
         self.current_index = 0
+        if self.resumed:
+            self.current_index = core.resume_index(self.image_paths, start_image,
+                                                   start_index)
+            print(f"{Fore.CYAN}Resuming at slide {Style.BRIGHT}"
+                  f"{self.current_index + 1}/{len(self.image_paths)}")
+
         self.current_image = None
         self.img_x = 0
         self.img_y = 0
         self.display_surface = None
+        self.width = self.height = 0
         self.clock = pygame.time.Clock()
         self.running = True
-        
-        # Try to find a font that supports CJK (Japanese/Chinese characters)
-        available_fonts = [f.lower().replace(' ', '') for f in pygame.font.get_fonts()]
-        
-        def get_font(names):
-            for name in names:
-                # Normalize name for comparison
-                clean_name = name.lower().replace(' ', '')
-                if clean_name in available_fonts:
-                    print(f"Found system font: {name}")
-                    return pygame.font.SysFont(name, 16)
-            print("Warning: No CJK font found, falling back to Arial")
-            return pygame.font.SysFont('arial', 16)
 
-        # Priority list for "Universal" coverage on Windows
-        # 1. Malgun Gothic (Korean + good CJK coverage)
-        # 2. Microsoft YaHei (Chinese + good CJK)
-        # 3. Microsoft JhengHei (Traditional Chinese)
-        # 4. Gulim (Korean)
-        # 5. Meiryo (Japanese)
-        # 6. Arial Unicode MS (The classic 'universal' font)
-        cjk_priority = [
-            'malgun gothic', 'malgungothic',
-            'microsoft yahei', 'msyahei',
-            'microsoft jhenghei', 
-            'gulim', 
-            'meiryo', 
-            'ms gothic', 'msgothic', 
-            'arial unicode ms'
-        ]
-        
-        self.font_cjk = get_font(cjk_priority)
-        self.font_emoji = get_font(['segoe ui emoji', 'segoeuiemoji', 'apple color emoji'])
-        
+        # Fonts covering CJK and emoji filenames on Windows, in priority order.
+        # SysFont takes the first installed name; Arial is the last resort.
+        self.font_cjk = pygame.font.SysFont([
+            'malgun gothic', 'microsoft yahei', 'msyahei', 'microsoft jhenghei',
+            'gulim', 'meiryo', 'ms gothic', 'arial unicode ms', 'arial'], 16)
+        self.font_emoji = pygame.font.SysFont(['segoe ui emoji', 'apple color emoji', 'arial'], 16)
         self.font_local = load_local_font(16)
-        
-        self.current_font = self.font_cjk
-        
-        print(f"Fonts loaded - Local: {self.font_local is not None}, CJK: {self.font_cjk}, Emoji: {self.font_emoji}")
-        
+        self.font_text = self.font_local or self.font_cjk
+        self.tooltip_font = ui_font(11)
+
         self.last_switch_time = 0
         self.paused = False
         self.pause_start_time = 0
-        self.dragging = False
-        self.pending_drag = False
-        self.drag_offset_x = 0
-        self.drag_offset_y = 0
-        self.drag_start_pos = (0, 0)
-        self.drag_threshold = 6
+        self.drag = WindowDrag()
         self.pressed_control = None
         self.pending_delete_index = -1
-        self.next_action = 'exit'  # set to 'picker' to return to the picker on exit
+        self.next_action = 'exit'  # 'picker' returns to the picker on exit
 
         self.caption_text = ""
         self._caption_cache_key = None
@@ -794,6 +769,11 @@ class InstantSlideshow:
         self._dim_overlay = None
         self._last_saved_state = None
         self._last_save_ticks = 0
+        self._last_frame_key = None
+        # The file whose prefetch failed, so a broken next slide is tried
+        # once per visit to this slide instead of on every frame.  Cleared
+        # whenever the current slide changes (_show_index).
+        self._prefetch_failed = None
 
         # Image / GIF playback state (updated from the active MediaLoadJob).
         # _reset_playback_state owns every field of it except last_gif_update,
@@ -806,136 +786,58 @@ class InstantSlideshow:
         self.current_job = None
         self.prefetch_job = None
 
-        self.load_paths()
+    def _load_paths(self):
+        if not os.path.isfile(self.list_path):
+            raise SlideshowError(f"File not found: {self.list_path}")
+        print(f"{Fore.CYAN}Reading paths from {Style.BRIGHT}{self.list_path}")
+        try:
+            paths, line_count, encoding = core.read_list_file(self.list_path)
+        except OSError as e:
+            raise SlideshowError(f"Could not read {self.list_path}: {e}") from None
+        print(f"{Fore.GREEN}Loaded {Style.BRIGHT}{len(paths)}{Style.NORMAL}{Fore.GREEN} "
+              f"valid images from {line_count} lines ({encoding}).")
+        if not paths:
+            raise SlideshowError(f"No images found in {self.list_path}")
+        return paths
 
-        if not self.image_paths:
-            print(f"{Fore.RED}No images found or file not provided.")
-            pygame.quit()
-            sys.exit()
+    # -- lifecycle ------------------------------------------------------
 
-        self.get_slide_duration()
-        self.get_sort_order()
-
-        if self.sort_order == 'name':
-            print(f"{Fore.MAGENTA}Sorting playlist by name...")
-            self.image_paths.sort(key=lambda x: x.lower())
-            self.seed = None
-        elif self.sort_order == 'file':
-            print(f"{Fore.MAGENTA}Keeping playlist in file order...")
-            self.seed = None
-        else:
-            if self.seed is None:
-                self.seed = random.randrange(2**31)
-            print(f"{Fore.MAGENTA}Shuffling playlist (seed {self.seed})...")
-            random.Random(self.seed).shuffle(self.image_paths)
-
-        # current_index defaults to 0; jump to the saved slide when resuming
-        if self.start_image in self.image_paths:
-            self.current_index = self.image_paths.index(self.start_image)
-            print(f"{Fore.CYAN}Resuming at slide {Style.BRIGHT}{self.current_index + 1}/{len(self.image_paths)}")
-
-        if hasattr(self, 'selected_file_path'):
-            add_recent(self.selected_file_path, self.slide_duration / 1000, self.sort_order,
-                       seed=self.seed, last_image=self.start_image,
-                       last_index=self.current_index, total=len(self.image_paths))
-
-        self.setup_window()
-        self.load_current_image()
+    def play(self):
+        """Open the window and run until closed; returns next_action."""
+        self._begin()
         try:
             self.run()
         finally:
-            # Even if the loop dies with an exception, don't lose the position.
-            try:
-                self._save_session_state()
-            except Exception as e:
-                print(f"{Fore.YELLOW}Warning: could not save session state: {e}")
+            self._finish()
+        return self.next_action
 
-    def get_slide_duration(self):
-        if self.duration_arg is not None:
-            self.slide_duration = int(self.duration_arg * 1000)
-            print(f"{Fore.CYAN}Slide duration set from arguments: {Style.BRIGHT}{self.duration_arg}s")
-            return
+    def _begin(self):
+        self._record_session(self.image_paths[self.current_index] if self.resumed else None)
+        self.setup_window()
+        self.load_current_image()
 
-        # If file path was provided via CLI but duration wasn't, use default automatically
-        if self.file_path_arg:
-            self.slide_duration = 30000
-            print(f"{Fore.CYAN}Using default slide duration: {Style.BRIGHT}30.0s")
-            return
-
-        print(f"{Fore.GREEN}Enter slide duration in seconds (default 30):")
+    def _finish(self):
+        # Stop the workers: a worker blocked on a full queue that nobody will
+        # drain again would otherwise spin forever holding its decoded frames,
+        # an open file handle and a decode slot.
+        self._cancel_jobs()
         try:
-            user_input = input(f"{Fore.YELLOW}Duration: {Style.RESET_ALL}").strip()
-            if not user_input:
-                self.slide_duration = 30000
-            else:
-                self.slide_duration = int(float(user_input) * 1000)
-        except ValueError:
-            print(f"{Fore.RED}Invalid input, using default 30 seconds.")
-            self.slide_duration = 30000
-        print(f"{Fore.CYAN}Slide duration set to {Style.BRIGHT}{self.slide_duration/1000}{Style.NORMAL}{Fore.CYAN} seconds.")
-
-    def load_paths(self):
-        if self.file_path_arg:
-            file_path = self.file_path_arg
-            print(f"{Fore.CYAN}Using file path from arguments: {Style.BRIGHT}{file_path}")
-        else:
-            print(f"{Fore.GREEN}Please enter the path to the text file containing image paths:")
-            file_path = input(f"{Fore.YELLOW}Path to txt file: {Style.RESET_ALL}").strip()
-        
-        if file_path.startswith('"') and file_path.endswith('"'):
-            file_path = file_path[1:-1]
-            
-        if not os.path.exists(file_path):
-            print(f"{Fore.RED}File not found: {file_path}")
-            if not self.file_path_arg:
-                input("Press Enter to exit...")
-            sys.exit()
-
-        file_path = os.path.abspath(file_path)
-        self.selected_file_path = file_path
-
-        print(f"{Fore.CYAN}Reading paths from file...")
-        
-        # Try multiple encodings to handle special characters/box chars
-        encodings = ['utf-8', 'utf-16', 'cp1252', 'latin-1']
-        content = None
-        
-        for enc in encodings:
-            try:
-                with open(file_path, 'r', encoding=enc) as f:
-                    content = f.read()
-                print(f"{Fore.GREEN}Successfully read file using {enc} encoding.")
-                break
-            except UnicodeError:
-                continue
-                
-        if content is None:
-            print(f"{Fore.YELLOW}Could not detect encoding, trying with errors='ignore'...")
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                content = f.read()
-
-        # Filter for valid image extensions
-        valid_extensions = ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif', '.webp', '.pcx', '.tga')
-        all_lines = [line.strip() for line in content.splitlines() if line.strip()]
-        
-        self.image_paths = [p for p in all_lines if p.lower().endswith(valid_extensions)]
-        print(f"{Fore.GREEN}Loaded {Style.BRIGHT}{len(self.image_paths)}{Style.NORMAL}{Fore.GREEN} valid images from {len(all_lines)} lines.")
+            self._save_session_state()
+        except Exception as e:
+            print(f"{Fore.YELLOW}Warning: could not save session state: {e}")
 
     def setup_window(self):
         os.environ['SDL_VIDEO_CENTERED'] = '1'
 
         # Reinit display so Info() reports the monitor size, not a prior
-        # window's size (e.g. the 420x400 picker).
+        # window's size (e.g. the 420x420 picker).
         pygame.display.quit()
         pygame.display.init()
 
         info = pygame.display.Info()
-        screen_width = info.current_w
-        screen_height = info.current_h
-        
-        self.width = int(screen_width * 0.8)
-        self.height = int(screen_height * 0.8)
-        
+        self.width = int(info.current_w * 0.8)
+        self.height = int(info.current_h * 0.8)
+
         self.display_surface = pygame.display.set_mode((self.width, self.height), pygame.NOFRAME)
         pygame.display.set_caption("Instant Slideshow")
         self._compute_header_layout()
@@ -949,7 +851,7 @@ class InstantSlideshow:
 
         # Button areas (right-to-left): [close] [folder] [media] [trash] [back] [+ dur -]
         self.close_rect = pygame.Rect(width - btn_size - margin, margin, btn_size, btn_size)
-        self.folder_rect = pygame.Rect(width - btn_size - margin - btn_size - spacing, margin, btn_size, btn_size)
+        self.folder_rect = pygame.Rect(self.close_rect.left - spacing - btn_size, margin, btn_size, btn_size)
         self.media_rect = pygame.Rect(self.folder_rect.left - spacing - btn_size, margin, btn_size, btn_size)
         self.trash_rect = pygame.Rect(self.media_rect.left - spacing - btn_size, margin, btn_size, btn_size)
         self.back_rect = pygame.Rect(self.trash_rect.left - spacing - btn_size, margin, btn_size, btn_size)
@@ -962,32 +864,17 @@ class InstantSlideshow:
         self.dur_control_rect = pygame.Rect(self.minus_rect.left, margin, self.plus_rect.right - self.minus_rect.left, btn_size)
 
         hit_padding = 12
-        self.close_hit_rect = self.close_rect.inflate(hit_padding, hit_padding)
-        self.folder_hit_rect = self.folder_rect.inflate(hit_padding, hit_padding)
-        self.media_hit_rect = self.media_rect.inflate(hit_padding, hit_padding)
-        self.trash_hit_rect = self.trash_rect.inflate(hit_padding, hit_padding)
-        self.back_hit_rect = self.back_rect.inflate(hit_padding, hit_padding)
-        self.plus_hit_rect = self.plus_rect.inflate(hit_padding, hit_padding)
-        self.minus_hit_rect = self.minus_rect.inflate(hit_padding, hit_padding)
         self.dur_control_hit_rect = self.dur_control_rect.inflate(hit_padding, hit_padding)
+        self.buttons = {name: (getattr(self, f'{name}_rect').inflate(hit_padding, hit_padding), tip)
+                        for name, tip in self._BUTTON_TIPS.items()}
+        # The caption stops short of the controls instead of running under them.
+        self._caption_width = max(0, self.minus_rect.left - 25)
 
-        self.dur_font = self.font_local if self.font_local else self.font_cjk
-        self.tooltip_font = load_local_font(11) or pygame.font.SysFont('arial', 11)
-
-    def _compute_target_size(self, src_size):
-        """Return the largest (width, height) that fits inside the window."""
-        img_w, img_h = src_size
-        win_w = self.display_surface.get_width()
-        win_h = self.display_surface.get_height()
-        ratio = min(win_w / img_w, win_h / img_h)
-        new_w = max(1, int(img_w * ratio))
-        new_h = max(1, int(img_h * ratio))
-        return new_w, new_h
+    # -- jobs -----------------------------------------------------------
 
     @staticmethod
     def _same_file(a, b):
-        return (os.path.normcase(os.path.abspath(a))
-                == os.path.normcase(os.path.abspath(b)))
+        return core.normalize_path(a) == core.normalize_path(b)
 
     def _cancel_jobs(self):
         """Cancel every in-flight loading job and detach it.
@@ -1017,7 +904,9 @@ class InstantSlideshow:
             job = getattr(self, attr)
             if job and self._same_file(job.path, path):
                 job.cancel()
-                job.thread.join(timeout=0.5)
+                # A static photo has no cancellation point inside its decode,
+                # so allow for a large one finishing.
+                job.thread.join(timeout=2.0)
                 setattr(self, attr, None)
 
     def _show_index(self, index):
@@ -1030,6 +919,7 @@ class InstantSlideshow:
         Otherwise the slide is decoded from scratch.
         """
         self.current_index = index
+        self._prefetch_failed = None
         if not (self.prefetch_job
                 and self.prefetch_job.surfaces
                 and self._same_file(self.prefetch_job.path,
@@ -1045,8 +935,9 @@ class InstantSlideshow:
         # once this job finishes decoding.
         self._set_caption()
 
-    def _probe_media(self, path):
-        """Read the header only: (is_animated, native_size, display_size).
+    @staticmethod
+    def _probe_media(path):
+        """Read the header only: (is_animated, native_size).
 
         is_animated seeks a single frame, which is cheap.  n_frames is
         deliberately NOT touched - it scans the whole file and stalls the main
@@ -1057,8 +948,7 @@ class InstantSlideshow:
             # The format gate matters as much as the flag - see _ANIMATED_FORMATS.
             is_gif = (getattr(im, "is_animated", False)
                       and im.format in _ANIMATED_FORMATS)
-            native_size = im.size
-            return is_gif, native_size, self._compute_target_size(native_size)
+            return is_gif, im.size
 
     def _reset_playback_state(self):
         """Clear everything that describes the slide currently on screen.
@@ -1081,26 +971,22 @@ class InstantSlideshow:
 
     def _start_prefetch(self):
         """Begin decoding the next slide in the background."""
-        if not self.image_paths or len(self.image_paths) <= 1:
+        if len(self.image_paths) <= 1:
             return
-        nxt = (self.current_index + 1) % len(self.image_paths)
-        path = self.image_paths[nxt]
-
+        path = self.image_paths[(self.current_index + 1) % len(self.image_paths)]
+        if path == self._prefetch_failed:
+            return
         try:
-            is_gif, native_size, display_size = self._probe_media(path)
+            is_gif, native_size = self._probe_media(path)
         except Exception:
+            self._prefetch_failed = path
             return
-
-        if self.prefetch_job:
-            self.prefetch_job.cancel()
-        self.prefetch_job = MediaLoadJob(path, native_size, display_size,
+        self.prefetch_job = MediaLoadJob(path, native_size, (self.width, self.height),
                                          is_gif, pygame.time.get_ticks())
 
     def _activate_job(self, job):
         """Point playback state at a job whose first frame has arrived."""
         now = pygame.time.get_ticks()
-        win_w = self.display_surface.get_width()
-        win_h = self.display_surface.get_height()
 
         # _reset_playback_state owns the per-slide fields, index-keyed caches
         # included; what the job defines is bound after it.  Thinning the job
@@ -1111,8 +997,8 @@ class InstantSlideshow:
         self._reset_playback_state()
         self._shrink_seen = job.shrink_total
 
-        self.img_x = (win_w - job.display_w) // 2
-        self.img_y = (win_h - job.display_h) // 2
+        self.img_x = (self.width - job.display_size[0]) // 2
+        self.img_y = (self.height - job.display_size[1]) // 2
         self.is_gif = job.is_gif
         self.scaled_gif_frames = job.surfaces
         self.gif_durations = job.durations
@@ -1205,20 +1091,21 @@ class InstantSlideshow:
         decoding has no known length - gif_total_duration is
         _GIF_DURATION_UNKNOWN - so it gets the tighter ceiling, or it would
         hold the slide for the whole decode and then the whole animation.
-        Nothing is held past _GIF_MAX_HOLD_MS, including when the slide
+        Nothing is held past core.ANIMATION_MAX_HOLD_MS, including when the slide
         duration is longer than that: the ordinary slide timer governs from
         there, and it has not elapsed yet.
         """
         if (not self.is_gif or self.gif_loop_done
                 or self.gif_total_duration <= self.slide_duration):
             return False
-        max_hold = _GIF_MAX_HOLD_MS
+        max_hold = core.ANIMATION_MAX_HOLD_MS
         if self.gif_total_duration == _GIF_DURATION_UNKNOWN:
             max_hold = min(max_hold,
                            self.slide_duration * _GIF_MAX_HOLD_FACTOR)
         return now - self.last_switch_time < max_hold
 
-    def _log_job_done(self, job):
+    @staticmethod
+    def _log_job_done(job):
         """Print decode timing for the current slide once it finishes."""
         if job.done_ticks is None:
             return
@@ -1247,48 +1134,47 @@ class InstantSlideshow:
         # decoder with big frombytes() copies, while still staying ahead of
         # real-time playback.  The budget is larger while the slide has barely
         # any frames, so the opening frames land together instead of trickling.
-        if self.current_job:
-            had_any = bool(self.current_job.surfaces)
-            budget = (_STARTUP_DRAIN_MS
-                      if len(self.current_job.surfaces) < _STARTUP_FRAMES
+        job = self.current_job
+        if job:
+            had_any = bool(job.surfaces)
+            job.drain(_STARTUP_DRAIN_MS if len(job.surfaces) < _STARTUP_FRAMES
                       else _CURRENT_DRAIN_MS)
-            self.current_job.drain(float('inf'), budget)
 
-            if self.scaled_gif_frames is self.current_job.surfaces:
-                shrink = self.current_job.shrink_total // self._shrink_seen
+            if self.scaled_gif_frames is job.surfaces:
+                shrink = job.shrink_total // self._shrink_seen
                 if shrink > 1:
                     # The decoder thinned the buffer under us.  Remap the frame
                     # we're showing and drop the scaled-frame cache, which is
                     # keyed by index.  The clamp is unreachable given the index
                     # is always in range before the divide, but an IndexError
                     # here would take the window down.
-                    self._shrink_seen = self.current_job.shrink_total
+                    self._shrink_seen = job.shrink_total
                     self.current_gif_frame = min(
                         self.current_gif_frame // shrink,
                         max(0, len(self.scaled_gif_frames) - 1))
                     self._last_displayed_frame = None
 
-            if not had_any and self.current_job.surfaces:
-                # First frame just arrived — switch to it.
-                self._activate_job(self.current_job)
-            elif self.is_gif and self.current_job.surfaces:
+            if not had_any and job.surfaces:
+                # First frame just arrived - switch to it.
+                self._activate_job(job)
+            elif self.is_gif and job.surfaces:
                 self._update_gif_duration_estimate()
 
-            if self.current_job.done and not self.current_job._logged:
-                self.current_job._logged = True
-                self._log_job_done(self.current_job)
+            if job.done and not job.logged:
+                job.logged = True
+                self._log_job_done(job)
 
-            if self.current_job.error and not self.current_job.surfaces:
-                print(f"Error loading image {self.current_job.path}: "
-                      f"{self.current_job.error}")
+            if job.error and not job.surfaces:
+                print(f"Error loading image {job.path}: {job.error}")
                 self._reset_playback_state()
                 self.current_image = None
                 self.current_job = None
 
         # Prefetch: lower priority, time-boxed even more.
         if self.prefetch_job:
-            self.prefetch_job.drain(float('inf'), _PREFETCH_DRAIN_MS)
+            self.prefetch_job.drain(_PREFETCH_DRAIN_MS)
             if self.prefetch_job.error:
+                self._prefetch_failed = self.prefetch_job.path
                 self.prefetch_job.cancel()
                 self.prefetch_job = None
 
@@ -1308,9 +1194,6 @@ class InstantSlideshow:
         pygame.display.set_caption(self.caption_text)
 
     def load_current_image(self):
-        if not self.image_paths:
-            return
-
         path = self.image_paths[self.current_index]
         self._set_caption()
 
@@ -1320,8 +1203,12 @@ class InstantSlideshow:
         # one has decoded its first frame.
         self._reset_playback_state()
 
+        now = pygame.time.get_ticks()
+        self.last_switch_time = now
+        self.last_gif_update = now
+
         try:
-            is_gif, native_size, display_size = self._probe_media(path)
+            is_gif, native_size = self._probe_media(path)
         except Exception as e:
             print(f"Error loading image {path}: {e}")
             self.current_image = None
@@ -1342,319 +1229,63 @@ class InstantSlideshow:
         # photo inline used to block the event loop for ~1s, so the window
         # froze and the click that triggered it wasn't processed until after -
         # which read as "the button didn't work".
-        self.current_job = MediaLoadJob(path, native_size, display_size,
-                                        is_gif, pygame.time.get_ticks())
+        self.current_job = MediaLoadJob(path, native_size, (self.width, self.height),
+                                        is_gif, now)
         # Prefetch is intentionally NOT started here; _drain_jobs starts it once
         # the current slide has finished decoding, so the two decoders don't
         # fight over the GIL while the user is waiting on this one.
 
-        now = pygame.time.get_ticks()
-        self.last_switch_time = now
-        self.last_gif_update = now
-
     def next_image(self):
-        if not self.image_paths:
-            return
         self._show_index((self.current_index + 1) % len(self.image_paths))
 
     def prev_image(self):
-        if not self.image_paths:
-            return
         self._show_index((self.current_index - 1) % len(self.image_paths))
 
-    def draw_text_mixed(self, surface, text, pos, color):
-        x, y = pos
-        
-        def is_emoji(char):
-            code = ord(char)
-            # Ranges for symbols and emojis that might not be in CJK font
-            # 0x2600-0x26FF: Misc Symbols (Comet, etc)
-            # 0x2700-0x27BF: Dingbats
-            # > 0xFFFF: Supplemental (Emojis like Cherry Blossom)
-            return (code > 0xFFFF or 
-                   0x2600 <= code <= 0x27BF or 
-                   0x1F300 <= code <= 0x1F9FF)
-
-        def is_cjk(char):
-            code = ord(char)
-            return (0x4E00 <= code <= 0x9FFF or  # CJK Unified Ideographs
-                    0x3000 <= code <= 0x303F or  # CJK Symbols and Punctuation
-                    0x3040 <= code <= 0x309F or  # Hiragana
-                    0x30A0 <= code <= 0x30FF or  # Katakana
-                    0xAC00 <= code <= 0xD7AF or  # Hangul Syllables
-                    0x1100 <= code <= 0x11FF or  # Hangul Jamo
-                    0x3130 <= code <= 0x318F)    # Hangul Compatibility Jamo
-
-        if not text: return
-
-        current_x = x
-        
-        # Simple state machine to group characters
-        segment = ""
-        # 0: Local/Latin, 1: CJK, 2: Emoji
-        def get_char_type(c):
-            if is_emoji(c): return 2
-            if is_cjk(c): return 1
-            return 0
-            
-        current_type = get_char_type(text[0])
-        
-        for char in text:
-            char_type = get_char_type(char)
-            if char_type == current_type:
-                segment += char
-            else:
-                # Render previous segment
-                if current_type == 2:
-                    font = self.font_emoji
-                elif current_type == 1:
-                    font = self.font_cjk
-                else:
-                    font = self.font_local if self.font_local else self.font_cjk
-
-                try:
-                    surf = font.render(segment, True, color)
-                    surface.blit(surf, (current_x, y))
-                    current_x += surf.get_width()
-                except:
-                    pass # Handle render errors
-                
-                # Start new segment
-                segment = char
-                current_type = char_type
-        
-        # Render last segment
-        if segment:
-            if current_type == 2:
-                font = self.font_emoji
-            elif current_type == 1:
-                font = self.font_cjk
-            else:
-                font = self.font_local if self.font_local else self.font_cjk
-
-            try:
-                surf = font.render(segment, True, color)
-                surface.blit(surf, (current_x, y))
-            except:
-                pass
+    # -- actions --------------------------------------------------------
 
     def toggle_pause(self):
         self.paused = not self.paused
-        current_time = pygame.time.get_ticks()
+        now = pygame.time.get_ticks()
         if self.paused:
-            self.pause_start_time = current_time
+            self.pause_start_time = now
         else:
-            # Add the duration we were paused to the last switch time
-            # effectively pushing the deadline forward
-            offset = current_time - self.pause_start_time
-            self.last_switch_time += offset
+            # Push the deadline forward by the time this slide spent paused.
+            # A slide shown during the pause (navigating, or a decode that
+            # finished) restarted the clock then, so only the part of the
+            # pause after that counts - adding the whole pause held such a
+            # slide for the entire pause length again on resume.
+            self.last_switch_time += now - max(self.pause_start_time,
+                                               self.last_switch_time)
 
-    def open_current_folder(self):
-        if not self.image_paths: return
-        path = self.image_paths[self.current_index]
-        try:
-            if os.name == 'nt':
-                # Windows: Select file in explorer
-                subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
-            else:
-                # Linux/Mac: Just open folder (selection is harder to standardize)
-                folder = os.path.dirname(path)
-                if sys.platform == 'darwin':
-                    subprocess.Popen(['open', folder])
-                else:
-                    subprocess.Popen(['xdg-open', folder])
-        except Exception as e:
-            print(f"Error opening folder: {e}")
+    def _step_duration(self, steps):
+        seconds = core.step_duration(self.slide_duration / 1000, steps)
+        self.slide_duration = round(seconds * 1000)
 
-    def open_current_media(self):
-        if not self.image_paths: return
-        path = self.image_paths[self.current_index]
-        try:
-            if os.name == 'nt':
-                os.startfile(path)
-            else:
-                if sys.platform == 'darwin':
-                    subprocess.Popen(['open', path])
-                else:
-                    subprocess.Popen(['xdg-open', path])
-        except Exception as e:
-            print(f"Error opening media: {e}")
-
-    def _draw_busy_overlay(self, message):
-        if not self.display_surface:
-            return
-        w, h = self.display_surface.get_size()
-        overlay = pygame.Surface((w, h), pygame.SRCALPHA)
-        overlay.fill((0, 0, 0, 140))
-        self.display_surface.blit(overlay, (0, 0))
-        font = self.font_local if self.font_local else self.font_cjk
-        try:
-            txt = font.render(message, True, (255, 255, 255))
-            self.display_surface.blit(txt, txt.get_rect(center=(w // 2, h // 2)))
-        except Exception:
-            pass
-        self._draw_header()
-        pygame.display.flip()
-
-    def _draw_pending_loader(self):
-        """Prominent loader while the next slide's first frame is still decoding.
-
-        Drawn over whatever is still on screen, before the header, so the
-        controls stay crisp and clickable.
-        """
-        if not self.display_surface:
-            return
-        w, h = self.display_surface.get_size()
-        if self._dim_overlay is None or self._dim_overlay.get_size() != (w, h):
-            self._dim_overlay = pygame.Surface((w, h), pygame.SRCALPHA)
-            self._dim_overlay.fill((0, 0, 0, 120))
-        self.display_surface.blit(self._dim_overlay, (0, 0))
-
-        cx, cy = w // 2, h // 2
-        r = 22
-        sweep = math.radians(90)
-        start = math.radians((pygame.time.get_ticks() / 3) % 360)
-        pygame.draw.circle(self.display_surface, (70, 70, 80), (cx, cy), r, 3)
-        pygame.draw.arc(self.display_surface, (255, 255, 255),
-                        (cx - r, cy - r, r * 2, r * 2),
-                        start, start + sweep, 4)
-        font = self.font_local if self.font_local else self.font_cjk
-        try:
-            txt = font.render("Loading...", True, (220, 220, 220))
-            self.display_surface.blit(
-                txt, txt.get_rect(center=(cx, cy + r + 20)))
-        except Exception:
-            pass
-
-    def _draw_decode_spinner(self):
-        """Small non-blocking spinner shown while a GIF is still decoding."""
-        if not self.display_surface:
-            return
-        w, h = self.display_surface.get_size()
-        cx, cy = w - 24, h - 24
-        r = 10
-        sweep = math.radians(90)
-        start = math.radians((pygame.time.get_ticks() / 3) % 360)
-        pygame.draw.arc(self.display_surface, (255, 255, 255),
-                        (cx - r, cy - r, r * 2, r * 2),
-                        start, start + sweep, 3)
-
-    def _draw_header(self):
-        mouse_pos = pygame.mouse.get_pos()
-
-        width = self.display_surface.get_width()
-        if (self._header_bg is None
-                or self._header_bg.get_width() != width):
-            self._header_bg = pygame.Surface((width, self.header_h),
-                                             pygame.SRCALPHA)
-            self._header_bg.fill((0, 0, 0, 180))
-        self.display_surface.blit(self._header_bg, (0, 0))
-
-        if self.caption_text:
-            display_text = self.caption_text
-            if self.paused:
-                display_text += " [PAUSED]"
-            cache_key = (display_text, self.display_surface.get_width())
-            if cache_key != self._caption_cache_key:
-                self._caption_cache_surf = pygame.Surface(
-                    (self.display_surface.get_width() - 30,
-                     self.header_h - 10),
-                    pygame.SRCALPHA)
-                self.draw_text_mixed(self._caption_cache_surf, display_text,
-                                     (0, 0), (0, 255, 0))
-                self._caption_cache_key = cache_key
-            if self._caption_cache_surf:
-                self.display_surface.blit(self._caption_cache_surf, (15, 15))
-
-        close_color = (255, 80, 80) if self.close_hit_rect.collidepoint(mouse_pos) else (180, 180, 180)
-        draw_close_x(self.display_surface, self.close_rect, close_color)
-
-        folder_color = (100, 200, 255) if self.folder_hit_rect.collidepoint(mouse_pos) else (180, 180, 180)
-        pygame.draw.rect(self.display_surface, folder_color, (self.folder_rect.left + 2, self.folder_rect.top + 3, 9, 4))
-        pygame.draw.rect(self.display_surface, folder_color, (self.folder_rect.left + 2, self.folder_rect.top + 7, 20, 13))
-
-        media_color = (100, 255, 100) if self.media_hit_rect.collidepoint(mouse_pos) else (180, 180, 180)
-        pygame.draw.rect(self.display_surface, media_color, (self.media_rect.left + 2, self.media_rect.top + 4, 20, 16), 2)
-        pygame.draw.circle(self.display_surface, media_color, (self.media_rect.left + 8, self.media_rect.top + 9), 2)
-        pygame.draw.line(self.display_surface, media_color, (self.media_rect.left + 4, self.media_rect.bottom - 6), (self.media_rect.left + 10, self.media_rect.bottom - 12), 2)
-        pygame.draw.line(self.display_surface, media_color, (self.media_rect.left + 10, self.media_rect.bottom - 12), (self.media_rect.right - 4, self.media_rect.bottom - 6), 2)
-
-        back_color = (255, 200, 100) if self.back_hit_rect.collidepoint(mouse_pos) else (180, 180, 180)
-        bl, bt = self.back_rect.left, self.back_rect.top
-        pygame.draw.polygon(self.display_surface, back_color, [
-            (self.back_rect.centerx, bt + 3),
-            (bl + 3, bt + 11),
-            (self.back_rect.right - 3, bt + 11),
-        ], 2)
-        body = pygame.Rect(bl + 5, bt + 11, self.back_rect.width - 10, self.back_rect.height - 14)
-        pygame.draw.rect(self.display_surface, back_color, body, 2)
-        pygame.draw.rect(self.display_surface, back_color, pygame.Rect(self.back_rect.centerx - 2, body.bottom - 6, 4, 6), 2)
-
-        is_trash_hover = self.trash_hit_rect.collidepoint(mouse_pos)
-        is_trash_pressed = self.pressed_control == 'trash' and is_trash_hover
-        if is_trash_pressed:
-            pygame.draw.rect(self.display_surface, (90, 25, 25), self.trash_rect.inflate(6, 6), border_radius=4)
-            trash_color = (255, 60, 60)
-        elif is_trash_hover:
-            trash_color = (255, 90, 90)
-        else:
-            trash_color = (200, 120, 120)
-        tl, tt = self.trash_rect.left, self.trash_rect.top
-        pygame.draw.rect(self.display_surface, trash_color, (tl + 9, tt + 3, 6, 2))
-        pygame.draw.rect(self.display_surface, trash_color, (tl + 4, tt + 6, 16, 2))
-        pygame.draw.rect(self.display_surface, trash_color, (tl + 6, tt + 9, 12, 12), 2)
-        pygame.draw.line(self.display_surface, trash_color, (tl + 10, tt + 12), (tl + 10, tt + 18), 2)
-        pygame.draw.line(self.display_surface, trash_color, (tl + 14, tt + 12), (tl + 14, tt + 18), 2)
-
-        is_minus_hover = self.minus_hit_rect.collidepoint(mouse_pos)
-        is_plus_hover = self.plus_hit_rect.collidepoint(mouse_pos)
-        dur_color = (255, 255, 255) if self.dur_control_hit_rect.collidepoint(mouse_pos) else (180, 180, 180)
-        btn_hi = (255, 255, 255)
-        btn_lo = (150, 150, 150)
-
-        minus_color = btn_hi if is_minus_hover else btn_lo
-        pygame.draw.line(self.display_surface, minus_color, (self.minus_rect.left + 5, self.minus_rect.centery), (self.minus_rect.right - 5, self.minus_rect.centery), 2)
-
-        plus_color = btn_hi if is_plus_hover else btn_lo
-        pygame.draw.line(self.display_surface, plus_color, (self.plus_rect.left + 5, self.plus_rect.centery), (self.plus_rect.right - 5, self.plus_rect.centery), 2)
-        pygame.draw.line(self.display_surface, plus_color, (self.plus_rect.centerx, self.plus_rect.top + 5), (self.plus_rect.centerx, self.plus_rect.bottom - 5), 2)
-
-        dur_str = f"{self.slide_duration/1000:.1f}s"
-        try:
-            text_surf = self.dur_font.render(dur_str, True, dur_color)
-            self.display_surface.blit(text_surf, text_surf.get_rect(center=self.dur_text_rect.center))
-        except Exception as e:
-            print(f"dur render failed: {e}")
-
-        # Control tooltips
-        tooltip = None
-        if self.close_hit_rect.collidepoint(mouse_pos):
-            tooltip = 'Close'
-        elif self.folder_hit_rect.collidepoint(mouse_pos):
-            tooltip = 'Open folder'
-        elif self.media_hit_rect.collidepoint(mouse_pos):
-            tooltip = 'Open image'
-        elif self.trash_hit_rect.collidepoint(mouse_pos):
-            tooltip = 'Move to trash'
-        elif self.back_hit_rect.collidepoint(mouse_pos):
-            tooltip = 'Back to picker'
-        elif self.plus_hit_rect.collidepoint(mouse_pos):
-            tooltip = 'Increase duration'
-        elif self.minus_hit_rect.collidepoint(mouse_pos):
-            tooltip = 'Decrease duration'
-        elif self.dur_control_hit_rect.collidepoint(mouse_pos):
-            tooltip = 'Scroll to adjust duration'
-        if tooltip:
-            draw_tooltip(self.display_surface, self.tooltip_font, mouse_pos, tooltip, self.width, self.height)
+    def _activate_button(self, name):
+        if name == 'close':
+            self.running = False
+        elif name == 'folder':
+            open_with_system(self.image_paths[self.current_index], reveal=True)
+        elif name == 'media':
+            open_with_system(self.image_paths[self.current_index])
+        elif name == 'trash':
+            self.delete_image_at(self.pending_delete_index)
+        elif name == 'back':
+            self.next_action = 'picker'
+            self.running = False
+        elif name == 'plus':
+            self._step_duration(1)
+        elif name == 'minus':
+            self._step_duration(-1)
 
     def delete_image_at(self, idx):
-        if not self.image_paths or idx < 0 or idx >= len(self.image_paths):
+        if not 0 <= idx < len(self.image_paths):
             return
         path = self.image_paths[idx]
 
         # Paint the overlay BEFORE the cancel/join below, which can hold the
-        # main thread for up to half a second - otherwise the longest part of
-        # the delete is a frozen window with no feedback at all.
+        # main thread for a moment - otherwise the longest part of the delete
+        # is a frozen window with no feedback at all.
         self._draw_busy_overlay("Deleting...")
 
         # Stop the worker holding the file being deleted and release its
@@ -1699,28 +1330,7 @@ class InstantSlideshow:
         # behind, and _reset_playback_state dropped its frames.
         self._show_index(self.current_index)
 
-    def get_sort_order(self):
-        if self.sort_order_arg:
-            self.sort_order = self.sort_order_arg
-            print(f"{Fore.CYAN}Sort order set from arguments: {Style.BRIGHT}{self.sort_order}")
-            return
-
-        # If file path was provided via CLI but sort wasn't, use default automatically
-        if self.file_path_arg:
-            self.sort_order = 'random'
-            print(f"{Fore.CYAN}Using default sort order: {Style.BRIGHT}random")
-            return
-
-        print(f"{Fore.GREEN}Enter sort order (random/name/file) [default: random]:")
-        user_input = input(f"{Fore.YELLOW}Sort: {Style.RESET_ALL}").strip().lower()
-        
-        if user_input.startswith('n'):
-            self.sort_order = 'name'
-        elif user_input.startswith('f'):
-            self.sort_order = 'file'
-        else:
-            self.sort_order = 'random'
-        print(f"{Fore.CYAN}Sort order set to {Style.BRIGHT}{self.sort_order}")
+    # -- persistence ----------------------------------------------------
 
     def _save_session_state(self, force=True):
         """Persist the resume position.
@@ -1729,22 +1339,23 @@ class InstantSlideshow:
         checkpoint interval instead of the whole session.  Skips the write when
         nothing has changed, so idle slides don't touch the disk.
         """
-        if not hasattr(self, 'selected_file_path') or not self.image_paths:
+        if not self.image_paths:
             return
-        last_image = None
-        if 0 <= self.current_index < len(self.image_paths):
-            last_image = self.image_paths[self.current_index]
-
+        last_image = self.image_paths[self.current_index]
         state = (last_image, self.current_index, len(self.image_paths),
                  self.slide_duration)
         if not force and state == self._last_saved_state:
             return
-
-        save_session_state(self.selected_file_path, self.slide_duration / 1000,
-                           self.sort_order, self.seed, last_image,
-                           self.current_index, len(self.image_paths))
+        self._record_session(last_image)
         self._last_saved_state = state
         self._last_save_ticks = pygame.time.get_ticks()
+
+    def _record_session(self, last_image):
+        """Write this session's settings and position to recents.json."""
+        core.upsert_session(self.list_path, self.sort_order, create=True,
+                            duration=self.slide_duration / 1000, seed=self.seed,
+                            last_image=last_image, last_index=self.current_index,
+                            total=len(self.image_paths))
 
     def _maybe_checkpoint(self, now):
         """Save the resume position on an interval, if it moved."""
@@ -1755,224 +1366,310 @@ class InstantSlideshow:
         self._last_save_ticks = now
         self._save_session_state(force=False)
 
+    # -- main loop ------------------------------------------------------
+
     def run(self):
         while self.running:
-            current_time = pygame.time.get_ticks()
+            now = pygame.time.get_ticks()
 
             # Pull frames from the background decode threads into pygame
             # surfaces.  Current job is drained fully; prefetch is throttled.
             self._drain_jobs()
-
-            # Checkpoint the resume position periodically so a crash doesn't
-            # lose the whole session.
-            self._maybe_checkpoint(current_time)
-
-            gif_pending = self._gif_holds_slide(current_time)
-            # Don't let the timer advance past a slide the user never saw - a
-            # slow photo would otherwise be skipped while still decoding.
-            still_loading = bool(self.current_job
-                                 and not self.current_job.surfaces
-                                 and not self.current_job.error)
-            # Freeze auto-advance while a UI button is held so the release
-            # acts on the image the user was looking at when they pressed.
-            if (not self.paused
-                    and self.pressed_control is None
-                    and current_time - self.last_switch_time > self.slide_duration
-                    and not gif_pending
-                    and not still_loading):
-                self.next_image()
-
-            if self.is_gif and self.scaled_gif_frames:
-                job = self.current_job
-                # Start animating as soon as a couple of frames exist; playback
-                # then chases the decoder rather than waiting on a buffer.
-                if (len(self.scaled_gif_frames) >= _GIF_START_FRAMES
-                        or (job and job.done)):
-                    # Cap catch-up to one pass over the buffer.  After a stall
-                    # (a folder dialog, send2trash, a long startup drain) the
-                    # clock can be seconds behind, and stepping frame by frame
-                    # to catch up would fast-forward the animation; resync
-                    # instead.  Zero-length delays can't get here - they are
-                    # clamped at decode time - so this is purely about stalls.
-                    steps = 0
-                    max_steps = len(self.scaled_gif_frames) + 1
-                    while (current_time - self.last_gif_update
-                           > self.gif_durations[self.current_gif_frame]):
-                        steps += 1
-                        if steps > max_steps:
-                            self.last_gif_update = current_time
-                            break
-                        frame_duration = self.gif_durations[self.current_gif_frame]
-                        next_frame = self.current_gif_frame + 1
-
-                        if next_frame >= len(self.scaled_gif_frames):
-                            # Only wrap to frame 0 once the whole GIF is
-                            # decoded.  Until then, slide the clock forward and
-                            # wait for the decoder so playback stays smooth.
-                            if not job or job.done:
-                                next_frame = 0
-                                self.gif_loop_done = True
-                            else:
-                                self.last_gif_update = current_time
-                                break
-
-                        self.current_gif_frame = next_frame
-                        self.last_gif_update += frame_duration
-
-                    # Scale only the final frame we landed on this tick,
-                    # and only if its index actually changed.
-                    self.current_image = self._gif_display_surface(
-                        self.current_gif_frame)
-                else:
-                    # Only one frame so far — hold it, but don't let the clock
-                    # drift or we'll fast-forward the moment frame 2 lands.
-                    self.last_gif_update = current_time
-
+            self._maybe_checkpoint(now)
+            self._maybe_auto_advance(now)
+            self._advance_gif(now)
+            had_events = False
             for event in pygame.event.get():
-                if event.type == pygame.QUIT:
-                    self.running = False
-                
-                elif event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_RIGHT:
-                        self.next_image()
-                    elif event.key == pygame.K_LEFT:
-                        self.prev_image()
-                    elif event.key == pygame.K_SPACE:
-                        self.toggle_pause()
-                
-                elif event.type == pygame.MOUSEBUTTONDOWN:
-                    if event.button == 1: # Left Click
-                        self.pressed_control = None
-                        self.dragging = False
-                        self.pending_drag = False
-
-                        if self.close_hit_rect.collidepoint(event.pos):
-                            self.pressed_control = 'close'
-                        elif self.folder_hit_rect.collidepoint(event.pos):
-                            self.pressed_control = 'folder'
-                        elif self.media_hit_rect.collidepoint(event.pos):
-                            self.pressed_control = 'media'
-                        elif self.trash_hit_rect.collidepoint(event.pos):
-                            self.pressed_control = 'trash'
-                            self.pending_delete_index = self.current_index
-                        elif self.back_hit_rect.collidepoint(event.pos):
-                            self.pressed_control = 'back'
-                        elif self.plus_hit_rect.collidepoint(event.pos):
-                            self.pressed_control = 'plus'
-                        elif self.minus_hit_rect.collidepoint(event.pos):
-                            self.pressed_control = 'minus'
-                        # Check if clicking in title bar area (top 50px)
-                        elif event.pos[1] < self.header_h:
-                            if not self.dur_control_hit_rect.collidepoint(event.pos): # Don't drag if clicking duration
-                                self.pending_drag = True
-                                self.drag_start_pos = event.pos
-                                self.drag_offset_x = event.pos[0]
-                                self.drag_offset_y = event.pos[1]
-                        else:
-                            self.prev_image()
-                    elif event.button == 2: # Middle Click
-                        self.toggle_pause()
-                    elif event.button == 3: # Right Click
-                        self.next_image()
-                    elif event.button == 4: # Scroll Up
-                        if self.dur_control_rect.collidepoint(event.pos):
-                            self.slide_duration = min(self.slide_duration + 1000, 3600000)
-                        else:
-                            self.prev_image()
-                    elif event.button == 5: # Scroll Down
-                        if self.dur_control_rect.collidepoint(event.pos):
-                            self.slide_duration = max(self.slide_duration - 1000, 1000)
-                        else:
-                            self.next_image()
-
-                elif event.type == pygame.MOUSEBUTTONUP:
-                    if event.button == 1:
-                        if self.pressed_control and not self.dragging:
-                            if self.pressed_control == 'close' and self.close_hit_rect.collidepoint(event.pos):
-                                self.running = False
-                            elif self.pressed_control == 'folder' and self.folder_hit_rect.collidepoint(event.pos):
-                                self.open_current_folder()
-                            elif self.pressed_control == 'media' and self.media_hit_rect.collidepoint(event.pos):
-                                self.open_current_media()
-                            elif self.pressed_control == 'trash' and self.trash_hit_rect.collidepoint(event.pos):
-                                self.delete_image_at(self.pending_delete_index)
-                            elif self.pressed_control == 'back' and self.back_hit_rect.collidepoint(event.pos):
-                                self.next_action = 'picker'
-                                self.running = False
-                            elif self.pressed_control == 'plus' and self.plus_hit_rect.collidepoint(event.pos):
-                                self.slide_duration = min(self.slide_duration + 1000, 3600000)
-                            elif self.pressed_control == 'minus' and self.minus_hit_rect.collidepoint(event.pos):
-                                self.slide_duration = max(self.slide_duration - 1000, 1000)
-
-                        self.pressed_control = None
-                        self.pending_drag = False
-                        self.dragging = False
-
-                elif event.type == pygame.MOUSEMOTION:
-                    if self.pending_drag and not self.dragging:
-                        dx = abs(event.pos[0] - self.drag_start_pos[0])
-                        dy = abs(event.pos[1] - self.drag_start_pos[1])
-                        if dx >= self.drag_threshold or dy >= self.drag_threshold:
-                            self.dragging = True
-
-                    if self.dragging and os.name == 'nt':
-                        pt = POINT()
-                        ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
-                        hwnd = pygame.display.get_wm_info()['window']
-                        ctypes.windll.user32.SetWindowPos(hwnd, 0, pt.x - self.drag_offset_x, pt.y - self.drag_offset_y, 0, 0, 0x0001 | 0x0004)
-
-            self.display_surface.fill((0, 0, 0))
-
-            job = self.current_job
-            awaiting_first = bool(job and not job.surfaces and not job.error)
-
-            if self.current_image:
-                self.display_surface.blit(self.current_image, (self.img_x, self.img_y))
-            elif not awaiting_first:
-                err_surf = self.font_cjk.render("Could not load image", True, (255, 255, 255))
-                self.display_surface.blit(err_surf, err_surf.get_rect(center=(self.width // 2, self.height // 2)))
-
-            # Any slow media - photo or GIF - gets the centred loader once it
-            # has been decoding longer than the flicker threshold.
-            show_loader = (awaiting_first
-                           and pygame.time.get_ticks() - job.start_ticks
-                           >= _LOADER_DELAY_MS)
-            if show_loader:
-                self._draw_pending_loader()
-
-            self._draw_header()
-
-            # Subtle corner spinner for a GIF that's playing but still decoding.
-            if not show_loader and job and not job.done:
-                self._draw_decode_spinner()
-
-            pygame.display.flip()
+                had_events = True
+                self._handle_event(event)
+                if not self.running:
+                    # Closing (or deleting the last slide) ends the session
+                    # here: later events in the batch would act on a list
+                    # that may now be empty.
+                    break
+            busy = self._render(force=had_events)
             # 30fps quantises GIF frame changes to 33ms, which judders common
             # 40/50/60ms timings.  Run at 60 while a GIF is animating or the
             # loader is spinning; idle static slides don't need it.
-            busy = (self.is_gif and self.scaled_gif_frames) or show_loader
             self.clock.tick(60 if busy else 30)
 
-def _format_ago(iso):
-    '''Return a friendly relative-time string from an ISO-8601 timestamp.'''
-    if not iso:
-        return ''
-    try:
-        then = datetime.fromisoformat(iso)
-        delta = datetime.now() - then
-    except Exception:
-        return ''
-    seconds = max(0, int(delta.total_seconds()))
-    if seconds < 60:
-        return 'just now'
-    if seconds < 3600:
-        return f'{seconds // 60}m ago'
-    if seconds < 86400:
-        return f'{seconds // 3600}h ago'
-    if seconds < 2592000:
-        return f'{seconds // 86400}d ago'
-    return then.strftime('%Y-%m-%d')
+    def _maybe_auto_advance(self, now):
+        # Don't let the timer advance past a slide the user never saw - a
+        # slow photo would otherwise be skipped while still decoding.
+        still_loading = bool(self.current_job
+                             and not self.current_job.surfaces
+                             and not self.current_job.error)
+        # Freeze auto-advance while a UI button is held so the release
+        # acts on the image the user was looking at when they pressed.
+        if (not self.paused
+                and self.pressed_control is None
+                and now - self.last_switch_time > self.slide_duration
+                and not self._gif_holds_slide(now)
+                and not still_loading):
+            self.next_image()
 
+    def _advance_gif(self, now):
+        if not (self.is_gif and self.scaled_gif_frames):
+            return
+        job = self.current_job
+        # Start animating as soon as a couple of frames exist; playback then
+        # chases the decoder rather than waiting on a buffer.
+        if len(self.scaled_gif_frames) < _GIF_START_FRAMES and not (job and job.done):
+            # Only one frame so far - hold it, but don't let the clock drift
+            # or we'll fast-forward the moment frame 2 lands.
+            self.last_gif_update = now
+            return
+
+        # Cap catch-up to one pass over the buffer.  After a stall (a folder
+        # dialog, send2trash, a long startup drain) the clock can be seconds
+        # behind, and stepping frame by frame to catch up would fast-forward
+        # the animation; resync instead.  Zero-length delays can't get here -
+        # they are clamped at decode time - so this is purely about stalls.
+        steps = 0
+        max_steps = len(self.scaled_gif_frames) + 1
+        while now - self.last_gif_update > self.gif_durations[self.current_gif_frame]:
+            steps += 1
+            if steps > max_steps:
+                self.last_gif_update = now
+                break
+            frame_duration = self.gif_durations[self.current_gif_frame]
+            next_frame = self.current_gif_frame + 1
+
+            if next_frame >= len(self.scaled_gif_frames):
+                # Only wrap to frame 0 once the whole GIF is decoded.  Until
+                # then, slide the clock forward and wait for the decoder so
+                # playback stays smooth.
+                if job and not job.done:
+                    self.last_gif_update = now
+                    break
+                next_frame = 0
+                self.gif_loop_done = True
+
+            self.current_gif_frame = next_frame
+            self.last_gif_update += frame_duration
+
+        # Scale only the final frame we landed on this tick, and only if its
+        # index actually changed.
+        self.current_image = self._gif_display_surface(self.current_gif_frame)
+
+    def _handle_event(self, event):
+        if event.type == pygame.QUIT:
+            self.running = False
+        elif event.type == pygame.KEYDOWN:
+            # Esc deliberately does nothing: it closed the window by accident.
+            if event.key == pygame.K_RIGHT:
+                self.next_image()
+            elif event.key == pygame.K_LEFT:
+                self.prev_image()
+            elif event.key == pygame.K_SPACE:
+                self.toggle_pause()
+        elif event.type == pygame.MOUSEBUTTONDOWN:
+            self._handle_mouse_down(event)
+        elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+            pressed = self.pressed_control
+            if (pressed and not self.drag.dragging
+                    and self.buttons[pressed][0].collidepoint(event.pos)):
+                self._activate_button(pressed)
+            self.pressed_control = None
+            self.drag.reset()
+        elif event.type == pygame.MOUSEMOTION:
+            self.drag.motion(event.pos)
+
+    def _handle_mouse_down(self, event):
+        on_duration = self.dur_control_rect.collidepoint(event.pos)
+        if event.button == 1:
+            self.pressed_control = None
+            self.drag.reset()
+            name = button_at(self.buttons, event.pos)
+            if name:
+                self.pressed_control = name
+                if name == 'trash':
+                    self.pending_delete_index = self.current_index
+            elif event.pos[1] < self.header_h:
+                # The title bar drags the window, except over the duration.
+                if not self.dur_control_hit_rect.collidepoint(event.pos):
+                    self.drag.press(event.pos)
+            else:
+                self.prev_image()
+        elif event.button == 2:
+            self.toggle_pause()
+        elif event.button == 3:
+            self.next_image()
+        elif event.button == 4:     # wheel up
+            if on_duration:
+                self._step_duration(1)
+            else:
+                self.prev_image()
+        elif event.button == 5:     # wheel down
+            if on_duration:
+                self._step_duration(-1)
+            else:
+                self.next_image()
+
+    # -- drawing --------------------------------------------------------
+
+    def _render(self, force):
+        """Draw the frame if anything on it can have changed.
+
+        Returns whether something is animating.  A static slide with no
+        input is the same picture every tick, so it is drawn once instead of
+        30 times a second - an idle slideshow spends most of its life there.
+        Any event (mouse motion for hover and tooltips, window exposure)
+        forces a redraw.
+        """
+        job = self.current_job
+        awaiting_first = bool(job and not job.surfaces and not job.error)
+        # Any slow media - photo or GIF - gets the centred loader once it has
+        # been decoding longer than the flicker threshold.
+        show_loader = (awaiting_first
+                       and pygame.time.get_ticks() - job.start_ticks
+                       >= core.LOADER_DELAY_MS)
+        decoding = bool(job and not job.done)
+        playing_gif = self.is_gif and len(self.scaled_gif_frames) > 1
+        animating = show_loader or decoding or playing_gif
+
+        # What can change without an event (events force a redraw anyway):
+        # the slide advancing on its timer, or its decode finishing.
+        frame_key = (id(self.current_image), self.img_x, self.img_y,
+                     self.caption_text, awaiting_first, decoding)
+        if not (force or animating or frame_key != self._last_frame_key):
+            return False
+        self._last_frame_key = frame_key
+
+        self.display_surface.fill((0, 0, 0))
+        if self.current_image:
+            self.display_surface.blit(self.current_image, (self.img_x, self.img_y))
+        elif not awaiting_first:
+            err_surf = self.font_cjk.render("Could not load image", True, (255, 255, 255))
+            self.display_surface.blit(err_surf, err_surf.get_rect(center=(self.width // 2, self.height // 2)))
+
+        if show_loader:
+            self._draw_pending_loader()
+        self._draw_header()
+        # Subtle corner spinner for a GIF that's playing but still decoding.
+        if not show_loader and decoding:
+            draw_spinner_arc(self.display_surface,
+                             (self.width - 24, self.height - 24), 10, 3)
+        pygame.display.flip()
+        return playing_gif or show_loader
+
+    def draw_text_mixed(self, surface, text, pos, color):
+        """Render text, switching fonts for CJK and emoji runs."""
+        fonts = (self.font_text, self.font_cjk, self.font_emoji)
+        x, y = pos
+        for kind, chars in itertools.groupby(text, key=_char_kind):
+            try:
+                surf = fonts[kind].render(''.join(chars), True, color)
+            except (pygame.error, ValueError):
+                continue    # a glyph run the font can't render
+            surface.blit(surf, (x, y))
+            x += surf.get_width()
+
+    def _draw_busy_overlay(self, message):
+        w, h = self.display_surface.get_size()
+        overlay = pygame.Surface((w, h), pygame.SRCALPHA)
+        overlay.fill((0, 0, 0, 140))
+        self.display_surface.blit(overlay, (0, 0))
+        txt = self.font_text.render(message, True, (255, 255, 255))
+        self.display_surface.blit(txt, txt.get_rect(center=(w // 2, h // 2)))
+        self._draw_header()
+        pygame.display.flip()
+
+    def _draw_pending_loader(self):
+        """Prominent loader while the next slide's first frame is still decoding.
+
+        Drawn over whatever is still on screen, before the header, so the
+        controls stay crisp and clickable.
+        """
+        w, h = self.display_surface.get_size()
+        if self._dim_overlay is None or self._dim_overlay.get_size() != (w, h):
+            self._dim_overlay = pygame.Surface((w, h), pygame.SRCALPHA)
+            self._dim_overlay.fill((0, 0, 0, 120))
+        self.display_surface.blit(self._dim_overlay, (0, 0))
+
+        cx, cy = w // 2, h // 2
+        r = 22
+        pygame.draw.circle(self.display_surface, (70, 70, 80), (cx, cy), r, 3)
+        draw_spinner_arc(self.display_surface, (cx, cy), r, 4)
+        txt = self.font_text.render("Loading...", True, (220, 220, 220))
+        self.display_surface.blit(txt, txt.get_rect(center=(cx, cy + r + 20)))
+
+    def _draw_header(self):
+        surface = self.display_surface
+        mouse_pos = pygame.mouse.get_pos()
+        hover = {name for name, (rect, _) in self.buttons.items()
+                 if rect.collidepoint(mouse_pos)}
+
+        width = surface.get_width()
+        if self._header_bg is None or self._header_bg.get_width() != width:
+            self._header_bg = pygame.Surface((width, self.header_h), pygame.SRCALPHA)
+            self._header_bg.fill((0, 0, 0, 180))
+        surface.blit(self._header_bg, (0, 0))
+
+        if self.caption_text:
+            display_text = self.caption_text + (" [PAUSED]" if self.paused else "")
+            cache_key = (display_text, self._caption_width)
+            if cache_key != self._caption_cache_key:
+                self._caption_cache_surf = pygame.Surface(
+                    (self._caption_width, self.header_h - 10), pygame.SRCALPHA)
+                self.draw_text_mixed(self._caption_cache_surf, display_text,
+                                     (0, 0), (0, 255, 0))
+                self._caption_cache_key = cache_key
+            surface.blit(self._caption_cache_surf, (15, 15))
+
+        idle = (180, 180, 180)
+        draw_close_x(surface, self.close_rect, (255, 80, 80) if 'close' in hover else idle)
+
+        folder_color = (100, 200, 255) if 'folder' in hover else idle
+        pygame.draw.rect(surface, folder_color, (self.folder_rect.left + 2, self.folder_rect.top + 3, 9, 4))
+        pygame.draw.rect(surface, folder_color, (self.folder_rect.left + 2, self.folder_rect.top + 7, 20, 13))
+
+        media_color = (100, 255, 100) if 'media' in hover else idle
+        m = self.media_rect
+        pygame.draw.rect(surface, media_color, (m.left + 2, m.top + 4, 20, 16), 2)
+        pygame.draw.circle(surface, media_color, (m.left + 8, m.top + 9), 2)
+        pygame.draw.line(surface, media_color, (m.left + 4, m.bottom - 6), (m.left + 10, m.bottom - 12), 2)
+        pygame.draw.line(surface, media_color, (m.left + 10, m.bottom - 12), (m.right - 4, m.bottom - 6), 2)
+
+        back_color = (255, 200, 100) if 'back' in hover else idle
+        b = self.back_rect
+        pygame.draw.polygon(surface, back_color, [
+            (b.centerx, b.top + 3), (b.left + 3, b.top + 11), (b.right - 3, b.top + 11)], 2)
+        body = pygame.Rect(b.left + 5, b.top + 11, b.width - 10, b.height - 14)
+        pygame.draw.rect(surface, back_color, body, 2)
+        pygame.draw.rect(surface, back_color, pygame.Rect(b.centerx - 2, body.bottom - 6, 4, 6), 2)
+
+        if self.pressed_control == 'trash' and 'trash' in hover:
+            pygame.draw.rect(surface, (90, 25, 25), self.trash_rect.inflate(6, 6), border_radius=4)
+            trash_color = (255, 60, 60)
+        elif 'trash' in hover:
+            trash_color = (255, 90, 90)
+        else:
+            trash_color = (200, 120, 120)
+        tl, tt = self.trash_rect.left, self.trash_rect.top
+        pygame.draw.rect(surface, trash_color, (tl + 9, tt + 3, 6, 2))
+        pygame.draw.rect(surface, trash_color, (tl + 4, tt + 6, 16, 2))
+        pygame.draw.rect(surface, trash_color, (tl + 6, tt + 9, 12, 12), 2)
+        pygame.draw.line(surface, trash_color, (tl + 10, tt + 12), (tl + 10, tt + 18), 2)
+        pygame.draw.line(surface, trash_color, (tl + 14, tt + 12), (tl + 14, tt + 18), 2)
+
+        on_duration = self.dur_control_hit_rect.collidepoint(mouse_pos)
+        minus, plus = self.minus_rect, self.plus_rect
+        minus_color = (255, 255, 255) if 'minus' in hover else (150, 150, 150)
+        pygame.draw.line(surface, minus_color, (minus.left + 5, minus.centery), (minus.right - 5, minus.centery), 2)
+        plus_color = (255, 255, 255) if 'plus' in hover else (150, 150, 150)
+        pygame.draw.line(surface, plus_color, (plus.left + 5, plus.centery), (plus.right - 5, plus.centery), 2)
+        pygame.draw.line(surface, plus_color, (plus.centerx, plus.top + 5), (plus.centerx, plus.bottom - 5), 2)
+
+        text_surf = self.font_text.render(f"{self.slide_duration / 1000:.1f}s", True,
+                                          (255, 255, 255) if on_duration else idle)
+        surface.blit(text_surf, text_surf.get_rect(center=self.dur_text_rect.center))
+
+        tooltip = next((tip for name, (_, tip) in self.buttons.items() if name in hover), None)
+        if tooltip is None and on_duration:
+            tooltip = 'Scroll to adjust duration'
+        if tooltip:
+            draw_tooltip(surface, self.tooltip_font, mouse_pos, tooltip)
 
 
 class FilePicker:
@@ -1981,13 +1678,11 @@ class FilePicker:
     BG = (18, 18, 22)
     PANEL = (28, 28, 34)
     ROW_HOVER = (40, 44, 56)
-    ROW_PRESSED = (56, 60, 76)
     TEXT = (220, 220, 220)
     TEXT_DIM = (130, 130, 130)
     TEXT_MISSING = (110, 90, 90)
     ACCENT = (100, 200, 255)
     CLOSE_HOVER = (255, 80, 80)
-    TRASH_HOVER = (255, 120, 120)
     BORDER = (50, 50, 60)
 
     def __init__(self):
@@ -1998,15 +1693,16 @@ class FilePicker:
         pygame.display.set_caption("Instant Slideshow - Select List")
         self.clock = pygame.time.Clock()
 
-        self.font = load_local_font(14) or pygame.font.SysFont('arial', 14)
-        self.font_bold = load_local_font(15) or pygame.font.SysFont('arial', 15, bold=True)
-        self.font_small = load_local_font(11) or pygame.font.SysFont('arial', 11)
+        self.font = ui_font(14)
+        self.font_bold = ui_font(15, bold=True)
+        self.font_small = ui_font(11)
 
-        self.recents = load_recents()
-        self._existence = [os.path.exists(r['path']) for r in self.recents]
+        self.recents = []
+        self._existence = []
+        self._set_recents(core.load_recents())
 
-        self.duration = 30
-        self.sort_order = 'random'
+        self.duration = core.DEFAULT_DURATION
+        self.sort_order = core.DEFAULT_SORT
 
         self.header_h = 34
         self.row_h = 40
@@ -2017,16 +1713,24 @@ class FilePicker:
         self.path_bar_y = self.controls_y + 36
         self.scroll_offset = 0
 
-        # Precompute constant rects (picker size never changes)
-        self._close_rect_cache = pygame.Rect(self.width - 28, 6, 22, 22)
-        self._continue_rect_cache = pygame.Rect(self._close_rect_cache.left - 8 - 96, 6, 96, 22)
+        # Constant rects (the picker size never changes).
+        self.close_rect = pygame.Rect(self.width - 28, 6, 22, 22)
+        self.continue_rect = pygame.Rect(self.close_rect.left - 8 - 96, 6, 96, 22)
         y = self.controls_y
-        browse = pygame.Rect(10, y, 92, 28)
-        minus = pygame.Rect(browse.right + 18, y, 22, 28)
-        text = pygame.Rect(minus.right, y, 58, 28)
-        plus = pygame.Rect(text.right, y, 22, 28)
-        sort_btn = pygame.Rect(plus.right + 18, y, self.width - (plus.right + 18) - 10, 28)
-        self._controls = (browse, minus, text, plus, sort_btn)
+        self.browse_rect = pygame.Rect(10, y, 92, 28)
+        self.minus_rect = pygame.Rect(self.browse_rect.right + 18, y, 22, 28)
+        self.duration_rect = pygame.Rect(self.minus_rect.right, y, 58, 28)
+        self.plus_rect = pygame.Rect(self.duration_rect.right, y, 22, 28)
+        self.sort_rect = pygame.Rect(self.plus_rect.right + 18, y, self.width - (self.plus_rect.right + 18) - 10, 28)
+        # Header and control buttons in hit-test order: name -> (rect, tooltip).
+        self.buttons = {
+            'close': (self.close_rect, 'Close'),
+            'continue': (self.continue_rect, 'Resume latest'),
+            'browse': (self.browse_rect, 'Browse for list'),
+            'minus': (self.minus_rect, 'Decrease duration'),
+            'plus': (self.plus_rect, 'Increase duration'),
+            'sort': (self.sort_rect, None),     # tooltip names the current order
+        }
 
         self.hover_row = -1
         self.hover_remove_row = -1
@@ -2034,14 +1738,27 @@ class FilePicker:
         self.tooltip_text = None
         self.pressed = None
 
-        self.dragging = False
-        self.pending_drag = False
-        self.drag_start = (0, 0)
-        self.drag_offset = (0, 0)
-        self.drag_threshold = 6
+        self.drag = WindowDrag()
 
         self.result = None
         self.running = True
+
+    def _set_recents(self, recents):
+        """Show `recents`, checking only list files not already checked.
+
+        os.path.exists on a disconnected network drive can block for seconds,
+        and missing lists are exactly what gets removed - so a removal must
+        not re-check every row.
+        """
+        known = {core.normalize_path(r['path']): exists
+                 for r, exists in zip(self.recents, self._existence)}
+
+        def exists(entry):
+            key = core.normalize_path(entry['path'])
+            return known[key] if key in known else os.path.exists(entry['path'])
+
+        self.recents = recents
+        self._existence = [exists(r) for r in recents]
 
     def _row_rect(self, visible_idx):
         return pygame.Rect(8, self.rows_y + visible_idx * self.row_h, self.width - 16, self.row_h - 2)
@@ -2055,7 +1772,8 @@ class FilePicker:
         rm = self._remove_rect(visible_idx)
         return pygame.Rect(rm.left - 22, r.top + (r.height - 16) // 2, 16, 16)
 
-    def _draw_restart_icon(self, surface, rect, color):
+    @staticmethod
+    def _draw_restart_icon(surface, rect, color):
         cx, cy = rect.center
         r = min(rect.width, rect.height) // 2 - 2
         rect_arc = pygame.Rect(cx - r, cy - r, r * 2, r * 2)
@@ -2068,47 +1786,12 @@ class FilePicker:
             (tip_x - 5, tip_y + 3),
         ])
 
-    def _close_rect(self):
-        return self._close_rect_cache
-
-    def _continue_rect(self):
-        return self._continue_rect_cache
-
     def _continue_entry(self):
         """First recent whose list file still exists, or None."""
         for entry, exists in zip(self.recents, self._existence):
             if exists:
                 return entry
         return None
-
-    def _row_meta(self, entry):
-        '''Build the small info line for a recent entry.'''
-        last_image = entry.get('last_image')
-        last_index = entry.get('last_index')
-        total = entry.get('total')
-        parts = []
-        if last_image is None:
-            if total:
-                parts.append(f'{total} images')
-            parts.append('not started')
-        elif last_index is not None and total:
-            pct = int(round(last_index / total * 100))
-            parts.append(f'stopped at {last_index + 1}/{total} ({pct}%)')
-        elif total:
-            parts.append(f'{total} images')
-        dur = entry.get('duration')
-        if dur is not None:
-            parts.append(f'{dur}s')
-        sort = entry.get('sort')
-        if sort:
-            parts.append(sort)
-        ago = _format_ago(entry.get('last_used'))
-        if ago:
-            parts.append(ago)
-        return ' • '.join(parts) if parts else ''
-
-    def _controls_rects(self):
-        return self._controls
 
     def _scrollbar_rect(self):
         if len(self.recents) <= self.rows_max:
@@ -2138,30 +1821,17 @@ class FilePicker:
                 return vi, ri
         return -1, -1
 
-    def _browse(self):
-        path = self._open_file_dialog()
-        if path:
-            self.result = (path, self.duration, self.sort_order, False)
-            self.running = False
-
     def _launch(self, entry, resume):
-        self.result = (entry['path'], entry.get('duration', 30), entry.get('sort', 'random'), resume)
+        self.result = (entry['path'], entry['duration'], entry['sort'], resume)
         self.running = False
-
-    def _continue_last(self):
-        entry = self._continue_entry()
-        if entry:
-            self._launch(entry, True)
 
     @staticmethod
     def _open_file_dialog():
         if os.name == 'nt':
             try:
-                result = FilePicker._win32_file_dialog()
-            except Exception as e:
+                return FilePicker._win32_file_dialog()
+            except (OSError, subprocess.SubprocessError, ValueError) as e:
                 print(f"{Fore.RED}Windows file dialog failed: {e}")
-            else:
-                return result
         try:
             import tkinter as tk
             from tkinter import filedialog
@@ -2182,192 +1852,144 @@ class FilePicker:
 
     @staticmethod
     def _win32_file_dialog():
+        # The path comes back base64-encoded: PowerShell writes stdout in the
+        # console's OEM code page, which mangles any name outside it - and
+        # CJK file names are exactly what this app is meant to handle.
         ps_script = (
             'Add-Type -AssemblyName System.Windows.Forms;'
             '$f=New-Object System.Windows.Forms.OpenFileDialog;'
             '$f.Filter="Text files (*.txt)|*.txt|All files (*.*)|*.*";'
             '$f.Title="Select list file";'
-            'if($f.ShowDialog() -eq "OK"){$f.FileName}'
+            'if($f.ShowDialog() -eq "OK"){'
+            '[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($f.FileName))}'
         )
         proc = subprocess.run(
             ['powershell', '-NoProfile', '-Command', ps_script],
-            capture_output=True, text=True, timeout=120,
+            capture_output=True, text=True, check=True,
         )
-        path = proc.stdout.strip()
-        return path if path else None
+        encoded = proc.stdout.strip()
+        return base64.b64decode(encoded).decode('utf-8') if encoded else None
 
     def _remove_recent(self, idx):
-        if 0 <= idx < len(self.recents):
-            del self.recents[idx]
-            del self._existence[idx]
-            save_recents(self.recents)
-            max_scroll = max(0, len(self.recents) - self.rows_max)
-            if self.scroll_offset > max_scroll:
-                self.scroll_offset = max_scroll
+        """Drop recents[idx], re-reading the file rather than saving our copy.
 
-    def _restart_recent(self, idx):
-        if not (0 <= idx < len(self.recents)):
+        The picker's list is a snapshot from when it opened; writing it back
+        would also undo whatever the web view saved in the meantime.
+        """
+        if not 0 <= idx < len(self.recents):
             return
         entry = self.recents[idx]
+        self._set_recents(core.remove_session(entry['path'], entry['sort']))
+        self._scroll(0)
+
+    def _open_recent(self, idx, resume):
+        if not 0 <= idx < len(self.recents):
+            return
         if not self._existence[idx]:
-            self._remove_recent(idx)
+            self._remove_recent(idx)   # a missing list: clicking it tidies it away
             return
-        self._launch(entry, False)
+        self._launch(self.recents[idx], resume)
 
-    def _select_recent(self, idx):
-        if not (0 <= idx < len(self.recents)):
-            return
-        entry = self.recents[idx]
-        if not self._existence[idx]:
-            self._remove_recent(idx)
-            return
-        self._launch(entry, True)
-
-    def _update_tooltip(self, mouse_pos):
-        if self.rows_area.collidepoint(mouse_pos):
-            for vi, ri, _ in self._visible_recents():
-                if self._row_rect(vi).collidepoint(mouse_pos):
-                    self.hover_row = ri
-                    if self._restart_rect(vi).collidepoint(mouse_pos):
-                        self.hover_restart_row = ri
-                        self.tooltip_text = 'Start fresh'
-                    elif self._remove_rect(vi).collidepoint(mouse_pos):
-                        self.hover_remove_row = ri
-                        self.tooltip_text = 'Remove from recents'
-                    return
-
-        if self.tooltip_text is not None:
-            return
-
-        if self._close_rect().collidepoint(mouse_pos):
-            self.tooltip_text = 'Close'
-        elif self._continue_rect().collidepoint(mouse_pos):
-            self.tooltip_text = 'Resume latest'
-        else:
-            browse, minus, _, plus, sort_btn = self._controls_rects()
-            if browse.collidepoint(mouse_pos):
-                self.tooltip_text = 'Browse for list'
-            elif minus.collidepoint(mouse_pos):
-                self.tooltip_text = 'Decrease duration'
-            elif plus.collidepoint(mouse_pos):
-                self.tooltip_text = 'Increase duration'
-            elif sort_btn.collidepoint(mouse_pos):
-                self.tooltip_text = f'Cycle sort order ({self.sort_order})'
-
-    def _handle_events(self):
-        mouse_pos = pygame.mouse.get_pos()
+    def _update_hover(self, mouse_pos):
         self.hover_row = -1
         self.hover_remove_row = -1
         self.hover_restart_row = -1
         self.tooltip_text = None
-        self._update_tooltip(mouse_pos)
+        vi, ri = self._pick_row_at(mouse_pos)
+        if ri >= 0:
+            self.hover_row = ri
+            if self._restart_rect(vi).collidepoint(mouse_pos):
+                self.hover_restart_row = ri
+                self.tooltip_text = 'Start fresh'
+            elif self._remove_rect(vi).collidepoint(mouse_pos):
+                self.hover_remove_row = ri
+                self.tooltip_text = 'Remove from recents'
+            return
+        name = button_at(self.buttons, mouse_pos)
+        if name == 'sort':
+            self.tooltip_text = f'Cycle sort order ({self.sort_order})'
+        elif name:
+            self.tooltip_text = self.buttons[name][1]
 
+    def _press(self, pos):
+        name = button_at(self.buttons, pos)
+        if name:
+            self.pressed = (name,)
+            return
+        vi, ri = self._pick_row_at(pos)
+        if ri >= 0:
+            if self._restart_rect(vi).collidepoint(pos):
+                self.pressed = ('restart', ri)
+            elif self._remove_rect(vi).collidepoint(pos):
+                self.pressed = ('remove', ri)
+            else:
+                self.pressed = ('row', ri)
+        elif pos[1] < self.header_h:
+            self.drag.press(pos)
+
+    def _release(self, pos):
+        """Act on the pressed control if the release is still over it."""
+        kind = self.pressed[0]
+        if kind in self.buttons:
+            if not self.buttons[kind][0].collidepoint(pos):
+                return
+            if kind == 'close':
+                self.running = False
+            elif kind == 'continue':
+                entry = self._continue_entry()
+                if entry:
+                    self._launch(entry, True)
+            elif kind == 'browse':
+                path = self._open_file_dialog()
+                if path:
+                    self.result = (path, self.duration, self.sort_order, False)
+                    self.running = False
+            elif kind in ('minus', 'plus'):
+                self.duration = core.step_duration(self.duration, 1 if kind == 'plus' else -1)
+            elif kind == 'sort':
+                order = core.SORT_ORDERS
+                self.sort_order = order[(order.index(self.sort_order) + 1) % len(order)]
+            return
+
+        idx = self.pressed[1]
+        vi = idx - self.scroll_offset
+        if not 0 <= vi < self.rows_max:
+            return
+        rect = {'restart': self._restart_rect, 'remove': self._remove_rect,
+                'row': self._row_rect}[kind](vi)
+        if not rect.collidepoint(pos):
+            return
+        if kind == 'remove':
+            self._remove_recent(idx)
+        else:
+            self._open_recent(idx, resume=(kind == 'row'))
+
+    def _handle_events(self):
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 self.running = False
-
             elif event.type == pygame.MOUSEBUTTONDOWN:
                 if event.button == 1:
                     self.pressed = None
-                    self.dragging = False
-                    self.pending_drag = False
-
-                    browse, minus, text_r, plus, sort_btn = self._controls_rects()
-                    close = self._close_rect()
-
-                    if close.collidepoint(event.pos):
-                        self.pressed = ('close',)
-                    elif self._continue_rect().collidepoint(event.pos):
-                        self.pressed = ('continue',)
-                    elif browse.collidepoint(event.pos):
-                        self.pressed = ('browse',)
-                    elif minus.collidepoint(event.pos):
-                        self.pressed = ('minus',)
-                    elif plus.collidepoint(event.pos):
-                        self.pressed = ('plus',)
-                    elif sort_btn.collidepoint(event.pos):
-                        self.pressed = ('sort',)
-                    else:
-                        vi, ri = self._pick_row_at(event.pos)
-                        if ri >= 0:
-                            if self._restart_rect(vi).collidepoint(event.pos):
-                                self.pressed = ('restart', ri)
-                            elif self._remove_rect(vi).collidepoint(event.pos):
-                                self.pressed = ('remove', ri)
-                            else:
-                                self.pressed = ('row', ri)
-                        elif event.pos[1] < self.header_h:
-                            self.pending_drag = True
-                            self.drag_start = event.pos
-                            self.drag_offset = event.pos
-
+                    self.drag.reset()
+                    self._press(event.pos)
                 elif event.button == 4:
                     self._scroll(-1)
                 elif event.button == 5:
                     self._scroll(1)
-
-            elif event.type == pygame.MOUSEBUTTONUP:
-                if event.button == 1 and self.pressed and not self.dragging:
-                    kind = self.pressed[0]
-                    if kind == 'close' and self._close_rect().collidepoint(event.pos):
-                        self.running = False
-                    elif kind == 'continue':
-                        if self._continue_rect().collidepoint(event.pos):
-                            self._continue_last()
-                    elif kind == 'browse':
-                        browse, *_ = self._controls_rects()
-                        if browse.collidepoint(event.pos):
-                            self._browse()
-                    elif kind == 'minus':
-                        _, minus, _, _, _ = self._controls_rects()
-                        if minus.collidepoint(event.pos):
-                            self.duration = max(1, self.duration - 1)
-                    elif kind == 'plus':
-                        _, _, _, plus, _ = self._controls_rects()
-                        if plus.collidepoint(event.pos):
-                            self.duration = min(3600, self.duration + 1)
-                    elif kind == 'sort':
-                        _, _, _, _, sort_btn = self._controls_rects()
-                        if sort_btn.collidepoint(event.pos):
-                            self.sort_order = {'random': 'name', 'name': 'file', 'file': 'random'}[self.sort_order]
-                    elif kind == 'restart':
-                        idx = self.pressed[1]
-                        vi_candidate = idx - self.scroll_offset
-                        if 0 <= vi_candidate < self.rows_max and self._restart_rect(vi_candidate).collidepoint(event.pos):
-                            self._restart_recent(idx)
-                    elif kind == 'remove':
-                        idx = self.pressed[1]
-                        vi_candidate = idx - self.scroll_offset
-                        if 0 <= vi_candidate < self.rows_max and self._remove_rect(vi_candidate).collidepoint(event.pos):
-                            self._remove_recent(idx)
-                    elif kind == 'row':
-                        idx = self.pressed[1]
-                        vi_candidate = idx - self.scroll_offset
-                        if 0 <= vi_candidate < self.rows_max and self._row_rect(vi_candidate).collidepoint(event.pos):
-                            self._select_recent(idx)
-
-                if event.button == 1:
-                    self.pressed = None
-                    self.dragging = False
-                    self.pending_drag = False
-
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                if self.pressed and not self.drag.dragging:
+                    self._release(event.pos)
+                self.pressed = None
+                self.drag.reset()
             elif event.type == pygame.MOUSEMOTION:
-                if self.pending_drag and not self.dragging:
-                    dx = abs(event.pos[0] - self.drag_start[0])
-                    dy = abs(event.pos[1] - self.drag_start[1])
-                    if dx >= self.drag_threshold or dy >= self.drag_threshold:
-                        self.dragging = True
-                if self.dragging and os.name == 'nt':
-                    pt = POINT()
-                    ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
-                    hwnd = pygame.display.get_wm_info()['window']
-                    ctypes.windll.user32.SetWindowPos(
-                        hwnd, 0,
-                        pt.x - self.drag_offset[0], pt.y - self.drag_offset[1],
-                        0, 0, 0x0001 | 0x0004,
-                    )
+                self.drag.motion(event.pos)
+        # After the events, which may have removed rows: hover indexes the
+        # current list when _draw runs.
+        self._update_hover(pygame.mouse.get_pos())
 
-    def _truncate(self, text, max_w, font):
+    @staticmethod
+    def _truncate(text, max_w, font):
         if font.size(text)[0] <= max_w:
             return text
         ellipsis = '...'
@@ -2380,6 +2002,12 @@ class FilePicker:
                 hi = mid
         return text[: max(0, lo - 1)] + ellipsis
 
+    def _draw_button(self, rect, label, hover):
+        pygame.draw.rect(self.surface, self.ROW_HOVER if hover else self.PANEL, rect, border_radius=4)
+        pygame.draw.rect(self.surface, self.BORDER, rect, 1, border_radius=4)
+        txt = self.font.render(label, True, self.ACCENT if hover else self.TEXT)
+        self.surface.blit(txt, txt.get_rect(center=rect.center))
+
     def _draw(self):
         mouse_pos = pygame.mouse.get_pos()
         self.surface.fill(self.BG)
@@ -2391,19 +2019,16 @@ class FilePicker:
         self.surface.blit(title, (12, (self.header_h - title.get_height()) // 2))
 
         # Close button
-        close = self._close_rect()
-        close_hover = close.collidepoint(mouse_pos)
-        cc = self.CLOSE_HOVER if close_hover else self.TEXT_DIM
-        draw_close_x(self.surface, close, cc)
+        close_hover = self.close_rect.collidepoint(mouse_pos)
+        draw_close_x(self.surface, self.close_rect, self.CLOSE_HOVER if close_hover else self.TEXT_DIM)
 
         # Continue button (resume most recent existing list)
-        cont = self._continue_rect()
+        cont = self.continue_rect
         cont_entry = self._continue_entry()
-        cont_enabled = cont_entry is not None
-        cont_hover = cont_enabled and cont.collidepoint(mouse_pos)
+        cont_hover = cont_entry is not None and cont.collidepoint(mouse_pos)
         pygame.draw.rect(self.surface, self.ROW_HOVER if cont_hover else self.PANEL, cont, border_radius=4)
         pygame.draw.rect(self.surface, self.BORDER, cont, 1, border_radius=4)
-        if not cont_enabled:
+        if cont_entry is None:
             cont_color = self.TEXT_MISSING
         elif cont_hover:
             cont_color = self.ACCENT
@@ -2426,98 +2051,63 @@ class FilePicker:
         else:
             for vi, ri, entry in self._visible_recents():
                 row = self._row_rect(vi)
-                exists = self._existence[ri]
                 is_hover = (ri == self.hover_row)
                 if is_hover:
                     pygame.draw.rect(self.surface, self.ROW_HOVER, row, border_radius=4)
 
-                filename = os.path.basename(entry['path']) or entry['path']
-                color = self.TEXT if exists else self.TEXT_MISSING
+                filename = core.row_name(entry)
+                color = self.TEXT if self._existence[ri] else self.TEXT_MISSING
                 text_max_w = row.width - 62
                 filename_r = self.font.render(self._truncate(filename, text_max_w, self.font), True, color)
                 self.surface.blit(filename_r, (row.left + 10, row.top + 6))
 
-                meta = self._row_meta(entry)
+                meta = core.row_meta(entry)
                 if meta:
                     meta_r = self.font_small.render(self._truncate(meta, text_max_w, self.font_small), True, self.TEXT_DIM)
                     self.surface.blit(meta_r, (row.left + 10, row.top + 22))
 
                 if is_hover:
-                    rst = self._restart_rect(vi)
-                    rst_hover = (ri == self.hover_restart_row)
-                    rcol = self.ACCENT if rst_hover else self.TEXT_DIM
-                    self._draw_restart_icon(self.surface, rst, rcol)
-
-                    rm = self._remove_rect(vi)
-                    rm_hover = (ri == self.hover_remove_row)
-                    rc = self.CLOSE_HOVER if rm_hover else self.TEXT_DIM
-                    draw_close_x(self.surface, rm, rc, pad=4)
+                    rcol = self.ACCENT if ri == self.hover_restart_row else self.TEXT_DIM
+                    self._draw_restart_icon(self.surface, self._restart_rect(vi), rcol)
+                    rc = self.CLOSE_HOVER if ri == self.hover_remove_row else self.TEXT_DIM
+                    draw_close_x(self.surface, self._remove_rect(vi), rc, pad=4)
 
             sb = self._scrollbar_rect()
             if sb:
                 pygame.draw.rect(self.surface, self.BORDER, sb, border_radius=2)
 
         # Controls panel
-        browse, minus, text_r, plus, sort_btn = self._controls_rects()
+        self._draw_button(self.browse_rect, "Browse...", self.browse_rect.collidepoint(mouse_pos))
 
-        # Browse button
-        browse_hover = browse.collidepoint(mouse_pos)
-        pygame.draw.rect(self.surface, self.ROW_HOVER if browse_hover else self.PANEL, browse, border_radius=4)
-        pygame.draw.rect(self.surface, self.BORDER, browse, 1, border_radius=4)
-        btxt = self.font.render("Browse...", True, self.ACCENT if browse_hover else self.TEXT)
-        self.surface.blit(btxt, btxt.get_rect(center=browse.center))
-
-        # Duration: - [30.0s] +
-        minus_hover = minus.collidepoint(mouse_pos)
-        plus_hover = plus.collidepoint(mouse_pos)
-        dur_color = self.TEXT
-        mcol = self.TEXT if minus_hover else self.TEXT_DIM
-        pcol = self.TEXT if plus_hover else self.TEXT_DIM
+        # Duration: - [30s] +
+        minus, plus = self.minus_rect, self.plus_rect
+        mcol = self.TEXT if minus.collidepoint(mouse_pos) else self.TEXT_DIM
+        pcol = self.TEXT if plus.collidepoint(mouse_pos) else self.TEXT_DIM
         pygame.draw.line(self.surface, mcol, (minus.left + 6, minus.centery), (minus.right - 6, minus.centery), 2)
         pygame.draw.line(self.surface, pcol, (plus.left + 6, plus.centery), (plus.right - 6, plus.centery), 2)
         pygame.draw.line(self.surface, pcol, (plus.centerx, plus.top + 6), (plus.centerx, plus.bottom - 6), 2)
-        dur_txt = self.font.render(f"{self.duration}s", True, dur_color)
-        self.surface.blit(dur_txt, dur_txt.get_rect(center=text_r.center))
+        dur_txt = self.font.render(f"{self.duration}s", True, self.TEXT)
+        self.surface.blit(dur_txt, dur_txt.get_rect(center=self.duration_rect.center))
 
-        # Sort toggle
-        sort_hover = sort_btn.collidepoint(mouse_pos)
-        pygame.draw.rect(self.surface, self.ROW_HOVER if sort_hover else self.PANEL, sort_btn, border_radius=4)
-        pygame.draw.rect(self.surface, self.BORDER, sort_btn, 1, border_radius=4)
-        sort_label = f"Sort: {self.sort_order}"
-        stxt = self.font.render(sort_label, True, self.ACCENT if sort_hover else self.TEXT)
-        self.surface.blit(stxt, stxt.get_rect(center=sort_btn.center))
+        self._draw_button(self.sort_rect, f"Sort: {self.sort_order}", self.sort_rect.collidepoint(mouse_pos))
 
         # Hover path bar
-        hint_rect = pygame.Rect(0, self.path_bar_y, self.width, self.height - self.path_bar_y)
         pygame.draw.line(self.surface, self.BORDER, (0, self.path_bar_y), (self.width, self.path_bar_y))
+        lines = []
         if self.hover_row >= 0:
-            entry = self.recents[self.hover_row]
-            path = entry['path']
-            if not self._existence[self.hover_row]:
-                path += "  (missing \u2014 click to remove)"
-            path_txt = self._truncate(path, self.width - 20, self.font_small)
-            ptxt = self.font_small.render(path_txt, True, self.TEXT_DIM)
-            self.surface.blit(ptxt, (10, hint_rect.top + 6))
-            if entry.get('last_used'):
-                meta = f"last used: {entry['last_used']} | saved: {entry.get('duration', 30)}s {entry.get('sort', 'random')}"
-                mtxt = self.font_small.render(self._truncate(meta, self.width - 20, self.font_small), True, self.TEXT_DIM)
-                self.surface.blit(mtxt, (10, hint_rect.top + 22))
+            lines = core.row_details(self.recents[self.hover_row], self._existence[self.hover_row])
         elif cont_hover:
-            name = os.path.basename(cont_entry['path']) or cont_entry['path']
-            hint = self.font_small.render(
-                self._truncate(f"Resume where you left off: {name}", self.width - 20, self.font_small),
-                True, self.TEXT_DIM,
-            )
-            self.surface.blit(hint, (10, hint_rect.top + 6))
+            lines.append(f"Resume where you left off: {core.row_name(cont_entry)}")
         else:
-            hint = self.font_small.render(
-                "Click a recent list to resume, or click the restart icon to start fresh. Browse uses the settings below.",
-                True, self.TEXT_DIM,
-            )
-            self.surface.blit(hint, (10, hint_rect.top + 6))
+            lines.append("Click a recent list to resume, or click the restart icon "
+                         "to start fresh. Browse uses the settings below.")
+        for i, line in enumerate(lines):
+            txt = self.font_small.render(self._truncate(line, self.width - 20, self.font_small),
+                                         True, self.TEXT_DIM)
+            self.surface.blit(txt, (10, self.path_bar_y + 6 + 16 * i))
 
         if self.tooltip_text:
-            draw_tooltip(self.surface, self.font_small, mouse_pos, self.tooltip_text, self.width, self.height)
+            draw_tooltip(self.surface, self.font_small, mouse_pos, self.tooltip_text)
 
     def run(self):
         while self.running:
@@ -2528,68 +2118,78 @@ class FilePicker:
         return self.result
 
 
-def find_resumable_entry(path=None, sort=None):
-    """Return the recents entry for path+sort, or the first entry whose file exists if path is None."""
-    recents = load_recents()
-    if path is None:
-        return next((r for r in recents if os.path.exists(r['path'])), None)
-    return next((r for r in recents if _same_session(r, path, sort)), None)
+def find_resumable_entry():
+    """The most recent session whose list file still exists, or None."""
+    return next((r for r in core.load_recents() if os.path.exists(r['path'])), None)
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Instant Slideshow from a text file of paths.")
     parser.add_argument("file", nargs="?", help="Path to the text file containing image paths")
     parser.add_argument("-d", "--duration", type=float, help="Slide duration in seconds")
-    parser.add_argument('-s', '--sort', choices=['random', 'name', 'file'], help='Sort order: random (default), name, or file (keep list order)')
+    parser.add_argument('-s', '--sort', choices=core.SORT_ORDERS,
+                        help='Sort order: random (default), name, or file (keep list order)')
     parser.add_argument("--last", action="store_true",
-                        help="Continue the most recent slideshow, resuming where you left off")
+                        help="Resume where you left off: the given list, or the most recent one")
+    return parser.parse_args(argv)
 
-    args = parser.parse_args()
 
-    file_path = args.file
-    duration = args.duration
-    sort_order = args.sort
-    resume = False
+def main(argv=None):
+    init(autoreset=True)
+    args = parse_args(argv)
+    pygame.init()
+    core.migrate_legacy_state()
 
-    if args.last and not file_path:
+    file_path, duration, sort_order = args.file, args.duration, args.sort
+    resume = args.last
+    if resume and not file_path:
         entry = find_resumable_entry()
         if entry:
             file_path = entry['path']
-            if duration is None:
-                duration = entry.get('duration', 30)
-            if sort_order is None:
-                sort_order = entry.get('sort', 'random')
-            resume = True
             print(f"{Fore.CYAN}Continuing last slideshow: {Style.BRIGHT}{file_path}")
         else:
             print(f"{Fore.YELLOW}No recent lists to continue. Falling back to picker.")
+            resume = False
 
+    from_picker = False
     try:
         while True:
             if not file_path:
                 picker_result = FilePicker().run()
                 if not picker_result:
                     print(f"{Fore.YELLOW}No list selected. Exiting.")
-                    break
+                    return 0
                 file_path, duration, sort_order, resume = picker_result
+                from_picker = True
 
-            start_image = None
-            seed = None
+            start = {}
             if resume:
-                entry = find_resumable_entry(file_path, sort_order)
+                entry = core.find_entry(core.load_recents(), file_path, sort_order)
                 if entry:
-                    start_image = entry.get('last_image')
-                    seed = entry.get('seed')
+                    # Explicit -d/-s win; otherwise the session's own settings.
+                    duration = entry['duration'] if duration is None else duration
+                    sort_order = entry['sort']
+                    start = {'start_image': entry['last_image'],
+                             'start_index': entry['last_index'],
+                             'seed': entry['seed']}
 
-            slideshow = InstantSlideshow(file_path=file_path, duration=duration, sort_order=sort_order,
-                                         start_image=start_image, seed=seed)
-            if slideshow.next_action == 'picker':
-                file_path = None
-                duration = None
-                sort_order = None
-                resume = False
+            try:
+                slideshow = InstantSlideshow(file_path, duration=duration,
+                                             sort_order=sort_order, **start)
+            except SlideshowError as e:
+                print(f"{Fore.RED}{e}")
+                if not from_picker:
+                    return 1
+                file_path = None      # back to the picker to choose another
                 continue
-            break
+
+            if slideshow.play() != 'picker':
+                return 0
+            file_path = duration = sort_order = None
+            resume = False
     finally:
         pygame.quit()
-        sys.exit()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
