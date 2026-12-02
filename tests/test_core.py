@@ -244,6 +244,53 @@ def test_decode_without_bom_never_guesses_utf16():
     assert encoding == 'cp1252' and 'café' in text
 
 
+def _pillow_animation_ms(path):
+    from PIL import Image
+    with Image.open(path) as im:
+        if not getattr(im, 'is_animated', False):
+            return 0
+        total, n = 0, 0
+        while True:
+            try:
+                im.seek(n)
+            except EOFError:
+                return total
+            im.load()
+            total += core.frame_delay_ms(im.info.get('duration'), im.format == 'GIF')
+            n += 1
+
+
+@pytest.mark.parametrize('name, delays', [
+    ('a.gif', [40, 0, 10, 70, 120, 30, 50]),   # 0 and 10ms fall back to 100ms
+    ('b.gif', 60),
+    ('a.webp', [16, 33, 100, 250, 40, 40, 40]),
+    ('a.png', [16, 33, 100, 250, 40, 40, 40]),
+])
+def test_animation_ms_matches_pillow(tmp_path, name, delays):
+    from PIL import Image
+    frames = [Image.new('RGB', (30, 20), (i * 35, 20, 90)) for i in range(7)]
+    path = str(tmp_path / name)
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=delays, loop=0)
+    assert core.animation_ms(path) == _pillow_animation_ms(path) > 0
+
+
+def test_animation_ms_for_stills_and_damaged_files(tmp_path):
+    from PIL import Image
+    still = tmp_path / 's.png'
+    Image.new('RGB', (8, 8)).save(still)
+    assert core.animation_ms(str(still)) == 0
+    assert core.animation_ms(str(tmp_path / 'missing.gif')) == 0
+    junk = tmp_path / 'junk.gif'
+    junk.write_bytes(b'GIF89a' + b'\xff' * 3)
+    assert core.animation_ms(str(junk)) == 0
+    frames = [Image.new('RGB', (40, 40), (i * 20, 0, 0)) for i in range(10)]
+    gif = tmp_path / 'g.gif'
+    frames[0].save(gif, save_all=True, append_images=frames[1:], duration=100, loop=0)
+    data = gif.read_bytes()
+    gif.write_bytes(data[: len(data) * 2 // 3])
+    assert 0 < core.animation_ms(str(gif)) < 1000      # frames before the damage
+
+
 def test_order_paths():
     paths = [f'P{i}.jpg' for i in range(20)]
     a, b = list(paths), list(paths)

@@ -94,6 +94,13 @@ def test_ui_is_public_and_sets_cookie_only_for_the_right_token(client):
     resp, _ = client.request('GET', '/')
     assert TOKEN in resp.getheader('Set-Cookie')
     assert "default-src 'none'" in resp.getheader('Content-Security-Policy')
+    assert "font-src 'self'" in resp.getheader('Content-Security-Policy')
+
+
+def test_font_is_public_and_cacheable(client):
+    resp, body = client.request('GET', W.FONT_URL, token=None)
+    assert resp.status == 200 and resp.getheader('Content-Type') == 'font/ttf'
+    assert body[:4] == b'\x00\x01\x00\x00' and 'max-age' in resp.getheader('Cache-Control')
 
 
 def test_unknown_paths_404(client):
@@ -108,7 +115,8 @@ def test_recents_listing(client, slideshow):
     status, data = client.json('GET', '/api/recents')
     item = data['items'][0]
     assert status == 200 and item['id'] == slideshow['id'] and item['exists']
-    assert item['meta'].startswith('not started') and item['started'] is False
+    assert item['meta'].startswith('not started') and item['last_used'] == ''
+    assert item['name'] == os.path.basename(slideshow['list'])
 
 
 def test_playlist_and_items_match_the_shared_ordering(client, slideshow):
@@ -198,6 +206,46 @@ def test_stale_version_is_refused_for_items(client, slideshow):
     _, pl = client.json('GET', f'/api/playlist?{q(slideshow)}')
     assert client.json('GET', f'/api/item?{q(slideshow, i=0, v=pl["version"])}')[0] == 200
     assert client.json('GET', f'/api/item?{q(slideshow, i=0, v="stale")}')[0] == 409
+
+
+def test_item_reports_how_long_an_animation_holds_its_slide(client, make_image, make_list):
+    gif = make_image('long.gif', frames=30, duration=100)      # one loop: 3s
+    lp = make_list([gif, make_image('still.jpg')])
+    core.save_recents([core.clean_entry({'path': lp, 'sort': 'file'})])
+    ss = {'id': W.encode_id(lp)}
+    holds = [client.json('GET', f"/api/item?{urllib.parse.urlencode({'id': ss['id'], 'sort': 'file', 'i': i})}")[1]['hold_ms']
+             for i in range(2)]
+    assert holds == [3000, 0]
+
+
+def test_animation_hold_is_capped(make_image, monkeypatch):
+    monkeypatch.setattr(core, 'animation_ms', lambda path: 10 ** 7)
+    W._animation_hold.cache_clear()
+    assert W.animation_hold_ms(make_image('x.gif', frames=3)) == core.ANIMATION_MAX_HOLD_MS
+    W._animation_hold.cache_clear()
+
+
+def test_session_save_records_duration(client, slideshow):
+    status, _ = client.json('POST', '/api/session',
+                            body={'id': slideshow['id'], 'sort': 'random', 'i': 1, 'duration': 2.5})
+    assert status == 200 and core.load_recents()[0]['duration'] == 2.5
+    client.json('POST', '/api/session', body={'id': slideshow['id'], 'sort': 'random', 'i': 1, 'duration': 0})
+    assert core.load_recents()[0]['duration'] == core.MIN_DURATION
+
+
+def test_restart_deals_a_new_order_from_the_first_slide(client, slideshow):
+    _, pl = client.json('GET', f'/api/playlist?{q(slideshow)}')
+    client.json('POST', '/api/session', body={'id': slideshow['id'], 'sort': 'random', 'i': 6})
+    status, _ = client.json('POST', '/api/restart', body={'id': slideshow['id'], 'sort': 'random'})
+    _, pl2 = client.json('GET', f'/api/playlist?{q(slideshow)}')
+    assert status == 200 and pl2['index'] == 0 and pl2['seed'] != pl['seed']
+    assert core.load_recents()[0]['last_image'] is None
+
+
+def test_remove_drops_the_session(client, slideshow):
+    status, _ = client.json('POST', '/api/remove', body={'id': slideshow['id'], 'sort': 'random'})
+    assert status == 200 and core.load_recents() == []
+    assert client.json('POST', '/api/remove', body={'id': slideshow['id'], 'sort': 'random'})[0] == 404
 
 
 def test_session_saves_are_kept_even_with_a_stale_version(client, slideshow):

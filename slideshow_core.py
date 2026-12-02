@@ -471,6 +471,119 @@ def load_oriented(im):
     return exif_orientation(im)
 
 
+# --- Animations ------------------------------------------------------------------
+
+# GIF stores delays in centiseconds, so under 20ms means "unspecified" rather
+# than "as fast as possible"; browsers substitute 100ms.  That is a GIF quirk
+# only - a 60fps WebP or APNG with real 16ms delays must not be dragged to
+# 10fps - so the floor is applied per format.  A zero or missing delay falls
+# back for every format: the desktop's frame loop steps its clock by the
+# frame's own duration, so a literal 0 would wedge it.
+GIF_MIN_FRAME_MS = 20
+DEFAULT_FRAME_MS = 100
+
+# Full-loop playback: an animation longer than the slide duration holds the
+# slide until it has played through once, but never longer than this.
+ANIMATION_MAX_HOLD_MS = 60000
+
+
+def frame_delay_ms(delay, is_gif):
+    """A frame's delay as both front ends play it (see GIF_MIN_FRAME_MS)."""
+    if not delay or delay <= 0 or (is_gif and delay < GIF_MIN_FRAME_MS):
+        return DEFAULT_FRAME_MS
+    return delay
+
+
+def _skip_gif_sub_blocks(data, pos):
+    while data[pos]:
+        pos += data[pos] + 1
+    return pos + 1
+
+
+def _gif_delays(data):
+    """Per-frame delays (ms) from a GIF's Graphic Control Extensions."""
+    delays, delay = [], 0
+    try:
+        pos = 13
+        if data[10] & 0x80:                          # global colour table
+            pos += 3 << ((data[10] & 7) + 1)
+        while pos < len(data):
+            block = data[pos]
+            if block == 0x21:                        # extension
+                if data[pos + 1] == 0xF9 and data[pos + 2] >= 4:
+                    delay = int.from_bytes(data[pos + 4:pos + 6], 'little') * 10
+                pos = _skip_gif_sub_blocks(data, pos + 2)
+            elif block == 0x2C:                      # image
+                flags = data[pos + 9]
+                pos += 10
+                if flags & 0x80:                     # local colour table
+                    pos += 3 << ((flags & 7) + 1)
+                pos = _skip_gif_sub_blocks(data, pos + 1)   # +1: LZW code size
+                delays.append(delay)
+                delay = 0      # a control extension applies to one image
+            else:                                    # trailer, or garbage
+                break
+    except IndexError:         # truncated: keep the frames before the damage
+        pass
+    return delays
+
+
+def _webp_delays(f):
+    """Per-frame delays (ms) from a WebP's ANMF chunks."""
+    delays = []
+    f.seek(12)
+    while len(header := f.read(8)) == 8:
+        size = int.from_bytes(header[4:], 'little')
+        if header[:4] == b'ANMF':
+            delays.append(int.from_bytes(f.read(16)[12:15], 'little'))
+            size -= 16
+        f.seek(size + (size & 1), 1)                 # chunks are padded to even
+    return delays
+
+
+def _apng_delays(f):
+    """Per-frame delays (ms) from an APNG's fcTL chunks."""
+    delays = []
+    f.seek(8)
+    while len(header := f.read(8)) == 8 and header[4:] != b'IEND':
+        size = int.from_bytes(header[:4], 'big')
+        if header[4:] == b'fcTL':
+            body = f.read(26)
+            num = int.from_bytes(body[20:22], 'big')
+            den = int.from_bytes(body[22:24], 'big') or 100   # 0 means 1/100s
+            delays.append(num * 1000 // den)
+            size -= 26
+        f.seek(size + 4, 1)                          # +4: the CRC
+    return delays
+
+
+def animation_ms(path):
+    """Length of one loop of an animated GIF/WebP/PNG in ms; 0 for a still.
+
+    Read from the container's frame headers without decoding any pixels:
+    Pillow can only report the same number by decoding every frame, about a
+    second for a 400-frame GIF.  A truncated file counts the frames found
+    before the damage; anything unreadable counts as a still.
+    """
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(12)
+            if head[:6] in (b'GIF87a', b'GIF89a'):
+                is_gif = True
+                delays = _gif_delays(head + f.read())
+            elif head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+                is_gif, delays = False, _webp_delays(f)
+            elif head[:8] == b'\x89PNG\r\n\x1a\n':
+                is_gif, delays = False, _apng_delays(f)
+            else:
+                return 0
+    except OSError:
+        return 0
+    if len(delays) < 2:
+        return 0
+    return sum(frame_delay_ms(d, is_gif) for d in delays)
+
+
 # --- List files and ordering -------------------------------------------------
 
 def decode_list_bytes(data):

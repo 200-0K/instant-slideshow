@@ -92,27 +92,36 @@ on your phone and bookmark it: the token is kept in `web_token.txt` so the
 bookmark survives restarts. Every data request needs that token; the page
 never serves files outside the slideshow lists.
 
-What it does:
+It looks and behaves like the desktop app - same colours, font, icons and
+controls - adapted for touch:
 
-*   **Recents list:** the same entries, progress (`stopped at 42/1500 (3%)`),
-    duration, sort order and "time ago" as the desktop picker. Lists whose
-    file no longer exists are shown greyed out. The page refreshes itself.
-*   **Viewer:** tap a list to open it at the saved slide. Swipe left/right (or
-    tap the screen edges, arrow keys, scroll wheel) to navigate, pause with the
-    button or Space, auto-advance using the saved duration.
-*   **Delete:** the trash button moves the current image to the Recycle Bin,
-    exactly like the desktop trash button. The list file on disk is never
-    edited, so a deleted image only disappears from the current session. If
-    the list file changed on the PC since the viewer loaded it, the delete is
-    refused (nothing is trashed) and the list reloads, so you never delete a
-    different image than the one you confirmed.
-*   **Sync:** the position is written back to `recents.json` and the list
-    moves to the top of the recents, so the desktop app's Continue resumes
-    where the phone stopped - and vice versa.
+*   **Picker:** the same recents list as the desktop picker: file name, where
+    you stopped (`stopped at 42/1500 (3%)`), duration, sort order and "time
+    ago". **Continue** resumes the latest list; click a row to resume it, the
+    restart icon to start it fresh (a new shuffle from slide 1), or the X to
+    remove it. A list whose file is gone is greyed out, and clicking it removes
+    it. The list refreshes itself.
+*   **Viewer:** the desktop header - `Slide 3/120 - path`, `[PAUSED]`, the
+    duration `- 30.0s +`, and the back, trash and open-image buttons.
+    *   Mouse: left click previous, right click next, middle click pause,
+        scroll wheel previous/next (over the duration it adjusts it). Arrow
+        keys and Space work too.
+    *   Touch: tap the left/right third of the screen for previous/next, the
+        middle to pause; swipe left/right.
+    *   Auto-advance waits for each image to load, and an animation longer than
+        the slide duration plays through once first (up to 60s), as on the
+        desktop.
+*   **Delete:** the trash button moves the current image to the Recycle Bin
+    straight away, like the desktop's (no confirmation). The list file on disk
+    is never edited, so a deleted image only disappears from the current
+    session. If the list file changed on the PC since the viewer loaded it,
+    the delete is refused (nothing is trashed) and the list reloads, so you
+    never delete a different image than the one on screen.
+*   **Sync:** the position and duration are written back to `recents.json` and
+    the list moves to the top of the recents, so the desktop app's Continue
+    resumes where the phone stopped - and vice versa.
 *   GIFs and animated WebP/PNG play natively in the browser; TIFF/PCX/TGA are
-    converted to PNG on the fly. A GIF longer than the slide timer advances
-    with the timer (use pause to keep watching it). The timer only starts once
-    the image has loaded, so a slow connection never skips a slide unseen.
+    converted to PNG on the fly.
 
 Options: `--port 8765`, `--host 0.0.0.0`, `--token <value>`,
 `--recents <path>`. For a different port, remember to open that port in

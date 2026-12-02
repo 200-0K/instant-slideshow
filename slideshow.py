@@ -128,20 +128,10 @@ _DECODE_QUEUE_MAX = 64
 # a few hundred MB of pixels, all fighting the slide actually wanted.
 _DECODE_SLOTS = threading.BoundedSemaphore(2)
 
-# GIF stores delays in centiseconds, so under 20ms means "unspecified" rather
-# than "as fast as possible"; browsers substitute 100ms.  That is a GIF quirk
-# only - a 60fps WebP or APNG with real 16ms delays must not be dragged to
-# 10fps - so the floor is applied per format.  A zero or missing delay falls
-# back for every format: the frame advance loop steps its clock by the frame's
-# own duration, so a literal 0 would wedge it.
-_GIF_MIN_FRAME_MS = 20
-_GIF_DEFAULT_FRAME_MS = 100
-
 # Ceilings on full-loop playback, applied by _gif_holds_slide: a GIF whose
 # length is not known yet is held for at most FACTOR slide durations, and
-# nothing is held past MS.
+# nothing is held past core.ANIMATION_MAX_HOLD_MS.
 _GIF_MAX_HOLD_FACTOR = 3
-_GIF_MAX_HOLD_MS = 60000
 
 # gif_total_duration while the worker has not reached EOF.
 _GIF_DURATION_UNKNOWN = float('inf')
@@ -556,10 +546,8 @@ class MediaLoadJob:
                 except Exception:
                     pass
 
-                duration = im.info.get('duration') or 0
-                if (duration <= 0
-                        or (src_is_gif and duration < _GIF_MIN_FRAME_MS)):
-                    duration = _GIF_DEFAULT_FRAME_MS
+                # Delay rules shared with the web view (core.frame_delay_ms).
+                duration = core.frame_delay_ms(im.info.get('duration'), src_is_gif)
                 total_duration += duration
                 count += 1
                 if n_frames > count:
@@ -1110,14 +1098,14 @@ class InstantSlideshow:
         decoding has no known length - gif_total_duration is
         _GIF_DURATION_UNKNOWN - so it gets the tighter ceiling, or it would
         hold the slide for the whole decode and then the whole animation.
-        Nothing is held past _GIF_MAX_HOLD_MS, including when the slide
+        Nothing is held past core.ANIMATION_MAX_HOLD_MS, including when the slide
         duration is longer than that: the ordinary slide timer governs from
         there, and it has not elapsed yet.
         """
         if (not self.is_gif or self.gif_loop_done
                 or self.gif_total_duration <= self.slide_duration):
             return False
-        max_hold = _GIF_MAX_HOLD_MS
+        max_hold = core.ANIMATION_MAX_HOLD_MS
         if self.gif_total_duration == _GIF_DURATION_UNKNOWN:
             max_hold = min(max_hold,
                            self.slide_duration * _GIF_MAX_HOLD_FACTOR)

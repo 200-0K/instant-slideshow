@@ -21,7 +21,9 @@ Design notes:
 
 import argparse
 import base64
+import functools
 import io
+import random
 import json
 import os
 import re
@@ -52,6 +54,9 @@ except ImportError:
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_FILE = os.path.join(SCRIPT_DIR, 'web_token.txt')
 UI_FILE = os.path.join(SCRIPT_DIR, 'web_ui.html')
+# The desktop app's own font, so the page renders text the same way.
+FONT_URL = '/fonts/NotoSans-Regular.ttf'
+FONT_FILE = os.path.join(SCRIPT_DIR, 'fonts', 'Noto_Sans', 'NotoSans-Regular.ttf')
 
 # Formats every browser renders natively; anything else gets transcoded to
 # PNG on the way out so the web playlist matches the desktop one exactly.
@@ -168,6 +173,25 @@ def locate_media(raw, list_path):
     if os.path.exists(sibling):
         return sibling
     return cwd_candidate
+
+
+@functools.lru_cache(maxsize=512)
+def _animation_hold(full, mtime_ns, size):    # the stamp is only the cache key
+    return min(core.animation_ms(full), core.ANIMATION_MAX_HOLD_MS)
+
+
+def animation_hold_ms(full):
+    """How long an animated image keeps its slide on screen, else 0.
+
+    One loop, capped like the desktop's full-loop playback; the client shows
+    the slide for whichever is longer, this or the slide duration.  Cached
+    per file version, since a GIF is read whole to find its frames.
+    """
+    try:
+        st = os.stat(full)
+    except OSError:
+        return 0
+    return _animation_hold(full, st.st_mtime_ns, st.st_size)
 
 
 # --- Token handling ----------------------------------------------------------
@@ -426,8 +450,9 @@ class SlideshowHandler(BaseHTTPRequestHandler):
             raise ApiError(400, 'expected a JSON object')
         return data
 
-    def _resolve(self, data):
-        """(entry, playlist) for a request carrying id + sort."""
+    @staticmethod
+    def _find_entry(data):
+        """The recents entry a request's id + sort name."""
         raw_id = data.get('id')
         if not isinstance(raw_id, str) or not raw_id:
             raise ApiError(400, 'missing "id"')
@@ -435,11 +460,14 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         wanted_sort = data.get('sort')
         if wanted_sort not in core.SORT_ORDERS:
             wanted_sort = None
-
         entry = core.find_entry(core.load_recents(), list_path, wanted_sort)
         if entry is None:
             raise ApiError(404, 'slideshow is no longer in recents.json')
+        return entry
 
+    def _resolve(self, data):
+        """(entry, playlist) for a request carrying id + sort."""
+        entry = self._find_entry(data)
         seed = entry['seed']
         if entry['sort'] == 'random' and seed is None:
             seed = core.ensure_seed(entry['path'], entry['sort'])
@@ -481,6 +509,8 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         # Every data endpoint below requires the token.
         if parsed.path == '/':
             return self._serve_ui(params)
+        if parsed.path == FONT_URL:
+            return self._serve_font()
         if not parsed.path.startswith('/api/'):
             raise ApiError(404, 'not found')
         if not self._is_authorized(params):
@@ -503,7 +533,7 @@ class SlideshowHandler(BaseHTTPRequestHandler):
             print(f"{Fore.RED}Cannot read {UI_FILE}: {e}")
             raise ApiError(500, 'web_ui.html is missing next to web_server.py') from None
         extra = {'Content-Security-Policy': (
-            "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; "
+            "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; font-src 'self'; "
             "script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; "
             "form-action 'none'")}
         k = self._first(params, 'k')
@@ -513,24 +543,26 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         self._send(200, body, 'text/html; charset=utf-8', cache='no-store',
                    extra_headers=extra)
 
+    def _serve_font(self):
+        """The bundled Noto Sans; public like the page itself (an OFL font)."""
+        try:
+            with open(FONT_FILE, 'rb') as f:
+                body = f.read()
+        except OSError:
+            raise ApiError(404, 'font not found') from None
+        self._send(200, body, 'font/ttf', cache='public, max-age=604800')
+
     def _api_recents(self):
-        items = []
-        for entry in core.load_recents():
-            pct = core.progress_percent(entry)
-            items.append({
-                'id': encode_id(entry['path']),
-                'name': os.path.basename(entry['path']),
-                'path': entry['path'],
-                'sort': entry['sort'],
-                'duration': entry['duration'],
-                'last_index': entry['last_index'],
-                'total': entry['total'],
-                'pct': pct or 0,
-                'started': pct is not None,
-                'meta': core.row_meta(entry),
-                'exists': os.path.exists(entry['path']),
-            })
-        self._send_json(200, {'items': items})
+        self._send_json(200, {'items': [{
+            'id': encode_id(entry['path']),
+            'name': os.path.basename(entry['path']) or entry['path'],
+            'path': entry['path'],
+            'sort': entry['sort'],
+            'duration': entry['duration'],
+            'last_used': entry['last_used'],
+            'meta': core.row_meta(entry),
+            'exists': os.path.exists(entry['path']),
+        } for entry in core.load_recents()]})
 
     def _api_playlist(self, params):
         entry, pl = self._resolve_params(params)
@@ -556,11 +588,13 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         _, pl = self._resolve_params(params)
         idx = self._int(self._first(params, 'i'), 'i')
         raw = self._path_at(pl, idx, self._first(params, 'v'))
+        full = locate_media(raw, pl.list_path)
         self._send_json(200, {
             'i': idx,
             'name': os.path.basename(raw),
             'path': raw,
-            'exists': os.path.exists(locate_media(raw, pl.list_path)),
+            'exists': os.path.exists(full),
+            'hold_ms': animation_hold_ms(full),
         })
 
     def _api_image(self, params):
@@ -601,13 +635,15 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         raw = self._read_body()
         if not self._is_authorized(params):
             raise ApiError(403, _FORBIDDEN)
-        body = self._parse_json(raw)
-        if parsed.path == '/api/delete':
-            self._api_delete(body)
-        elif parsed.path == '/api/session':
-            self._api_session(body)
-        else:
+        route = {
+            '/api/delete': self._api_delete,
+            '/api/session': self._api_session,
+            '/api/restart': self._api_restart,
+            '/api/remove': self._api_remove,
+        }.get(parsed.path)
+        if route is None:
             raise ApiError(404, 'not found')
+        route(self._parse_json(raw))
 
     def _api_delete(self, data):
         _, pl = self._resolve(data)
@@ -650,7 +686,7 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         })
 
     def _api_session(self, data):
-        """Checkpoint the web viewer's position into recents.json."""
+        """Checkpoint the web viewer's position (and duration) into recents.json."""
         entry, pl = self._resolve(data)
         idx = self._int(data.get('i'), 'i')
         with _playlists_lock:   # clamp and look up against one snapshot
@@ -661,9 +697,29 @@ class SlideshowHandler(BaseHTTPRequestHandler):
             # Unchecked on purpose: resume falls back to the index anyway, and
             # a stale save still keeps the position instead of losing it.
             raw = self._path_at(pl, idx)
-        updated = core.upsert_session(entry['path'], entry['sort'],
-                                      last_image=raw, last_index=idx, total=total)
+        fields = {'last_image': raw, 'last_index': idx, 'total': total}
+        if 'duration' in data:
+            fields['duration'] = data['duration']      # clamped by upsert_session
+        updated = core.upsert_session(entry['path'], entry['sort'], **fields)
         self._send_json(200, {'ok': updated, 'index': idx, 'total': total})
+
+    def _api_restart(self, data):
+        """Start a session over, like the picker's restart icon on the PC.
+
+        A random-order list is dealt a new shuffle (a fresh seed), and the
+        position goes back to the first slide.
+        """
+        entry = self._find_entry(data)
+        seed = random.randrange(2**31) if entry['sort'] == 'random' else None
+        core.upsert_session(entry['path'], entry['sort'], seed=seed,
+                            last_image=None, last_index=0)
+        self._send_json(200, {'ok': True})
+
+    def _api_remove(self, data):
+        """Drop a session from recents, like the picker's remove icon."""
+        entry = self._find_entry(data)
+        core.remove_session(entry['path'], entry['sort'])
+        self._send_json(200, {'ok': True})
 
 
 # --- Entry point -------------------------------------------------------------
