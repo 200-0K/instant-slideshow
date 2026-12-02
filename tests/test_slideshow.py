@@ -109,8 +109,10 @@ def test_static_decode_fits_window(make_image):
 
 
 @pytest.mark.parametrize('orientation, expected', [(1, (800, 400)), (3, (800, 400)), (6, (300, 600)), (8, (300, 600))])
-def test_exif_orientation_is_applied(make_image, orientation, expected):
-    job = finish(make_job(make_image(f'o{orientation}.jpg', (400, 200), orientation=orientation)))
+@pytest.mark.parametrize('ext', ['jpg', 'png', 'tif'])
+def test_exif_orientation_is_applied(make_image, orientation, expected, ext):
+    """TIFF covers loaders that rotate during load(), which varies by Pillow version."""
+    job = finish(make_job(make_image(f'o{orientation}.{ext}', (400, 200), orientation=orientation)))
     assert job.display_size == expected
     assert job.surfaces[0].get_size() == expected
 
@@ -366,3 +368,50 @@ def test_window_drag_needs_a_real_move():
     assert drag.dragging
     drag.reset()
     assert not drag.pending and not drag.dragging
+
+
+def test_deleting_the_last_slide_ignores_the_rest_of_the_event_batch(make_image, make_list, monkeypatch):
+    """Regression: a key press queued behind the delete divided by len([])."""
+    show = start(S.InstantSlideshow(make_list([make_image('only.jpg')])))
+    wait_for(lambda: show.current_job and show.current_job.done, show)
+    monkeypatch.setattr(S, 'send2trash', lambda p: None)
+    pos = show.buttons['trash'][0].center
+    drive(show, 5, events=[
+        pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=pos),
+        pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=pos),
+        pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RIGHT, mod=0, unicode='', scancode=0),
+    ])
+    assert show.image_paths == [] and not show.running
+    show._finish()
+
+
+def test_redraws_once_more_when_decoding_finishes(make_image, make_list, monkeypatch):
+    """Regression: the corner spinner stayed on screen after the decode ended."""
+    show = start(S.InstantSlideshow(make_list([make_image('a.jpg')])))
+    wait_for(lambda: show.current_job and show.current_job.surfaces, show)
+    job = show.current_job
+    job.done, done = False, job.done
+    flips = []
+    monkeypatch.setattr(pygame.display, 'flip', lambda: flips.append(1))
+    show._render(force=False)          # still decoding: drawn with the spinner
+    job.done = True
+    show._render(force=False)          # finished: must redraw without it
+    show._render(force=False)          # and then go idle
+    assert len(flips) == 2
+    job.done = done
+    show._finish()
+
+
+def test_picker_survives_removing_the_hovered_last_row(make_list, monkeypatch):
+    lists = [make_list([f'{i}.jpg']) for i in range(2)]
+    for path in lists:
+        core.upsert_session(path, 'file', create=True)
+    picker = S.FilePicker()
+    last = picker._remove_rect(1).center
+    monkeypatch.setattr(pygame.mouse, 'get_pos', lambda: last)
+    pygame.event.post(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=last))
+    pygame.event.post(pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=last))
+    picker._update_hover(last)
+    picker._handle_events()
+    picker._draw()
+    assert len(picker.recents) == 1

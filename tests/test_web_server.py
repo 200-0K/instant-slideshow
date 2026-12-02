@@ -194,13 +194,29 @@ def test_delete_checks_the_version(client, slideshow, monkeypatch):
     assert [os.path.basename(p) for p in trashed] == [item['name']]
 
 
-def test_stale_version_is_refused_for_items_and_sessions(client, slideshow):
+def test_stale_version_is_refused_for_items(client, slideshow):
     _, pl = client.json('GET', f'/api/playlist?{q(slideshow)}')
     assert client.json('GET', f'/api/item?{q(slideshow, i=0, v=pl["version"])}')[0] == 200
     assert client.json('GET', f'/api/item?{q(slideshow, i=0, v="stale")}')[0] == 409
+
+
+def test_session_saves_are_kept_even_with_a_stale_version(client, slideshow):
     status, _ = client.json('POST', '/api/session',
                             body={'id': slideshow['id'], 'sort': 'random', 'i': 2, 'v': 'stale'})
-    assert status == 409 and core.load_recents()[0]['last_index'] is None
+    assert status == 200 and core.load_recents()[0]['last_index'] == 2
+
+
+def test_reshuffle_on_the_pc_changes_the_version(client, slideshow, monkeypatch):
+    """Regression: a new seed kept the old version, so stale deletes passed."""
+    trashed = []
+    monkeypatch.setattr(W, 'send2trash', trashed.append)
+    _, pl = client.json('GET', f'/api/playlist?{q(slideshow)}')
+    core.upsert_session(slideshow['list'], 'random', seed=pl['seed'] + 1)   # "start fresh" on the PC
+    _, pl2 = client.json('GET', f'/api/playlist?{q(slideshow)}')
+    assert pl2['version'] != pl['version']
+    status, _ = client.json('POST', '/api/delete',
+                            body={'id': slideshow['id'], 'sort': 'random', 'i': 5, 'v': pl['version']})
+    assert status == 409 and trashed == []
 
 
 def test_delete_after_list_regenerated_is_refused(client, slideshow, monkeypatch):

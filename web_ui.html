@@ -848,7 +848,9 @@
     return fetch(withK('/api/session'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: state.id, sort: state.sort, i: state.index, v: state.version }),
+      // No version: a position save is index-based and is kept even if the
+      // mapping just moved on (the server would otherwise refuse it).
+      body: JSON.stringify({ id: state.id, sort: state.sort, i: state.index }),
       keepalive: !!keepalive,
     }).catch(() => {});
   }

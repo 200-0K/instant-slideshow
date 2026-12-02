@@ -151,7 +151,6 @@ _GIF_DURATION_UNKNOWN = float('inf')
 # anyone opening a TIFF wants.
 _ANIMATED_FORMATS = ('GIF', 'WEBP', 'PNG')
 
-_EXIF_ORIENTATION = 0x0112
 # EXIF orientation -> the transpose that undoes it (as ImageOps.exif_transpose).
 _EXIF_TRANSPOSE = {
     2: Image.Transpose.FLIP_LEFT_RIGHT,
@@ -162,6 +161,8 @@ _EXIF_TRANSPOSE = {
     7: Image.Transpose.TRANSVERSE,
     8: Image.Transpose.ROTATE_90,
 }
+_AXIS_SWAPS = frozenset({Image.Transpose.TRANSPOSE, Image.Transpose.TRANSVERSE,
+                         Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270})
 
 # How long a slide may be decoding before the centred "Loading..." indicator
 # appears.  Short enough to catch a slow photo, long enough that quick ones
@@ -420,10 +421,7 @@ class MediaLoadJob:
     def _decode_static(self, im):
         # The orientation read before loading only steers draft() below; for
         # most formats it's in the header (PNG may load here, in the worker).
-        try:
-            stored_orientation = im.getexif().get(_EXIF_ORIENTATION, 1)
-        except Exception:
-            stored_orientation = 1
+        stored_orientation = core.exif_orientation(im)
 
         # draft() lets JPEGs decode at a reduced DCT scale when we're
         # downscaling anyway - roughly 2x faster on a large photo, and visually
@@ -438,26 +436,22 @@ class MediaLoadJob:
             im.draft(None, draft_size)
         except (ValueError, OSError):
             pass
-        im.load()
 
         # Phone photos are stored sideways with an EXIF tag saying so;
-        # browsers (and so the web view) honour it.  The tag is read again
-        # after load(), as ImageOps.exif_transpose does: some loaders (TIFF
-        # in newer Pillow) rotate while loading, and what is left afterwards
-        # is what still needs doing.  The rotation runs on the display-size
-        # result rather than the full-size source.  When it swaps the axes,
-        # the slide's on-screen box swaps too - the main thread reads it only
-        # once this frame arrives.
-        try:
-            transpose = _EXIF_TRANSPOSE.get(im.getexif().get(_EXIF_ORIENTATION, 1))
-        except Exception:
-            transpose = None
-        target = self.worker_size
-        if transpose in (Image.Transpose.TRANSPOSE, Image.Transpose.TRANSVERSE,
-                         Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270):
-            self.display_size = fit_within(self.native_size[::-1], self.window_size)
-            self._set_worker_size(self.display_size)
-            target = self.display_size[::-1]
+        # browsers (and so the web view) honour it.  load_oriented says what
+        # is left to do once loaded - some loaders (TIFF, depending on the
+        # Pillow version) rotate while loading.  The rotation runs on the
+        # display-size result rather than the full-size source.
+        transpose = _EXIF_TRANSPOSE.get(core.load_oriented(im))
+        # So the on-screen box comes from the loaded pixels, not from the
+        # header the job was sized with: a rotating loader changes the shape
+        # during load(), and a quarter turn still to do swaps it again.  The
+        # main thread reads the box only once this frame arrives.
+        swaps = transpose in _AXIS_SWAPS
+        self.display_size = fit_within(im.size[::-1] if swaps else im.size,
+                                       self.window_size)
+        self._set_worker_size(self.display_size)
+        target = self.display_size[::-1] if swaps else self.display_size
 
         frame = im
         # Palette / bilevel / LA modes must be promoted before a smooth resize,
@@ -1407,6 +1401,11 @@ class InstantSlideshow:
             for event in pygame.event.get():
                 had_events = True
                 self._handle_event(event)
+                if not self.running:
+                    # Closing (or deleting the last slide) ends the session
+                    # here: later events in the batch would act on a list
+                    # that may now be empty.
+                    break
             busy = self._render(force=had_events)
             # 30fps quantises GIF frame changes to 33ms, which judders common
             # 40/50/60ms timings.  Run at 60 while a GIF is animating or the
@@ -1551,7 +1550,7 @@ class InstantSlideshow:
         # What can change without an event (events force a redraw anyway):
         # the slide advancing on its timer, or its decode finishing.
         frame_key = (id(self.current_image), self.img_x, self.img_y,
-                     self.caption_text, awaiting_first)
+                     self.caption_text, awaiting_first, decoding)
         if not (force or animating or frame_key != self._last_frame_key):
             return False
         self._last_frame_key = frame_key
@@ -1771,7 +1770,7 @@ class FilePicker:
         not re-check every row.
         """
         known = {core.normalize_path(r['path']): exists
-                 for r, exists in zip(self.recents, self._existence, strict=True)}
+                 for r, exists in zip(self.recents, self._existence)}
 
         def exists(entry):
             key = core.normalize_path(entry['path'])
@@ -1808,7 +1807,7 @@ class FilePicker:
 
     def _continue_entry(self):
         """First recent whose list file still exists, or None."""
-        for entry, exists in zip(self.recents, self._existence, strict=True):
+        for entry, exists in zip(self.recents, self._existence):
             if exists:
                 return entry
         return None
@@ -1985,8 +1984,6 @@ class FilePicker:
             self._open_recent(idx, resume=(kind == 'row'))
 
     def _handle_events(self):
-        self._update_hover(pygame.mouse.get_pos())
-
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 self.running = False
@@ -2006,6 +2003,9 @@ class FilePicker:
                 self.drag.reset()
             elif event.type == pygame.MOUSEMOTION:
                 self.drag.motion(event.pos)
+        # After the events, which may have removed rows: hover indexes the
+        # current list when _draw runs.
+        self._update_hover(pygame.mouse.get_pos())
 
     @staticmethod
     def _truncate(text, max_w, font):

@@ -17,6 +17,7 @@ two entries, each with its own position.
 """
 
 import codecs
+import errno
 import json
 import math
 import os
@@ -60,6 +61,11 @@ VALID_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif',
 # silently drops the first one's change.
 _recents_lock = threading.Lock()
 _LOCK_TIMEOUT = 2.0
+# errnos that mean "another process holds it", worth waiting out.  Anything
+# else (ENOLCK/EOPNOTSUPP on some network mounts) won't change on retry.
+_LOCK_BUSY = {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES,
+              getattr(errno, 'EDEADLOCK', errno.EDEADLK)}
+_locking_unsupported = False
 
 
 def warn(message):
@@ -252,30 +258,35 @@ def save_recents(recents):
 def _interprocess_lock():
     """Exclusive OS lock on recents.json.lock, shared with the other app.
 
-    Best effort: if it can't be had within _LOCK_TIMEOUT (a stuck process,
-    a filesystem without locking) the edit goes ahead unlocked rather than
-    losing the save altogether.
+    Best effort: if it can't be had within _LOCK_TIMEOUT (a stuck process)
+    the edit goes ahead unlocked rather than losing the save altogether.  A
+    filesystem that can't lock at all fails at once, and is not asked again.
     """
+    global _locking_unsupported
     fd = None
-    try:
-        fd = os.open(f'{RECENTS_FILE}.lock', os.O_RDWR | os.O_CREAT, 0o600)
-        deadline = time.monotonic() + _LOCK_TIMEOUT
-        while True:
-            try:
-                if os.name == 'nt':
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                else:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError:
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(0.01)
-    except OSError as e:
-        warn(f'Warning: could not lock {os.path.basename(RECENTS_FILE)}: {e}')
-        if fd is not None:
-            os.close(fd)
-        fd = None
+    if not _locking_unsupported:
+        try:
+            fd = os.open(f'{RECENTS_FILE}.lock', os.O_RDWR | os.O_CREAT, 0o600)
+            deadline = time.monotonic() + _LOCK_TIMEOUT
+            while True:
+                try:
+                    if os.name == 'nt':
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as e:
+                    if e.errno not in _LOCK_BUSY:
+                        _locking_unsupported = True
+                        raise
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.01)
+        except OSError as e:
+            warn(f'Warning: could not lock {os.path.basename(RECENTS_FILE)}: {e}')
+            if fd is not None:
+                os.close(fd)
+            fd = None
     try:
         yield
     finally:
@@ -434,6 +445,32 @@ def row_meta(entry):
     return ' • '.join(parts)
 
 
+# --- Images -------------------------------------------------------------------
+
+EXIF_ORIENTATION = 0x0112
+
+
+def exif_orientation(im):
+    """EXIF orientation (1-8) of a Pillow image, 1 when absent or unreadable."""
+    try:
+        return im.getexif().get(EXIF_ORIENTATION, 1)
+    except Exception:       # malformed EXIF must not stop the image showing
+        return 1
+
+
+def load_oriented(im):
+    """Load a Pillow image; return the EXIF orientation still to apply.
+
+    Read before load() as well as after, because Pillow differs by version:
+    older ones can't read a TIFF's EXIF once load() has closed the file (the
+    first read caches it), and newer ones rotate a TIFF while loading and
+    drop the tag - so only the read after load() says what is left to do.
+    """
+    exif_orientation(im)
+    im.load()
+    return exif_orientation(im)
+
+
 # --- List files and ordering -------------------------------------------------
 
 def decode_list_bytes(data):
@@ -460,7 +497,9 @@ def read_list_file(path):
     """(image paths, line count, encoding) for a slideshow list file."""
     with open(path, 'rb') as f:
         text, encoding = decode_list_bytes(f.read())
-    lines = [line.strip() for line in text.splitlines()]
+    # A byte-order mark can also sit mid-file (lists joined with `copy a+b`);
+    # it is never part of a real path.
+    lines = [line.replace('\ufeff', '').strip() for line in text.splitlines()]
     lines = [line for line in lines if line]
     images = [p for p in lines if p.lower().endswith(VALID_EXTENSIONS)]
     return images, len(lines), encoding

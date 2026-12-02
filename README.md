@@ -14,7 +14,7 @@ A lightweight, borderless image slideshow viewer written in Python using Pygame.
 
 ## Installation
 
-1.  Ensure you have Python installed.
+1.  Ensure you have Python 3.9 or newer installed.
 2.  Install the required dependencies:
 
 ```bash
@@ -135,4 +135,6 @@ ruff check .
 `slideshow_core.py` holds everything the two front ends share - list file
 reading, slide ordering, resume positions and `recents.json` - so the desktop
 app and the web view always agree. The tests run headless (`SDL_VIDEODRIVER`
-is set to `dummy`) and never touch your real `recents.json`.
+is set to `dummy`) and never touch your real `recents.json`. They pass on
+the minimum versions in `requirements.txt` (Python 3.9, Pillow 9.1, pygame
+2.1.3) as well as current releases.

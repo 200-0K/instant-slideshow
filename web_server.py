@@ -113,8 +113,11 @@ class Playlist:
 
     @property
     def version(self):
+        # Everything the index -> file mapping depends on: the order (a
+        # reshuffle with a new seed keeps the same file stamp) as well as
+        # the file and the deletes made since it was read.
         mtime, size = self.stamp
-        return f'{mtime:x}-{size:x}-{self.deletes}'
+        return f'{self.sort}-{self.seed}-{mtime:x}-{size:x}-{self.deletes}'
 
 
 _playlists = OrderedDict()   # least recently used first
@@ -366,11 +369,8 @@ class SlideshowHandler(BaseHTTPRequestHandler):
             with Image.open(full) as im:
                 # Browsers apply EXIF orientation to the formats they render
                 # themselves; do the same here so a converted TIFF agrees.
-                # Read after load(): some loaders (TIFF in newer Pillow)
-                # rotate while loading, and what's left is what to apply.
-                im.load()
                 frame = im
-                if im.getexif().get(0x0112, 1) != 1:
+                if core.load_oriented(im) != 1:
                     frame = ImageOps.exif_transpose(im)
                 frame = frame.convert('RGBA' if 'A' in frame.getbands()
                                       or 'transparency' in frame.info else 'RGB')
@@ -658,7 +658,9 @@ class SlideshowHandler(BaseHTTPRequestHandler):
             if not total:
                 raise ApiError(404, 'playlist is empty')
             idx = max(0, min(idx, total - 1))
-            raw = self._path_at(pl, idx, data.get('v'))
+            # Unchecked on purpose: resume falls back to the index anyway, and
+            # a stale save still keeps the position instead of losing it.
+            raw = self._path_at(pl, idx)
         updated = core.upsert_session(entry['path'], entry['sort'],
                                       last_image=raw, last_index=idx, total=total)
         self._send_json(200, {'ok': updated, 'index': idx, 'total': total})

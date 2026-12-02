@@ -12,4 +12,5 @@ last_selected_list.txt
 web_token.txt
 *.bat
 !run_web.bat
-bakrecents.json.lock
+bak
+recents.json.lock

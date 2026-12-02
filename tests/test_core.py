@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime
 
 import pytest
@@ -154,6 +155,25 @@ def test_edits_from_separate_processes_are_not_lost(isolated_recents):
     assert len(core.load_recents()) == 40
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='exercises the flock path')
+def test_unsupported_locking_fails_fast_and_still_saves(monkeypatch):
+    import errno
+    calls = []
+
+    def no_locks(fd, op):
+        calls.append(op)
+        raise OSError(errno.ENOLCK, 'No locks available')
+
+    monkeypatch.setattr(core.fcntl, 'flock', no_locks)
+    monkeypatch.setattr(core, '_locking_unsupported', False)
+    start = time.monotonic()
+    core.upsert_session('/a.txt', 'file', create=True)
+    core.upsert_session('/b.txt', 'file', create=True)
+    assert time.monotonic() - start < 1.0          # no 2s retry loop
+    assert len(calls) == 1                         # not asked again
+    assert len(core.load_recents()) == 2
+
+
 def test_edit_recents_discards_on_error_and_skips_unchanged_saves(isolated_recents):
     core.save_recents([entry('/a.txt')])
     mtime = os.stat(isolated_recents).st_mtime_ns
@@ -209,6 +229,13 @@ def test_read_list_file_encodings(tmp_path, encoding):
     # image extensions survive.
     assert images == ['C:\\Fotos\\café.jpg', 'C:\\Fotos\\naïve.PNG', 'C:\\x\\y.gif']
     assert line_count == 4
+
+
+def test_bom_in_the_middle_of_a_list_is_dropped(tmp_path):
+    """Lists joined with `copy a.txt+b.txt` keep the second file's BOM."""
+    path = tmp_path / 'l.txt'
+    path.write_bytes('C:/a.jpg\r\n'.encode('utf-8-sig') + 'C:/b.jpg\r\n'.encode('utf-8-sig'))
+    assert core.read_list_file(str(path))[0] == ['C:/a.jpg', 'C:/b.jpg']
 
 
 def test_decode_without_bom_never_guesses_utf16():
