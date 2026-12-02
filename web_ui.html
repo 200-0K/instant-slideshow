@@ -468,16 +468,25 @@
   });
   els.continueBtn.addEventListener('mouseleave', () => setPathBar([HINT]));
 
+  let recentsFailed = false;     // the banner shows a failed refresh
   async function loadRecents() {
     try {
       renderRecents((await getJSON('/api/recents')).items || []);
+      if (recentsFailed) els.banner.hidden = true;
+      recentsFailed = false;
     } catch (e) {
       showBanner('Could not load recents: ' + e.message, true);
+      recentsFailed = true;
     }
   }
 
+  // Restart and remove wait for the save sent when the viewer closed: it
+  // could otherwise land after them and write the old position back.
+  let pendingSave = Promise.resolve();
+
   async function restartRecent(item) {
     try {
+      await pendingSave;
       await post('/api/restart', { id: item.id, sort: item.sort });
       openViewer(item);
     } catch (e) {
@@ -487,9 +496,11 @@
 
   async function removeRecent(item) {
     try {
+      await pendingSave;
       await post('/api/remove', { id: item.id, sort: item.sort });
     } catch (e) {
-      showBanner('Could not remove: ' + e.message, true);
+      // 404: already gone, which is what was asked for.
+      if (e.status !== 404) showBanner('Could not remove: ' + e.message, true);
     }
     loadRecents();
   }
@@ -501,8 +512,9 @@
   const state = {
     id: null, sort: null, total: 0, index: 0, version: '',
     durationMs: 30000, paused: false, elapsed: 0, lastTick: 0,
-    ready: false,       // the slide is on screen (or known to be broken)
+    ready: false,       // the slide at index is on screen (or known to be broken)
     pressing: false,    // a header button is held: freeze, like the desktop
+    durationDirty: false,   // changed here, so saves carry it (see flushSession)
     items: new Map(),   // index -> {name, path, hold_ms}
   };
   const preloaded = new Set();
@@ -559,7 +571,10 @@
     return reloading;
   }
 
+  let opening = false;
   async function openViewer(item) {
+    if (viewerOpen || opening) return;     // a double click opens it once
+    opening = true;
     try {
       const data = await getJSON(playlistUrl(item.id, item.sort));
       if (!data.total) {
@@ -569,7 +584,9 @@
       state.id = data.id;
       state.sort = data.sort;
       state.durationMs = Math.round((data.duration || CONFIG.default_duration) * 1000);
+      state.durationDirty = false;
       state.paused = false;
+      lastSent = '';      // a new session: its first save always goes out
       viewerOpen = true;
       els.picker.hidden = true;
       els.viewer.hidden = false;
@@ -580,23 +597,27 @@
       raf = requestAnimationFrame(tick);
     } catch (e) {
       showBanner('Could not open slideshow: ' + e.message, true);
+    } finally {
+      opening = false;
     }
   }
 
   function closeViewer() {
     if (!viewerOpen) return;
-    const saved = flushSession(true);
+    pendingSave = Promise.resolve(flushSession(true));
     viewerOpen = false;
     cancelAnimationFrame(raf);
     loadSeq++;                       // drop any image still loading
     els.loader.hidden = true;
+    els.noImage.hidden = true;
+    els.slideImg.hidden = false;
     els.viewer.hidden = true;
     els.picker.hidden = false;
     els.slideImg.removeAttribute('src');
     hideTip();
     // Refresh once the position has been written back, so the row's
     // "stopped at" line is already up to date.
-    Promise.resolve(saved).then(loadRecents, loadRecents);
+    pendingSave.then(loadRecents);
   }
 
   // Opening the viewer pushed a history entry, so leaving it is "back" -
@@ -700,14 +721,20 @@
     const s = state.durationMs / 1000;
     const floor = Math.min(s, 1);
     state.durationMs = Math.round(Math.max(floor, Math.min(CONFIG.max_duration, s + steps)) * 1000);
+    state.durationDirty = true;
     renderDuration();
     scheduleSessionSave();
   }
 
   async function deleteSlide(i) {
+    const id = state.id;
+    // A slow Recycle Bin can outlast the viewer: an answer for a list that
+    // is no longer open must not be applied to whatever is open now.
+    const stillOpen = () => viewerOpen && state.id === id;
     els.busy.hidden = false;
     try {
-      const data = await post('/api/delete', { id: state.id, sort: state.sort, i, v: state.version });
+      const data = await post('/api/delete', { id, sort: state.sort, i, v: state.version });
+      if (!stillOpen()) return;
       // The new version also makes the next session save go out even though
       // the index is unchanged, so recents.json stops naming the trashed file.
       if (!applyPlaylist(data.total, data.version, data.index, true)) {
@@ -715,7 +742,7 @@
         showBanner('Playlist is empty. Every image was deleted.');
       }
     } catch (e) {
-      if (e.status === 409) {
+      if (e.status === 409 && stillOpen()) {
         await reloadPlaylist();    // already started by getJSON; this waits for it
         showBanner('The list changed on the PC, so nothing was deleted. ' +
                    'It has been reloaded - check the image and try again.');
@@ -729,23 +756,25 @@
 
   // -- header controls --
 
-  let pendingDelete = -1;
   for (const btn of document.querySelectorAll('.v-controls button')) {
     btn.addEventListener('pointerdown', () => { state.pressing = true; });
+    // No focus from a mouse click: a focused trash button would delete
+    // again on the next Enter press.
+    btn.addEventListener('mousedown', (e) => e.preventDefault());
   }
-  els.trashBtn.addEventListener('pointerdown', () => { pendingDelete = state.index; });
   window.addEventListener('pointerup', () => { state.pressing = false; });
   window.addEventListener('pointercancel', () => { state.pressing = false; });
 
   els.minusBtn.addEventListener('click', () => stepDuration(-1));
   els.plusBtn.addEventListener('click', () => stepDuration(1));
   els.backBtn.addEventListener('click', () => history.back());
-  // Acts on the slide that was showing when the button went down.
-  els.trashBtn.addEventListener('click', () => {
-    deleteSlide(pendingDelete >= 0 ? pendingDelete : state.index);
-    pendingDelete = -1;
+  // Both act on the slide on screen.  While the next one is still loading
+  // the previous image is showing but state.index is already the new one,
+  // so they wait until it lands (the timer is frozen while they are held).
+  els.trashBtn.addEventListener('click', () => { if (state.ready) deleteSlide(state.index); });
+  els.mediaBtn.addEventListener('click', () => {
+    if (state.ready) window.open(imageUrl(state.index), '_blank', 'noopener');
   });
-  els.mediaBtn.addEventListener('click', () => window.open(imageUrl(state.index), '_blank', 'noopener'));
 
   // -- the image area: the desktop's mouse mapping, plus touch --
 
@@ -828,9 +857,13 @@
     if (key === lastSent) return null;
     lastSent = key;
     // No version: a position save is index-based and is kept even if the
-    // mapping just moved on (the server would otherwise refuse it).
-    return post('/api/session', { id: state.id, sort: state.sort, i: state.index, duration },
-                { keepalive: !!keepalive }).catch(() => {});
+    // mapping just moved on (the server would otherwise refuse it).  The
+    // duration only goes along once changed here, so a value changed on the
+    // PC meanwhile isn't overwritten by the one this page loaded with.
+    const body = { id: state.id, sort: state.sort, i: state.index };
+    if (state.durationDirty) body.duration = duration;
+    return post('/api/session', body, { keepalive: !!keepalive })
+      .catch(() => { if (lastSent === key) lastSent = ''; });    // retried by the next flush
   }
 
   window.addEventListener('pagehide', () => flushSession(true));

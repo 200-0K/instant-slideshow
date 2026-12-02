@@ -20,6 +20,7 @@ import codecs
 import errno
 import json
 import math
+import mmap
 import os
 import random
 import shutil
@@ -521,7 +522,13 @@ def _skip_gif_sub_blocks(data, pos):
 
 
 def _gif_delays(data):
-    """Per-frame delays (ms) from a GIF's Graphic Control Extensions."""
+    """Per-frame delays (ms) from a GIF's Graphic Control Extensions.
+
+    Anything but an extension, an image or the trailer between blocks ends
+    the walk.  Pillow skips such stray bytes, but Chrome and Firefox treat
+    the file as ending there - and the browser is what plays the animation
+    whose length this measures.
+    """
     delays, delay = [], 0
     try:
         pos = 13
@@ -590,8 +597,10 @@ def animation_ms(path):
             head = f.read(12)
             is_gif = head[:6] in (b'GIF87a', b'GIF89a')
             if is_gif:
-                f.seek(0)
-                delays = _gif_delays(f.read())
+                # Mapped rather than read: a GIF can be hundreds of MB, and
+                # only its block headers are looked at.
+                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    delays = _gif_delays(data)
             elif head[:4] == b'RIFF' and head[8:12] == b'WEBP':
                 delays = _webp_delays(f)
             elif head[:8] == b'\x89PNG\r\n\x1a\n':

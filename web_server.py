@@ -179,13 +179,16 @@ def locate_media(raw, list_path):
 
 @functools.lru_cache(maxsize=1)
 def _font_bytes():
-    """(ttf, gzipped ttf, etag), read once: the file never changes at runtime.
+    """{encoding: (body, etag)} for the font, read once: it never changes.
 
     gzip halves the 614 KB download; there is no WOFF2 encoder in the stdlib.
+    Each encoding has its own ETag, as the two bodies differ.
     """
     with open(core.FONT_PATH, 'rb') as f:
         data = f.read()
-    return data, gzip.compress(data, 9), f'"{len(data):x}-{zlib.crc32(data):08x}"'
+    tag = f'{len(data):x}-{zlib.crc32(data):08x}'
+    return {'identity': (data, f'"{tag}"'),
+            'gzip': (gzip.compress(data, 9), f'"{tag}-gz"')}
 
 
 @functools.lru_cache(maxsize=512)
@@ -306,6 +309,15 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         # and this console's scrollback should not hold it.
         sys.stderr.write(f"{self.address_string()} - {redact_token(format % args)}\n")
 
+    def handle(self):
+        # A kept-alive connection the phone drops between requests (sleep,
+        # Wi-Fi change) fails in the stdlib's request-line read, before
+        # _dispatch can see it - and socketserver prints a traceback for it.
+        try:
+            super().handle()
+        except ConnectionError:
+            pass
+
     def send_response(self, code, message=None):
         self._response_started = True
         super().send_response(code, message)
@@ -334,12 +346,15 @@ class SlideshowHandler(BaseHTTPRequestHandler):
         body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
         self._send(status, body, 'application/json; charset=utf-8', cache='no-store')
 
-    def _send_not_modified(self, etag):
+    def _send_not_modified(self, etag, cache='private, no-cache', extra_headers=None):
         # No Content-Length: on a 304 it must describe the 200 body or be
-        # absent, and "0" would claim the image is empty.
+        # absent, and "0" would claim the image is empty.  The caching
+        # headers repeat the 200's, which a 304 updates in the browser cache.
         self.send_response(304)
         self.send_header('ETag', etag)
-        self.send_header('Cache-Control', 'private, no-cache')
+        self.send_header('Cache-Control', cache)
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
         self._common_headers()
         self.end_headers()
 
@@ -546,7 +561,10 @@ class SlideshowHandler(BaseHTTPRequestHandler):
             print(f"{Fore.RED}Cannot read {UI_FILE}: {e}")
             raise ApiError(500, 'web_ui.html is missing next to web_server.py') from None
         # The limits the page shares with the desktop app, from the one place
-        # they are defined, so the two can't drift apart.
+        # they are defined, so the two can't drift apart.  A page without the
+        # slot would run on undefined limits (NaN durations), so say so.
+        if _CONFIG_SLOT not in body:
+            raise ApiError(500, 'web_ui.html lost its config slot: ' + _CONFIG_SLOT.decode())
         body = body.replace(_CONFIG_SLOT, _CONFIG_SLOT.replace(b'{}', json.dumps({
             'default_duration': core.DEFAULT_DURATION,
             'max_duration': core.MAX_DURATION,
@@ -566,18 +584,32 @@ class SlideshowHandler(BaseHTTPRequestHandler):
     def _serve_font(self):
         """The bundled Noto Sans; public like the page itself (an OFL font)."""
         try:
-            data, gzipped, etag = _font_bytes()
+            variants = _font_bytes()
         except OSError:
             raise ApiError(404, 'font not found') from None
+        encoding = 'gzip' if self._accepts_gzip() else 'identity'
+        body, etag = variants[encoding]
+        cache = 'public, max-age=604800'
+        headers = {'Vary': 'Accept-Encoding'}
         if self.headers.get('If-None-Match') == etag:
-            self._send_not_modified(etag)
+            self._send_not_modified(etag, cache, headers)
             return
-        headers = {'ETag': etag, 'Vary': 'Accept-Encoding'}
-        if 'gzip' in (self.headers.get('Accept-Encoding') or ''):
-            data = gzipped
+        headers['ETag'] = etag
+        if encoding == 'gzip':
             headers['Content-Encoding'] = 'gzip'
-        self._send(200, data, 'font/ttf', cache='public, max-age=604800',
-                   extra_headers=headers)
+        self._send(200, body, 'font/ttf', cache=cache, extra_headers=headers)
+
+    def _accepts_gzip(self):
+        """Accept-Encoding lists gzip with a non-zero q-value."""
+        for part in (self.headers.get('Accept-Encoding') or '').split(','):
+            name, _, params = part.strip().partition(';')
+            if name.strip().lower() == 'gzip':
+                q = params.strip().partition('q=')[2]
+                try:
+                    return float(q) > 0 if q else True
+                except ValueError:
+                    return False
+        return False
 
     def _api_recents(self):
         items = []

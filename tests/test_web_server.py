@@ -102,12 +102,17 @@ def test_font_is_public_cacheable_and_compressed(client):
     resp, body = client.request('GET', W.FONT_URL, token=None)
     assert resp.status == 200 and resp.getheader('Content-Type') == 'font/ttf'
     assert body[:4] == b'\x00\x01\x00\x00' and 'max-age' in resp.getheader('Cache-Control')
-    resp, zipped = client.request('GET', W.FONT_URL, token=None, headers={'Accept-Encoding': 'gzip'})
+    resp, zipped = client.request('GET', W.FONT_URL, token=None, headers={'Accept-Encoding': 'br, gzip'})
     assert resp.getheader('Content-Encoding') == 'gzip' and gzip.decompress(zipped) == body
     assert len(zipped) < len(body) * 0.6
+    gz_etag = resp.getheader('ETag')
     resp, _ = client.request('GET', W.FONT_URL, token=None,
-                             headers={'If-None-Match': resp.getheader('ETag')})
-    assert resp.status == 304
+                             headers={'Accept-Encoding': 'gzip', 'If-None-Match': gz_etag})
+    # The 304 keeps the long cache lifetime instead of downgrading it.
+    assert resp.status == 304 and 'max-age' in resp.getheader('Cache-Control')
+    resp, _ = client.request('GET', W.FONT_URL, token=None,
+                             headers={'Accept-Encoding': 'gzip;q=0', 'If-None-Match': gz_etag})
+    assert resp.status == 200 and resp.getheader('Content-Encoding') is None
 
 
 def test_page_gets_the_shared_limits(client):
@@ -234,11 +239,16 @@ def test_item_reports_how_long_an_animation_holds_its_slide(client, make_image, 
     assert holds == [3000, 0]
 
 
-def test_animation_hold_is_capped(make_image, monkeypatch):
+@pytest.fixture
+def fresh_hold_cache():
+    W._animation_hold.cache_clear()
+    yield
+    W._animation_hold.cache_clear()
+
+
+def test_animation_hold_is_capped(make_image, monkeypatch, fresh_hold_cache):
     monkeypatch.setattr(core, 'animation_ms', lambda path: 10 ** 7)
-    W._animation_hold.cache_clear()
     assert W.animation_hold_ms(make_image('x.gif', frames=3)) == core.ANIMATION_MAX_HOLD_MS
-    W._animation_hold.cache_clear()
 
 
 def test_session_save_records_duration(client, slideshow):
@@ -360,6 +370,17 @@ def test_client_abort_is_quiet(client, slideshow, monkeypatch, capsys):
     monkeypatch.setattr(W.SlideshowHandler, '_api_recents', aborted)
     with pytest.raises((http.client.RemoteDisconnected, ConnectionError)):
         client.request('GET', '/api/recents')
+    assert 'Traceback' not in capsys.readouterr().err
+
+
+def test_connection_reset_between_requests_is_quiet(server, capsys):
+    import struct
+    with socket.create_connection(('127.0.0.1', server), timeout=5) as s:
+        s.sendall(b'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
+        s.recv(65536)
+        # RST instead of FIN: the server's next request-line read fails.
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+    time.sleep(0.3)
     assert 'Traceback' not in capsys.readouterr().err
 
 
