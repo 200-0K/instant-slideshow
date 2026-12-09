@@ -6,6 +6,7 @@
 //! slide timer, an animation frame, the chrome fading).  An idle slideshow
 //! draws nothing and uses no CPU.
 
+pub mod bench;
 pub mod chrome;
 mod gfx;
 mod ops;
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, WindowAttributes, WindowId};
@@ -34,6 +35,7 @@ use crate::collection::Sort;
 use crate::media::loader::Wake;
 use crate::store::{Session, State, Store, WindowPlace};
 
+use bench::Bench;
 use chrome::WinState;
 use gfx::Gfx;
 use picker::Picker;
@@ -67,8 +69,8 @@ pub enum Launch {
 /// Options from the command line.
 #[derive(Default)]
 pub struct Options {
-    /// Print the time to the first picture and exit (benchmarks).
-    pub bench_startup: bool,
+    /// Run a scripted benchmark and exit.
+    pub bench: Option<bench::Mode>,
 }
 
 #[derive(Debug)]
@@ -123,7 +125,7 @@ enum Screen {
 
 pub struct App {
     started: Instant,
-    opts: Options,
+    bench: Option<Bench>,
     wake: Wake,
     woken: Arc<AtomicBool>,
     state: State,
@@ -163,7 +165,7 @@ impl App {
         });
         App {
             started,
-            opts,
+            bench: opts.bench.map(|m| Bench::new(m, started)),
             wake,
             woken,
             state,
@@ -339,6 +341,7 @@ impl App {
 
     fn draw(&mut self, event_loop: &ActiveEventLoop) {
         let Some(gfx) = &mut self.gfx else { return };
+        let began = Instant::now();
         let mut cmds = Vec::new();
         let win = WinState { fullscreen: gfx.window.fullscreen().is_some() };
         let mut picture = false;
@@ -364,13 +367,12 @@ impl App {
         }
         if picture && !self.first_picture {
             self.first_picture = true;
-            let ms = self.started.elapsed().as_secs_f64() * 1e3;
-            log::info!("first picture after {ms:.1} ms");
-            if self.opts.bench_startup {
-                println!("first_picture_ms {ms:.1}");
-                self.quit(event_loop);
-                return;
-            }
+            log::info!("first picture after {:.1} ms", self.started.elapsed().as_secs_f64() * 1e3);
+        }
+        if let (Some(b), Screen::Viewer(v)) = (&mut self.bench, &self.screen) {
+            let now = Instant::now();
+            b.on_frame(now, v.current(), v.position(), picture);
+            b.on_turn(now - began);
         }
         for c in cmds {
             self.run(c, event_loop);
@@ -646,13 +648,6 @@ fn resize_icon(d: ResizeDirection) -> CursorIcon {
 }
 
 impl ApplicationHandler<UserEvent> for App {
-    fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
-        // Woken by a deadline: something on screen changes with time.
-        if let StartCause::ResumeTimeReached { .. } = cause {
-            self.redraw();
-        }
-    }
-
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gfx.is_none() {
             self.create_window(event_loop);
@@ -713,6 +708,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        // A deadline passed: something on screen changes with time.  Drawn
+        // after the pump below, which brings it up to date (an animation's
+        // next frame, say).
+        let due = self.deadline.is_some_and(|d| d <= now);
         let mut deadline = self.egui_repaint;
         let mut save = None;
         let mut audio = None;
@@ -742,6 +741,9 @@ impl ApplicationHandler<UserEvent> for App {
             let next_save = self.last_save + CHECKPOINT;
             deadline = Some(deadline.map_or(next_save, |x| x.min(next_save)));
         }
+        if due {
+            self.redraw();
+        }
         if let Some(s) = save {
             self.state.upsert(s.clone());
             self.saver.save(move |st| st.upsert(s));
@@ -749,8 +751,23 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(a) = audio {
             self.save_audio(a);
         }
+        if let Some(b) = &mut self.bench {
+            b.on_turn(now.elapsed());
+            let (action, done) = b.tick(now);
+            if done {
+                println!("RESULT {}", b.report(now));
+                self.quit(event_loop);
+                return;
+            }
+            if let (Some(a), Screen::Viewer(v)) = (action, &mut self.screen) {
+                v.apply(a);
+                self.redraw();
+            }
+        }
         self.deadline = deadline;
-        event_loop.set_control_flow(match deadline {
+        // The benchmark's polls wake the loop without redrawing.
+        let wake = deadline.into_iter().chain(self.bench.as_ref().and_then(|b| b.deadline(now))).min();
+        event_loop.set_control_flow(match wake {
             Some(d) if d <= now => {
                 self.redraw();
                 ControlFlow::Wait

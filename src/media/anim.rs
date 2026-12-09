@@ -154,6 +154,123 @@ fn png_has_actl(r: &mut (impl Read + Seek)) -> std::io::Result<bool> {
     }
 }
 
+/// Length of one loop of an animated GIF, WebP or PNG in milliseconds, read
+/// from the frame headers without decoding pixels; `None` for a still (or
+/// an unreadable file).  A truncated file counts the frames before the
+/// damage.
+pub fn loop_ms(path: &Path, format: Format) -> Option<u64> {
+    let mut r = BufReader::new(File::open(path).ok()?);
+    let mut delays = Vec::new();
+    let walk = match format {
+        Format::Gif => gif_delays(&mut r, &mut delays),
+        Format::Webp => webp_delays(&mut r, &mut delays),
+        Format::Png => apng_delays(&mut r, &mut delays),
+        _ => return None,
+    };
+    if let Err(e) = walk
+        && e.kind() != std::io::ErrorKind::UnexpectedEof
+    {
+        return None;
+    }
+    let gif = format == Format::Gif;
+    (delays.len() >= 2).then(|| delays.iter().map(|&d| u64::from(frame_delay_ms(d, gif))).sum())
+}
+
+fn gif_delays(r: &mut (impl Read + Seek), out: &mut Vec<u32>) -> std::io::Result<()> {
+    let mut h = [0u8; 13];
+    r.read_exact(&mut h)?;
+    if &h[..3] != b"GIF" {
+        return Ok(());
+    }
+    if h[10] & 0x80 != 0 {
+        r.seek(SeekFrom::Current(3 << ((h[10] & 7) + 1)))?;
+    }
+    let mut delay = 0;
+    let mut b = [0u8; 1];
+    loop {
+        r.read_exact(&mut b)?;
+        match b[0] {
+            0x21 => {
+                r.read_exact(&mut b)?;
+                if b[0] == 0xF9 {
+                    // Graphic control: size, flags, delay (centiseconds), ...
+                    let mut g = [0u8; 4];
+                    r.read_exact(&mut g)?;
+                    if g[0] >= 4 {
+                        delay = u32::from(u16::from_le_bytes([g[2], g[3]])) * 10;
+                    }
+                    r.seek(SeekFrom::Current(i64::from(g[0]) - 3))?;
+                }
+                skip_sub_blocks(r)?;
+            }
+            0x2C => {
+                let mut d = [0u8; 9];
+                r.read_exact(&mut d)?;
+                if d[8] & 0x80 != 0 {
+                    r.seek(SeekFrom::Current(3 << ((d[8] & 7) + 1)))?;
+                }
+                r.read_exact(&mut b)?;
+                skip_sub_blocks(r)?;
+                // A control extension applies to the one image after it.
+                out.push(std::mem::take(&mut delay));
+            }
+            // The trailer, or garbage: browsers stop there too.
+            _ => return Ok(()),
+        }
+    }
+}
+
+fn webp_delays(r: &mut (impl Read + Seek), out: &mut Vec<u32>) -> std::io::Result<()> {
+    let mut h = [0u8; 12];
+    r.read_exact(&mut h)?;
+    if &h[..4] != b"RIFF" || &h[8..] != b"WEBP" {
+        return Ok(());
+    }
+    let mut c = [0u8; 8];
+    loop {
+        r.read_exact(&mut c)?;
+        let mut size = i64::from(u32::from_le_bytes([c[4], c[5], c[6], c[7]]));
+        if &c[..4] == b"ANMF" {
+            let mut f = [0u8; 16];
+            r.read_exact(&mut f)?;
+            out.push(u32::from_le_bytes([f[12], f[13], f[14], 0]));
+            size -= 16;
+        }
+        // Chunks are padded to an even size.
+        r.seek(SeekFrom::Current(size + (size & 1)))?;
+    }
+}
+
+fn apng_delays(r: &mut (impl Read + Seek), out: &mut Vec<u32>) -> std::io::Result<()> {
+    let mut sig = [0u8; 8];
+    r.read_exact(&mut sig)?;
+    if sig != *b"\x89PNG\r\n\x1a\n" {
+        return Ok(());
+    }
+    let mut h = [0u8; 8];
+    loop {
+        r.read_exact(&mut h)?;
+        let mut len = i64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]));
+        match &h[4..] {
+            b"IEND" => return Ok(()),
+            b"fcTL" => {
+                let mut f = [0u8; 26];
+                r.read_exact(&mut f)?;
+                let num = u32::from(u16::from_be_bytes([f[20], f[21]]));
+                // A zero denominator means hundredths of a second.
+                let den = match u16::from_be_bytes([f[22], f[23]]) {
+                    0 => 100,
+                    d => u32::from(d),
+                };
+                out.push(num * 1000 / den);
+                len -= 26;
+            }
+            _ => {}
+        }
+        r.seek(SeekFrom::Current(len + 4))?; // + the CRC
+    }
+}
+
 /// One decoded, full-canvas RGBA frame and how long it shows.
 struct RawFrame {
     width: u32,
@@ -384,6 +501,26 @@ fn run(path: &Path, format: Format, bound: (u32, u32), budget: usize, out: &Out)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_length_from_headers() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/anim3.webp");
+        assert_eq!(loop_ms(&fixture, Format::Webp), Some(120));
+        let dir = tempfile::tempdir().unwrap();
+        // GIF: delays of 0 and 1 cs become 100 ms; 5 cs stays 50 ms.
+        let gif = dir.path().join("a.gif");
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(std::fs::File::create(&gif).unwrap());
+            for cs in [0u32, 1, 5] {
+                let f = image::Frame::from_parts(image::RgbaImage::new(2, 2), 0, 0, image::Delay::from_numer_denom_ms(cs * 10, 1));
+                enc.encode_frame(f).unwrap();
+            }
+        }
+        assert_eq!(loop_ms(&gif, Format::Gif), Some(250));
+        let still = dir.path().join("s.png");
+        image::RgbImage::new(2, 2).save(&still).unwrap();
+        assert_eq!(loop_ms(&still, Format::Png), None);
+    }
     use image::{Delay, Frame as ImgFrame, RgbaImage};
 
     fn write_gif(path: &Path, n: usize, delay_ms: u32) {

@@ -10,6 +10,7 @@ default-run = "instant-slideshow"
 
 [dependencies]
 arboard = "3.7"
+base64 = "0.23"
 avif-decode = { version = "3.0.0", default-features = false }
 clap = { version = "4.6", features = ["derive"] }
 dirs = "7.0.0"
@@ -19,6 +20,7 @@ egui_glow = { version = "0.38", features = ["winit"] }
 egui_system_font_provider = "0.38"
 encoding_rs = "0.8.44"
 fast_image_resize = "6.2.0"
+getrandom = "0.4"
 glow = "0.17"
 glutin = "0.32.3"
 glutin-winit = "0.5.0"
@@ -37,6 +39,7 @@ resvg = "0.51.0"
 rfd = "0.18"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+tiny_http = "0.12"
 trash = "5.4"
 winit = "0.30.13"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }

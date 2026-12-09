@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: ilammy/setup-nasm@v1 # the AV1 decoder's assembly
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  package:
+    name: Package (${{ matrix.name }})
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    strategy:
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04 # an older glibc runs on more distributions
+          - name: windows-x86_64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+
+      - name: Linux tarball
+        if: runner.os == 'Linux'
+        run: |
+          dir=instant-slideshow-${{ matrix.name }}
+          mkdir "$dir"
+          cp target/release/instant-slideshow README.md LICENSE "$dir/"
+          tar czf "$dir.tar.gz" "$dir"
+
+      # Videos need libmpv; Windows has none, so the zip carries it.
+      - name: Windows zip (with libmpv)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo shinchiro/mpv-winbuild-cmake --pattern 'mpv-dev-x86_64-2*.7z' --dir mpv
+          7z x -ompv mpv/*.7z libmpv-2.dll
+          dir=instant-slideshow-${{ matrix.name }}
+          mkdir "$dir"
+          cp target/release/instant-slideshow.exe mpv/libmpv-2.dll README.md LICENSE "$dir/"
+          7z a "$dir.zip" "$dir"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: instant-slideshow-${{ matrix.name }}
+          path: |
+            instant-slideshow-*.tar.gz
+            instant-slideshow-*.zip
+
+  release:
+    name: Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            instant-slideshow-*.tar.gz
+            instant-slideshow-*.zip

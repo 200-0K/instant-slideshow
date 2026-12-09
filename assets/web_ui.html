@@ -9,7 +9,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Instant Slideshow</title>
 <style>
-  /* Colours, sizes and fonts are the desktop app's (slideshow.py), so the
+  /* Colours, sizes and fonts follow the desktop app, so the
      phone page reads as the same program. */
   @font-face {
     font-family: 'Noto Sans';
@@ -162,7 +162,7 @@
     user-select: none;
     -webkit-user-select: none;
   }
-  #slideImg {
+  #slideImg, #slideVid {
     position: absolute;
     inset: 0;
     width: 100%;
@@ -295,6 +295,7 @@
 <section id="viewer" hidden aria-label="Slideshow">
   <div id="stage">
     <img id="slideImg" alt="" draggable="false">
+    <video id="slideVid" playsinline preload="auto" hidden></video>
     <div id="noImage" class="overlay plain" hidden>Could not load image</div>
     <div id="loader" class="overlay" hidden><div class="spinner"></div><div>Loading...</div></div>
     <div id="busy" class="overlay busy" hidden>Deleting...</div>
@@ -357,7 +358,7 @@
   const els = {
     picker: $('picker'), continueBtn: $('continueBtn'), banner: $('banner'), rows: $('rows'),
     pathBar: $('pathBar'), rowTemplate: $('rowTemplate'),
-    viewer: $('viewer'), stage: $('stage'), slideImg: $('slideImg'), noImage: $('noImage'),
+    viewer: $('viewer'), stage: $('stage'), slideImg: $('slideImg'), slideVid: $('slideVid'), noImage: $('noImage'),
     loader: $('loader'), busy: $('busy'), capCount: $('capCount'), capPath: $('capPath'),
     capPaused: $('capPaused'), durCtl: $('durCtl'), durText: $('durText'),
     minusBtn: $('minusBtn'), plusBtn: $('plusBtn'), backBtn: $('backBtn'),
@@ -365,7 +366,7 @@
   };
 
   // Limits shared with the desktop app, filled in by the server from
-  // slideshow_core: default_duration, max_duration, loader_delay_ms.
+  // the settings: default_duration, max_duration, loader_delay_ms.
   const CONFIG = JSON.parse($('config').textContent);
   const touchOnly = matchMedia('(hover: none)').matches;
 
@@ -515,7 +516,7 @@
     ready: false,       // the slide at index is on screen (or known to be broken)
     pressing: false,    // a header button is held: freeze, like the desktop
     durationDirty: false,   // changed here, so saves carry it (see flushSession)
-    items: new Map(),   // index -> {name, path, hold_ms}
+    items: new Map(),   // index -> {name, path, hold_ms, kind}
   };
   const preloaded = new Set();
   let viewerOpen = false;
@@ -535,11 +536,12 @@
     return '/api/playlist?id=' + encodeURIComponent(id) + '&sort=' + encodeURIComponent(sort);
   }
 
+  // Neighbours' details, and their pictures (videos stream when shown).
   function preload(i) {
     const n = wrap(i);
     if (preloaded.has(n)) return;
     preloaded.add(n);
-    new Image().src = imageUrl(n);
+    fetchItem(n).then((item) => { if (item && item.kind !== 'video') new Image().src = imageUrl(n); });
   }
 
   // Adopt a playlist mapping and show slide i of it.  Everything cached per
@@ -614,6 +616,7 @@
     els.viewer.hidden = true;
     els.picker.hidden = false;
     els.slideImg.removeAttribute('src');
+    stopVideo();
     hideTip();
     // Refresh once the position has been written back, so the row's
     // "stopped at" line is already up to date.
@@ -628,8 +631,7 @@
     state.index = wrap(i);
     state.elapsed = 0;
     renderCaption();
-    fetchItem(state.index);
-    loadImage(state.index);
+    loadMedia(state.index);
     preload(state.index + 1);
     preload(state.index - 1);
     if (save) scheduleSessionSave();
@@ -639,27 +641,62 @@
   // decoded, dimming it behind "Loading..." only if that takes a while.
   let loadSeq = 0;
   let loaderTimer = 0;
-  function loadImage(i) {
+  function loadMedia(i) {
     const seq = ++loadSeq;
-    const url = imageUrl(i);
-    const im = new Image();
     state.ready = false;
     clearTimeout(loaderTimer);
     loaderTimer = setTimeout(() => { if (seq === loadSeq) els.loader.hidden = false; }, CONFIG.loader_delay_ms);
-    const settle = (ok) => {
-      if (seq !== loadSeq) return;
+    // The slide timer starts when the slide appears, as on the desktop.
+    const settle = (ok, video) => {
+      if (seq !== loadSeq) return false;
       clearTimeout(loaderTimer);
       els.loader.hidden = true;
       els.noImage.hidden = ok;
-      els.slideImg.hidden = !ok;
-      if (ok) els.slideImg.src = url;
-      // The slide timer starts when the slide appears, as on the desktop.
+      els.slideImg.hidden = !ok || video;
+      els.slideVid.hidden = !ok || !video;
+      if (!video) stopVideo();
       state.ready = true;
       state.elapsed = 0;
+      return true;
     };
-    im.onload = () => settle(true);
-    im.onerror = () => settle(false);
-    im.src = url;
+    fetchItem(i).then((item) => {
+      if (seq !== loadSeq) return;
+      const url = imageUrl(i);
+      if (item && item.kind === 'video') return loadVideo(url, settle);
+      const im = new Image();
+      im.onload = () => { if (settle(true, false)) els.slideImg.src = url; };
+      im.onerror = () => settle(false, false);
+      im.src = url;
+    });
+  }
+
+  // A video plays to its end, then again until the slide time is up (the
+  // desktop's rule); it starts with sound when the browser allows it.
+  function loadVideo(url, settle) {
+    const v = els.slideVid;
+    v.onloadeddata = () => { if (settle(true, true)) playVideo(); };
+    v.onerror = () => settle(false, false);
+    v.onended = () => {
+      if (v.hidden) return;
+      if (state.elapsed >= state.durationMs && !state.paused) show(state.index + 1);
+      else { v.currentTime = 0; playVideo(); }
+    };
+    v.src = url;
+    v.load();
+  }
+
+  function playVideo() {
+    const v = els.slideVid;
+    if (state.paused || v.hidden) return;
+    v.play().catch(() => { v.muted = true; v.play().catch(() => {}); });
+  }
+
+  function stopVideo() {
+    const v = els.slideVid;
+    v.onloadeddata = v.onerror = v.onended = null;
+    v.pause();
+    if (v.hasAttribute('src')) { v.removeAttribute('src'); v.load(); }
+    v.hidden = true;
   }
 
   function renderCaption() {
@@ -670,8 +707,9 @@
     els.capPaused.textContent = state.paused ? ' [PAUSED]' : '';
   }
 
+  // Slide i's details (null if they could not be had).
   async function fetchItem(i) {
-    if (state.items.has(i)) return;
+    if (state.items.has(i)) return state.items.get(i);
     // The answer describes index i of *this* list and version.  If a delete
     // or another list replaced that mapping while the request was in flight,
     // caching it would label a slide with a neighbour's (or a trashed) name.
@@ -680,12 +718,15 @@
       const data = await getJSON('/api/item?id=' + encodeURIComponent(id) +
                                  '&sort=' + encodeURIComponent(state.sort) + '&i=' + i +
                                  '&v=' + encodeURIComponent(version));
-      if (state.id !== id || state.version !== version) return;
+      if (state.id !== id || state.version !== version) return null;
       state.items.set(i, data);
       if (viewerOpen && state.index === i) renderCaption();
+      return data;
     } catch (e) {
-      // Optional: without it the caption lacks the path and an animation
-      // gets the plain slide duration instead of its full loop (hold_ms).
+      // Without it the caption lacks the path, an animation gets the plain
+      // slide duration instead of its full loop, and the slide is assumed
+      // to be a picture.
+      return null;
     }
   }
 
@@ -698,16 +739,19 @@
     if (!state.paused && state.ready && !state.pressing && els.busy.hidden) {
       state.elapsed += dt;
       // Full-loop playback: an animation longer than the slide duration
-      // keeps the slide until it has played once (the server caps it).
+      // keeps the slide until it has played once; a video moves on when it
+      // ends (see loadVideo).
       const item = state.items.get(state.index);
       const limit = Math.max(state.durationMs, item ? item.hold_ms : 0);
-      if (state.elapsed >= limit) show(state.index + 1);
+      if (state.elapsed >= limit && els.slideVid.hidden) show(state.index + 1);
     }
     raf = requestAnimationFrame(tick);
   }
 
   function togglePause() {
     state.paused = !state.paused;
+    if (state.paused) els.slideVid.pause();
+    else playVideo();
     renderCaption();
   }
 
@@ -715,7 +759,7 @@
     els.durText.textContent = (state.durationMs / 1000).toFixed(1) + 's';
   }
 
-  // Same steps as the desktop (slideshow_core.step_duration): whole seconds,
+  // Same steps as the desktop (store::step_duration): whole seconds,
   // stopping at 1s, without raising a shorter duration set on the PC.
   function stepDuration(steps) {
     const s = state.durationMs / 1000;

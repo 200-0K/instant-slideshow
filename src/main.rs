@@ -1,4 +1,4 @@
-// No console window on Windows; messages go to the log file instead.
+// No console window on Windows (see `attach_console` for the command line).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
@@ -33,13 +33,28 @@ struct Cli {
     /// Import sessions from the old version's recents.json.
     #[arg(long, value_name = "FILE")]
     import: Option<PathBuf>,
-    /// Print the time until the first picture shows, then exit.
-    #[arg(long, hide = true)]
-    bench_startup: bool,
+    /// Serve the recent slideshows to phones and tablets on this network
+    /// (a web page; no window opens).
+    #[arg(long, conflicts_with_all = ["path", "last"])]
+    serve: bool,
+    /// Address to serve on (with --serve); 127.0.0.1 keeps it to this computer.
+    #[arg(long, default_value = "0.0.0.0", requires = "serve")]
+    host: String,
+    /// Port to serve on (with --serve).
+    #[arg(long, default_value_t = instant_slideshow::serve::DEFAULT_PORT, requires = "serve")]
+    port: u16,
+    /// Access token (with --serve); by default one is made and kept.
+    #[arg(long, requires = "serve")]
+    token: Option<String>,
+    /// Run a scripted benchmark, print its results and exit.
+    #[arg(long, hide = true, value_name = "MODE", value_parser = app::bench::Mode::parse)]
+    bench: Option<app::bench::Mode>,
 }
 
 fn main() {
     let started = Instant::now();
+    attach_console();
+    tune_allocator();
     let cli = Cli::parse();
     init_log();
 
@@ -69,6 +84,18 @@ fn main() {
         if let Some(n) = store::import_legacy_once(store, &candidates) {
             log::info!("imported {n} sessions from the previous version");
         }
+    }
+    if cli.serve {
+        let Some(store) = store else {
+            eprintln!("No settings folder: there are no slideshows to serve.");
+            std::process::exit(1);
+        };
+        let opts = instant_slideshow::serve::Options { host: cli.host, port: cli.port, token: cli.token };
+        if let Err(e) = instant_slideshow::serve::run(store, opts) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
     }
     let state = store.as_ref().map(Store::load).unwrap_or_default();
 
@@ -104,7 +131,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let mut app = App::new(&event_loop, store, state, Options { bench_startup: cli.bench_startup }, started);
+    let mut app = App::new(&event_loop, store, state, Options { bench: cli.bench }, started);
     // Scanning and decoding start before the window exists.
     app.launch(launch);
     if let Err(e) = event_loop.run_app(&mut app) {
@@ -121,6 +148,38 @@ fn apply_cli(cli: &Cli, s: &mut store::Session) {
         s.recursive = false;
     }
 }
+
+/// Started from a terminal, a Windows GUI program can still print to it.
+#[cfg(windows)]
+fn attach_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+    }
+    const PARENT: u32 = u32::MAX;
+    // Fails harmlessly when there is no console (started from Explorer).
+    unsafe { AttachConsole(PARENT) };
+}
+
+#[cfg(not(windows))]
+fn attach_console() {}
+
+/// glibc raises its mmap threshold each time a large block is freed, after
+/// which decoded images (megabytes each) come from the heap and fragment
+/// it: memory then creeps up over a long slideshow.  A fixed threshold keeps
+/// every image buffer a mapping of its own, returned to the system on free.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_allocator() {
+    unsafe extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    const M_MMAP_THRESHOLD: i32 = -3;
+    // SAFETY: called before any other thread exists.
+    unsafe { mallopt(M_MMAP_THRESHOLD, 1 << 20) };
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn tune_allocator() {}
 
 /// Log to stderr in debug builds and when `RUST_LOG` is set.
 fn init_log() {
