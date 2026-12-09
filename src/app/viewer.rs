@@ -15,6 +15,7 @@ use super::ops::{self, Ops, Reply, Request};
 use super::slides::{AnimPlayer, Cache, Img};
 use super::source::{self, Source};
 use super::texture::Graveyard;
+use super::video::Video;
 
 /// Something the user asked for, by key, mouse or button.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,6 +39,10 @@ pub enum Action {
     Filter(u8),
     ToggleScrubber,
     Reveal,
+    /// Video position in seconds; `true` for an exact (final) seek.
+    Seek(f64, bool),
+    /// Video volume, 0-100.
+    Volume(f64),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -105,6 +110,15 @@ pub struct Viewer {
     pub dirty: bool,
     pub session_dirty: bool,
     pub failures: u32,
+    /// The video player, made on the first video slide (or why it can't be).
+    pub video: Option<Result<Video, String>>,
+    volume: f64,
+    muted: bool,
+    /// Volume or mute changed: the app saves them.
+    pub audio_changed: bool,
+    /// Video position under the seek bar while it is dragged.
+    pub seek_drag: Option<f64>,
+    wake: Wake,
 }
 
 impl Viewer {
@@ -118,7 +132,7 @@ impl Viewer {
             nav: Navigator::new(mask),
             resume_rank,
             loader: Loader::new(Loader::default_workers(), settings.animation_budget_mb as usize * (1 << 20), wake.clone()),
-            ops: Ops::new(wake),
+            ops: Ops::new(wake.clone()),
             bound,
             max_texture: 8192,
             cache: Cache::new(settings.cache_mb.max(64) as usize * (1 << 20)),
@@ -142,6 +156,12 @@ impl Viewer {
             dirty: true,
             session_dirty: false,
             failures: 0,
+            video: None,
+            volume: settings.volume,
+            muted: settings.muted,
+            audio_changed: false,
+            seek_drag: None,
+            wake: wake.clone(),
             session,
             src,
         }
@@ -200,6 +220,8 @@ impl Viewer {
         for reply in self.ops.poll().collect::<Vec<_>>() {
             self.on_reply(reply);
         }
+
+        self.pump_video(gfx.as_deref_mut(), now);
 
         let cur = self.nav.current;
         for (&id, p) in &mut self.players {
@@ -308,6 +330,7 @@ impl Viewer {
     /// Bookkeeping after the current slide changed.
     fn went_to(&mut self, now: Instant) {
         self.shown_at = None;
+        self.seek_drag = None;
         self.nav_at = now;
         self.view = View { zoom: 1.0, ..View::default() };
         self.plan_needed = true;
@@ -324,10 +347,79 @@ impl Viewer {
     }
 
     pub fn has_picture(&self, id: u32) -> bool {
+        if self.src.coll.format(id).is_video() {
+            return match &self.video {
+                Some(Ok(v)) => v.item == Some(id) && (v.has_frame || v.error.is_some()),
+                Some(Err(_)) => true,
+                None => false,
+            };
+        }
         self.cache.contains(id)
             || self.cache.failed.contains_key(&id)
             || self.players.get(&id).is_some_and(|p| p.frame().is_some() || p.error.is_some())
-            || self.src.coll.format(id).is_video()
+    }
+
+    /// The current slide's video, if it is one and it is playing.
+    pub fn current_video(&self) -> Option<&Video> {
+        let id = self.nav.current?;
+        match &self.video {
+            Some(Ok(v)) if v.item == Some(id) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn current_video_mut(&mut self) -> Option<&mut Video> {
+        let id = self.nav.current?;
+        match &mut self.video {
+            Some(Ok(v)) if v.item == Some(id) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Why the current video cannot play, if it cannot.
+    pub fn video_error(&self) -> Option<&str> {
+        match &self.video {
+            Some(Err(e)) => Some(e),
+            Some(Ok(v)) if v.item == self.nav.current => v.error.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Start, stop and advance the video player to match the current slide.
+    fn pump_video(&mut self, gfx: Option<&mut Gfx>, now: Instant) {
+        let cur = self.nav.current.filter(|&id| self.src.coll.format(id).is_video());
+        if cur.is_some()
+            && self.video.is_none()
+            && let Some(g) = &gfx
+        {
+            self.video = Some(Video::new(self.volume, self.muted, g.software, self.wake.clone()));
+            if let Some(Err(e)) = &self.video {
+                log::warn!("{e}");
+            }
+        }
+        let Some(Ok(video)) = &mut self.video else { return };
+        match cur {
+            Some(id) if video.item != Some(id) => {
+                video.load(id, &self.src.coll.path(id));
+                video.set_pause(self.paused);
+            }
+            None if video.item.is_some() => video.stop(),
+            _ => {}
+        }
+        let ch = video.pump(gfx, self.bound);
+        if ch.redraw {
+            self.dirty = true;
+        }
+        // A video shorter than the slide plays again until the slide's time
+        // is up (as animations loop); a longer one plays to its end.
+        if ch.ended
+            && let Some(at) = self.shown_at
+            && !self.paused
+            && now < at + self.duration()
+            && let Some(Ok(v)) = &mut self.video
+        {
+            v.restart();
+        }
     }
 
     fn slide_due(&self) -> Option<Instant> {
@@ -336,8 +428,14 @@ impl Viewer {
         }
         let id = self.nav.current?;
         let at = self.shown_at?;
-        if self.cache.failed.contains_key(&id) || self.players.get(&id).is_some_and(|p| p.error.is_some()) {
+        if self.cache.failed.contains_key(&id) || self.players.get(&id).is_some_and(|p| p.error.is_some()) || self.video_error().is_some() {
             return Some(at + FAILED_SLIDE.min(self.duration()));
+        }
+        // Videos are always seen to their end.
+        if let Some(v) = self.current_video()
+            && v.plays == 0
+        {
+            return None;
         }
         // Animations play through at least once, however long they are.
         if let Some(p) = self.players.get(&id)
@@ -548,6 +646,10 @@ impl Viewer {
                     self.shown_at = Some(now - self.paused_elapsed.min(self.duration()));
                     self.paused_elapsed = Duration::ZERO;
                 }
+                let paused = self.paused;
+                if let Some(v) = self.current_video_mut() {
+                    v.set_pause(paused);
+                }
                 self.toast(if self.paused { "Paused" } else { "Playing" });
             }
             Action::Zoom(f, anchor) => {
@@ -580,7 +682,29 @@ impl Viewer {
             }
             Action::Delete => self.delete_current(now),
             Action::Undo => self.undo_delete(),
-            Action::Mute => {}
+            Action::Mute => {
+                self.muted = !self.muted;
+                self.audio_changed = true;
+                let muted = self.muted;
+                if let Some(Ok(v)) = &mut self.video {
+                    v.set_muted(muted);
+                }
+                self.toast(if muted { "Sound off" } else { "Sound on" });
+            }
+            Action::Volume(vol) => {
+                self.volume = vol.clamp(0.0, 100.0);
+                self.audio_changed = true;
+                let vol = self.volume;
+                if let Some(Ok(v)) = &mut self.video {
+                    v.set_volume(vol);
+                }
+            }
+            Action::Seek(t, exact) => {
+                self.seek_drag = if exact { None } else { Some(t) };
+                if let Some(v) = self.current_video_mut() {
+                    v.seek(t, exact);
+                }
+            }
             Action::Duration(steps) => {
                 self.session.duration = store::step_duration(self.session.duration, steps);
                 self.session_dirty = true;
@@ -607,10 +731,11 @@ impl Viewer {
         let n = self.src.coll.count(mask);
         if let Some(cur) = self.nav.current
             && !self.src.coll.matches(cur, mask)
-            && let Some(next) = self.src.coll.neighbour(cur, mask, true, None) {
-                self.nav.jump(next);
-                self.went_to(now);
-            }
+            && let Some(next) = self.src.coll.neighbour(cur, mask, true, None)
+        {
+            self.nav.jump(next);
+            self.went_to(now);
+        }
         self.plan_needed = true;
         if n == 0 {
             self.toast(format!("{what}: none found{}", if self.src.coll.done { "" } else { " yet" }));
@@ -623,6 +748,11 @@ impl Viewer {
         let Some(id) = self.nav.current else { return };
         let path = self.src.coll.path(id);
         let name = self.src.coll.name(id).to_owned();
+        if let Some(Ok(v)) = &mut self.video
+            && v.item == Some(id)
+        {
+            v.stop(); // let go of the file before it moves
+        }
         if !self.src.coll.remove(id) {
             return;
         }
@@ -677,6 +807,9 @@ impl Viewer {
 
     /// Free every GPU texture (leaving the viewer).
     pub fn dispose(mut self, gfx: &mut Gfx) {
+        if let Some(Ok(v)) = self.video.take() {
+            v.dispose(gfx);
+        }
         self.cache.clear(&mut self.graveyard);
         for (_, p) in self.players.drain() {
             p.bury(&mut self.graveyard);
@@ -692,6 +825,10 @@ impl Viewer {
             p.upload_all(gfx);
         }
         self.graveyard.clear(gfx);
+    }
+
+    pub fn audio(&self) -> (f64, bool) {
+        (self.volume, self.muted)
     }
 
     pub fn category(&self, id: u32) -> Category {

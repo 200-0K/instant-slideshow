@@ -124,14 +124,15 @@ fn apply_cli(cli: &Cli, s: &mut store::Session) {
 
 /// Log to stderr in debug builds and when `RUST_LOG` is set.
 fn init_log() {
-    struct Stderr(log::LevelFilter);
+    struct Stderr(log::LevelFilter, std::time::Instant);
     impl log::Log for Stderr {
         fn enabled(&self, m: &log::Metadata) -> bool {
             m.level() <= self.0 && (m.target().starts_with("instant_slideshow") || m.level() <= log::Level::Warn)
         }
         fn log(&self, r: &log::Record) {
             if self.enabled(r.metadata()) {
-                eprintln!("[{} {}] {}", r.level(), r.target(), r.args());
+                let t = self.1.elapsed().as_secs_f64();
+                eprintln!("[{t:8.3} {} {}] {}", r.level(), r.target(), r.args());
             }
         }
         fn flush(&self) {}
@@ -144,7 +145,7 @@ fn init_log() {
         None if cfg!(debug_assertions) => log::LevelFilter::Info,
         None => log::LevelFilter::Warn,
     };
-    let logger = Box::leak(Box::new(Stderr(level)));
+    let logger = Box::leak(Box::new(Stderr(level, std::time::Instant::now())));
     if log::set_logger(logger).is_ok() {
         log::set_max_level(level);
     }

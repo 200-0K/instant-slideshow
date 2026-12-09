@@ -4,4 +4,5 @@ pub mod anim;
 pub mod exif;
 pub mod format;
 pub mod loader;
+pub mod mpv;
 pub mod still;

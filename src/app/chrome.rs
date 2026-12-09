@@ -37,7 +37,11 @@ impl Viewer {
         let alpha = self.chrome_alpha(now);
         if alpha > 0.0 {
             self.top_bar(&ctx, rect, alpha, out, win);
-            self.progress_line(ui, rect, alpha, now);
+            if self.current_video().is_some() {
+                self.video_bar(&ctx, rect, alpha, out);
+            } else {
+                self.progress_line(ui, rect, alpha, now);
+            }
         } else if self.paused {
             ui.painter().text(
                 rect.right_top() + vec2(-14.0, 12.0),
@@ -54,18 +58,23 @@ impl Viewer {
     }
 
     /// The texture to show for `id` and the size to lay it out at.
-    fn visual(&self, id: u32) -> Option<(&Texture, (u32, u32))> {
+    fn visual(&self, id: u32) -> Option<(egui::TextureId, (u32, u32))> {
+        if let Some(Ok(v)) = &self.video
+            && v.item == Some(id)
+        {
+            return v.texture();
+        }
         if let Some(p) = self.players.get(&id)
             && let Some(Img::Gpu(t)) = p.frame()
         {
-            return Some((t, t.size));
+            return Some((t.id, t.size));
         }
         if let Some(e) = self.cache.peek(id)
             && let Some(t) = e.img.texture()
         {
-            return Some((t, e.full_size));
+            return Some((t.id, e.full_size));
         }
-        self.cache.thumbs.get(&id).and_then(Img::texture).map(|t| (t, t.size))
+        self.cache.thumbs.get(&id).and_then(Img::texture).map(|t: &Texture| (t.id, t.size))
     }
 
     /// Draw the current slide (or, briefly, the previous one).  Returns
@@ -80,7 +89,7 @@ impl Viewer {
             return false;
         };
         let Some((tex, size)) = self.visual(id) else { return false };
-        let (tex_id, turns) = (tex.id, view.turns);
+        let (tex_id, turns) = (tex, view.turns);
         if id == cur {
             self.last_drawn = Some(cur);
             self.cache.touch(cur);
@@ -121,8 +130,8 @@ impl Viewer {
                 let name = coll.name(id).to_owned();
                 if let Some(e) = self.cache.failed.get(&id).or_else(|| self.players.get(&id).and_then(|p| p.error.as_ref())) {
                     (format!("Cannot show {name}"), e.clone())
-                } else if coll.format(id).is_video() {
-                    (name, "Video playback is not available in this build".to_owned())
+                } else if let Some(e) = coll.format(id).is_video().then(|| self.video_error()).flatten() {
+                    (format!("Cannot play {name}"), e.to_owned())
                 } else if now >= self.nav_at + HOLD_PREVIOUS {
                     (name, "Loading…".to_owned())
                 } else {
@@ -262,6 +271,48 @@ impl Viewer {
         ui.painter().line_segment([pos2(rect.left(), y), pos2(rect.left() + rect.width() * f, y)], Stroke::new(3.0, color));
     }
 
+    /// Play/pause, time, seek bar and sound for a video slide.
+    fn video_bar(&self, ctx: &egui::Context, rect: Rect, alpha: f32, out: &mut Vec<Cmd>) {
+        let Some(v) = self.current_video() else { return };
+        let (duration, paused) = (v.duration.max(0.0), self.paused);
+        let (volume, muted) = self.audio();
+        let h = 44.0;
+        let bar = Rect::from_min_size(pos2(rect.left(), rect.bottom() - h), vec2(rect.width(), h));
+        let mut t = self.seek_drag.unwrap_or(v.position).clamp(0.0, duration.max(0.0));
+        egui::Area::new(Id::unique("video-bar")).fixed_pos(bar.min).order(Order::Foreground).show(ctx, |ui| {
+            ui.set_opacity(alpha);
+            ui.set_min_size(bar.size());
+            ui.painter().rect_filled(bar, CornerRadius::ZERO, Color32::from_black_alpha(170));
+            ui.scope_builder(UiBuilder::new().max_rect(bar.shrink2(vec2(10.0, 0.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
+                let (icon, tip) = if paused { (Icon::Play, "Play (Space)") } else { (Icon::Pause, "Pause (Space)") };
+                if icon_button(ui, icon, tip).clicked() {
+                    out.push(Cmd::View(Action::TogglePause));
+                }
+                ui.label(RichText::new(format!("{} / {}", clock(t), clock(duration))).color(Color32::from_gray(210)).monospace());
+                ui.add_space(8.0);
+                ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(60.0);
+                let seek = ui.add(egui::Slider::new(&mut t, 0.0..=duration.max(0.01)).show_value(false).trailing_fill(true));
+                if seek.dragged() && seek.changed() {
+                    out.push(Cmd::View(Action::Seek(t, false)));
+                } else if seek.drag_stopped() || (seek.changed() && !seek.dragged()) {
+                    out.push(Cmd::View(Action::Seek(t, true)));
+                } else if let Some(f) = tapped(&seek) {
+                    out.push(Cmd::View(Action::Seek(f * duration, true)));
+                }
+                ui.add_space(8.0);
+                let (icon, tip) = if muted { (Icon::Muted, "Sound on (M)") } else { (Icon::Sound, "Mute (M)") };
+                if icon_button(ui, icon, tip).clicked() {
+                    out.push(Cmd::View(Action::Mute));
+                }
+                ui.spacing_mut().slider_width = 80.0;
+                let mut vol = volume;
+                if ui.add(egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false)).on_hover_text(format!("Volume {vol:.0}")).changed() {
+                    out.push(Cmd::View(Action::Volume(vol)));
+                }
+            });
+        });
+    }
+
     fn scrubber_panel(&mut self, ctx: &egui::Context, rect: Rect, out: &mut Vec<Cmd>) {
         let n = self.src.coll.count(self.nav.mask);
         if n == 0 {
@@ -282,7 +333,10 @@ impl Viewer {
                 if r.dragged() {
                     self.scrub = Some(k);
                 }
-                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                if let Some(f) = tapped(&r) {
+                    k = (f * (n - 1) as f64).round() as usize;
+                }
+                if r.drag_stopped() || (r.changed() && !r.dragged()) || tapped(&r).is_some() {
                     self.scrub = None;
                     out.push(Cmd::View(Action::JumpRank(k)));
                 }
@@ -320,6 +374,8 @@ pub enum Icon {
     Minimize,
     Pause,
     Play,
+    Sound,
+    Muted,
 }
 
 /// A flat button with a drawn icon (crisp at any scale, no font needed).
@@ -355,6 +411,18 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> egui::Response {
                 p.rect_filled(Rect::from_min_size(m + vec2(x, -6.0), vec2(3.0, 12.0)), CornerRadius::same(1), c);
             }
         }
+        Icon::Sound | Icon::Muted => {
+            p.rect_filled(Rect::from_min_max(m + vec2(-7.0, -2.5), m + vec2(-4.0, 2.5)), CornerRadius::ZERO, c);
+            let body = vec![m + vec2(-4.0, -2.5), m + vec2(0.0, -6.0), m + vec2(0.0, 6.0), m + vec2(-4.0, 2.5)];
+            p.add(egui::Shape::convex_polygon(body, c, Stroke::NONE));
+            if matches!(icon, Icon::Muted) {
+                p.line_segment([m + vec2(3.0, -3.0), m + vec2(8.0, 3.0)], st);
+                p.line_segment([m + vec2(8.0, -3.0), m + vec2(3.0, 3.0)], st);
+            } else {
+                p.line(vec![m + vec2(2.5, -3.0), m + vec2(3.8, 0.0), m + vec2(2.5, 3.0)], st);
+                p.line(vec![m + vec2(5.0, -5.5), m + vec2(7.0, 0.0), m + vec2(5.0, 5.5)], st);
+            }
+        }
         Icon::Play => {
             p.add(egui::Shape::convex_polygon(vec![m + vec2(-4.0, -6.5), m + vec2(6.5, 0.0), m + vec2(-4.0, 6.5)], c, Stroke::NONE));
         }
@@ -374,6 +442,23 @@ pub fn window_buttons(ui: &mut egui::Ui, out: &mut Vec<Cmd>, fullscreen: bool) {
     if !fullscreen && icon_button(ui, Icon::Minimize, "Minimise").clicked() {
         out.push(Cmd::Minimize);
     }
+}
+
+/// "1:05" or "1:02:03".
+/// Where along a slider a tap landed (0..=1), for taps so quick that press
+/// and release arrive in one frame, which `Slider` does not see as a change.
+fn tapped(r: &egui::Response) -> Option<f64> {
+    if r.changed() || r.dragged() || r.drag_stopped() {
+        return None;
+    }
+    let p = r.ctx.input(|i| i.pointer.primary_clicked().then(|| i.pointer.latest_pos()).flatten())?;
+    let x = r.rect.shrink2(vec2(r.rect.height() / 2.0, 0.0));
+    r.rect.contains(p).then(|| (((p.x - x.left()) / x.width().max(1.0)) as f64).clamp(0.0, 1.0))
+}
+
+pub fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
 /// Where an image under the pointer moves when zooming by `factor` about

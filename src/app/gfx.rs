@@ -21,9 +21,13 @@ use winit::window::{Window, WindowAttributes};
 
 pub struct Gfx {
     pub window: Window,
+    /// For looking up GL functions (libmpv needs them).
+    pub display: glutin::display::Display,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     pub gl: Arc<glow::Context>,
+    /// Drawing in software (no GPU driver): video then takes the simple path.
+    pub software: bool,
     pub painter: egui_glow::Painter,
     pub egui: egui::Context,
     input: egui_winit::State,
@@ -69,10 +73,14 @@ impl Gfx {
         }
         // SAFETY: the context is current on this thread for the app's life.
         let gl = Arc::new(unsafe { glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s)) });
+        let display = display.clone();
         // SAFETY: plain state queries on the current context.
-        unsafe {
+        let renderer = unsafe {
             log::info!("OpenGL {} on {}", gl.get_parameter_string(glow::VERSION), gl.get_parameter_string(glow::RENDERER));
-        }
+            gl.get_parameter_string(glow::RENDERER)
+        };
+        let software =
+            ["llvmpipe", "softpipe", "swiftshader", "software", "gdi generic"].iter().any(|n| renderer.to_lowercase().contains(n));
         let painter = egui_glow::Painter::new(gl.clone(), "", None, false).map_err(|e| format!("OpenGL setup failed: {e}"))?;
 
         let egui = egui::Context::default();
@@ -84,7 +92,7 @@ impl Gfx {
             None,
             Some(painter.max_texture_side()),
         );
-        Ok(Gfx { window, surface, context, gl, painter, egui, input })
+        Ok(Gfx { window, display, surface, context, gl, software, painter, egui, input })
     }
 
     pub fn max_texture_side(&self) -> u32 {

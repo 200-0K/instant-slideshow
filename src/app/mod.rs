@@ -13,6 +13,7 @@ mod picker;
 mod slides;
 pub mod source;
 mod texture;
+mod video;
 mod viewer;
 
 use std::path::PathBuf;
@@ -235,10 +236,23 @@ impl App {
         if let Screen::Viewer(mut v) = std::mem::replace(&mut self.screen, Screen::Picker) {
             v.session_dirty = true;
             self.checkpoint(&mut v);
+            if std::mem::take(&mut v.audio_changed) {
+                self.save_audio(v.audio());
+            }
             if let Some(gfx) = &mut self.gfx {
                 v.dispose(gfx);
             }
         }
+    }
+
+    /// Remember the video volume and mute for next time.
+    fn save_audio(&mut self, (volume, muted): (f64, bool)) {
+        self.state.settings.volume = volume;
+        self.state.settings.muted = muted;
+        self.saver.save(move |st| {
+            st.settings.volume = volume;
+            st.settings.muted = muted;
+        });
     }
 
     fn checkpoint(&mut self, v: &mut Viewer) {
@@ -387,7 +401,10 @@ impl App {
                     g.window.set_minimized(true);
                 }
             }
-            Cmd::Close => self.quit(event_loop),
+            Cmd::Close => {
+                log::info!("close requested");
+                self.quit(event_loop);
+            }
             Cmd::DragWindow => {
                 if let Some(g) = &mut self.gfx {
                     let _ = g.window.drag_window();
@@ -661,7 +678,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let consumed = self.gfx.as_mut().is_some_and(|g| g.on_event(&event));
         match event {
-            WindowEvent::CloseRequested => self.quit(event_loop),
+            WindowEvent::CloseRequested => {
+                log::info!("window closed");
+                self.quit(event_loop);
+            }
             WindowEvent::RedrawRequested => self.draw(event_loop),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(_) => self.redraw(),
             WindowEvent::Moved(_) => {
@@ -695,6 +715,7 @@ impl ApplicationHandler<UserEvent> for App {
         let now = Instant::now();
         let mut deadline = self.egui_repaint;
         let mut save = None;
+        let mut audio = None;
         if let Screen::Viewer(v) = &mut self.screen {
             v.pump(self.gfx.as_mut(), now);
             if v.dirty
@@ -714,6 +735,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.cursor_hidden = hide;
             }
             if now.duration_since(self.last_save) >= CHECKPOINT {
+                audio = std::mem::take(&mut v.audio_changed).then(|| v.audio());
                 save = v.checkpoint();
                 self.last_save = now;
             }
@@ -723,6 +745,9 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(s) = save {
             self.state.upsert(s.clone());
             self.saver.save(move |st| st.upsert(s));
+        }
+        if let Some(a) = audio {
+            self.save_audio(a);
         }
         self.deadline = deadline;
         event_loop.set_control_flow(match deadline {
@@ -736,6 +761,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        log::debug!("event loop exiting");
         self.leave_viewer();
         self.saver.finish();
     }

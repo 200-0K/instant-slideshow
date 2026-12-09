@@ -222,6 +222,11 @@ mod tests {
         assert_eq!((d.id, d.want), (7, Want::Fit(100, 100)));
         let Output::Still(s) = d.output else { panic!("expected a still") };
         assert_eq!((s.pixels.width, s.pixels.height, s.full_size), (100, 50, (400, 200)));
+        // The wake follows the result.
+        let until = Instant::now() + Duration::from_secs(5);
+        while wakes.load(Ordering::SeqCst) == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(wakes.load(Ordering::SeqCst) >= 1);
     }
 
@@ -252,18 +257,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bad = dir.path().join("bad.png");
         std::fs::write(&bad, b"not a png").unwrap();
+        // Slow enough to decode that the queue is still full when replaced.
+        let big = dir.path().join("big.png");
+        png(&big, 3000, 3000);
         let (l, _) = loader();
-        // Queue many, then replace with one: far fewer than 50 results come back.
-        let many = (0..50).map(|i| Job { id: i, path: bad.clone(), format: Format::Png, want: Want::Full });
+        let many = (0..50).map(|i| Job { id: i, path: big.clone(), format: Format::Png, want: Want::Full });
         l.request(many);
         l.request([Job { id: 99, path: bad.clone(), format: Format::Png, want: Want::Full }]);
         let mut ids = Vec::new();
-        while let Some(d) = l.wait(Duration::from_millis(500)) {
-            assert!(matches!(d.output, Output::Failed(_)));
+        while let Some(d) = l.wait(Duration::from_secs(5)) {
+            if d.id == 99 {
+                assert!(matches!(d.output, Output::Failed(_)));
+            }
             ids.push(d.id);
+            if ids.contains(&99) && l.wait(Duration::from_millis(300)).is_none() {
+                break;
+            }
         }
         assert!(ids.contains(&99));
-        assert!(ids.len() < 50, "replaced jobs were not run ({} ran)", ids.len());
+        // At most the jobs already started (one per worker) ran besides it.
+        assert!(ids.len() <= 3, "replaced jobs were run: {ids:?}");
     }
 
     #[test]
