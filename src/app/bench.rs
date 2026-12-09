@@ -44,10 +44,6 @@ impl Mode {
 const NAV_STEPS: usize = 7;
 const RAPID_KEYS: usize = 20;
 const MEASURE: Duration = Duration::from_secs(10);
-/// Soak length; `BENCH_SOAK_S` overrides it.
-fn soak() -> Duration {
-    Duration::from_secs(std::env::var("BENCH_SOAK_S").ok().and_then(|s| s.parse().ok()).unwrap_or(60))
-}
 const GIVE_UP: Duration = Duration::from_secs(90);
 
 pub(crate) struct Bench {
@@ -62,8 +58,11 @@ pub(crate) struct Bench {
     /// Start of the measuring window: time, CPU seconds, frames so far.
     window: Option<(Instant, f64, usize)>,
     longest_turn: Duration,
+    turn_began: Instant,
     rss: Vec<f64>,
     next_sample: Option<Instant>,
+    /// Soak length: 60 s, or `BENCH_SOAK_S`.
+    soak: Duration,
 }
 
 impl Bench {
@@ -85,8 +84,10 @@ impl Bench {
             frames: Vec::new(),
             window: None,
             longest_turn: Duration::ZERO,
+            turn_began: started,
             rss: Vec::new(),
             next_sample: None,
+            soak: Duration::from_secs(std::env::var("BENCH_SOAK_S").ok().and_then(|s| s.parse().ok()).unwrap_or(60)),
         }
     }
 
@@ -100,23 +101,36 @@ impl Bench {
         }
     }
 
-    /// How long one turn of the event loop kept the main thread busy.
-    pub fn on_turn(&mut self, busy: Duration) {
+    /// The event loop woke up.
+    pub fn begin_turn(&mut self, now: Instant) {
+        self.turn_began = now;
+    }
+
+    /// The event loop is about to sleep: how long this turn kept the main
+    /// thread busy.
+    pub fn end_turn(&mut self, now: Instant) {
         if !self.keys.is_empty() || self.mode != Mode::Rapid {
-            self.longest_turn = self.longest_turn.max(busy);
+            self.longest_turn = self.longest_turn.max(now - self.turn_began);
         }
+    }
+
+    /// Next, if `gap` has passed since the last one.
+    fn press_every(&mut self, now: Instant, gap: Duration) -> Option<Action> {
+        self.keys.last().is_none_or(|&k| now.duration_since(k) >= gap).then(|| {
+            self.keys.push(now);
+            Action::Next
+        })
     }
 
     /// Input to inject now, and whether the run is over.
     pub fn tick(&mut self, now: Instant) -> (Option<Action>, bool) {
-        if now.duration_since(self.launch) > GIVE_UP + soak() {
+        if now.duration_since(self.launch) > GIVE_UP + self.soak {
             return (None, true);
         }
-        let Some(&(first, _)) = self.shown.first() else { return (None, false) };
+        let (Some(&(first, _)), Some(&(last, _))) = (self.shown.first(), self.shown.last()) else { return (None, false) };
         match self.mode {
             Mode::Startup => (None, true),
             Mode::Nav => {
-                let last = self.shown.last().map_or(first, |s| s.0);
                 if self.shown.len() > NAV_STEPS {
                     (None, true)
                 } else if self.shown.len() == self.keys.len() + 1 && now.duration_since(last) >= Duration::from_millis(300) {
@@ -128,11 +142,7 @@ impl Bench {
             }
             Mode::Rapid => {
                 if self.keys.len() < RAPID_KEYS {
-                    if self.keys.last().is_none_or(|&k| now.duration_since(k) >= Duration::from_millis(50)) {
-                        self.keys.push(now);
-                        return (Some(Action::Next), false);
-                    }
-                    return (None, false);
+                    return (self.press_every(now, Duration::from_millis(50)), false);
                 }
                 (None, self.shown.last().is_some_and(|s| s.1 == Some(RAPID_KEYS)))
             }
@@ -148,26 +158,22 @@ impl Bench {
                     self.rss.push(rss_mb().0);
                     self.next_sample = Some(now + Duration::from_secs(1));
                 }
-                if now.duration_since(first) >= soak() {
+                if now.duration_since(first) >= self.soak {
                     return (None, true);
                 }
-                if self.keys.last().is_none_or(|&k| now.duration_since(k) >= Duration::from_millis(250)) {
-                    self.keys.push(now);
-                    return (Some(Action::Next), false);
-                }
-                (None, false)
+                (self.press_every(now, Duration::from_millis(250)), false)
             }
         }
     }
 
     /// When `tick` next needs to run.
-    pub fn deadline(&self, now: Instant) -> Option<Instant> {
+    pub fn deadline(&self, now: Instant) -> Instant {
         let step = match self.mode {
             Mode::Rapid => 10,
             Mode::Nav | Mode::Soak => 20,
             _ => 500,
         };
-        Some(now + Duration::from_millis(step))
+        now + Duration::from_millis(step)
     }
 
     /// The results, as one line of JSON.
@@ -232,7 +238,7 @@ fn one_decimal(x: f64) -> f64 {
 }
 
 /// Resident memory now and at its peak, in MB (Linux only).
-fn rss_mb() -> (f64, f64) {
+pub fn rss_mb() -> (f64, f64) {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let field = |name: &str| {
         status

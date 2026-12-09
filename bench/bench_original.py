@@ -75,9 +75,10 @@ orig_run = slideshow.InstantSlideshow.run
 def run(self):
     # Drive the main loop ourselves so we can inject input at precise times.
     nav_marks = []
-    end_at = None
     while self.running:
         now_t = time.time()
+        if mode in ('nav', 'rapid') and now_t - T0 > 60:
+            break   # gave up
         if mode == 'startup' and state['first']:
             self.running = False
             break
@@ -88,12 +89,9 @@ def run(self):
                 if len(state['shown']) == len(nav_marks) + 1 and now_t - last_shown > 0.3:
                     pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RIGHT))
                     nav_marks.append(now_t)
-            if len(state['shown']) >= 8 and end_at is None:
-                end_at = now_t
+            if len(state['shown']) >= 8:
                 self.running = False
                 break
-            if now_t - T0 > 60:
-                self.running = False
         if mode == 'rapid' and state['first']:
             if len(nav_marks) < 20 and (not nav_marks or now_t - nav_marks[-1] >= 0.05):
                 pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RIGHT))
@@ -104,8 +102,6 @@ def run(self):
                 out['max_loop_stall_ms'] = round(max(b - a for a, b in zip(flip_times, flip_times[1:])) * 1000, 1)
                 self.running = False
                 break
-            if now_t - T0 > 60:
-                self.running = False
         if mode == 'soak' and state['first']:
             if not state.get('rss') or now_t - state['rss'][-1][0] >= 1.0:
                 state.setdefault('rss', []).append((now_t, rss_mb()))

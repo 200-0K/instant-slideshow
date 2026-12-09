@@ -5,15 +5,6 @@ use std::time::{Duration, Instant};
 
 use instant_slideshow::collection::{Collection, Sort, listfile, scan};
 
-fn rss_mb() -> f64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines().find(|l| l.starts_with("VmRSS")).map(|l| l.split_whitespace().nth(1).unwrap().parse::<f64>().unwrap() / 1024.0)
-        })
-        .unwrap_or(0.0)
-}
-
 fn main() {
     let mut args = std::env::args().skip(1);
     let target = std::path::PathBuf::from(args.next().expect("path"));
@@ -58,7 +49,7 @@ fn main() {
         total.as_secs_f64() * 1e3,
         c.len() as f64 / total.as_secs_f64(),
         max_slice.as_secs_f64() * 1e3,
-        rss_mb(),
+        instant_slideshow::app::bench::rss_mb().0,
         c.stats.unreadable_dirs,
         c.stats.skipped
     );

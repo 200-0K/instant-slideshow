@@ -80,6 +80,18 @@ impl Inbox {
             }
         }
     }
+
+    /// Apply every message until the source has finished, waiting while it
+    /// works (for readers that need the whole source, not the UI).
+    pub fn drain_to_end(&self, mut apply: impl FnMut(Msg)) {
+        while let Ok(msg) = self.rx.recv() {
+            let last = matches!(msg, Msg::Done | Msg::Failed(_));
+            apply(msg);
+            if last {
+                return;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -399,12 +411,8 @@ mod tests {
         let (mut c, root_id) = Collection::for_folder(&root.to_string_lossy(), sort, 7);
         let (feed, inbox) = channel(Arc::new(|| {}));
         let _scan = scan_folder(root, root_id, c.dir_ids(), ScanOptions::new(sort, recursive), feed);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !c.done {
-            assert!(Instant::now() < deadline, "scan did not finish");
-            inbox.drain(Duration::from_millis(5), |m| c.apply(m));
-            thread::sleep(Duration::from_millis(1));
-        }
+        inbox.drain_to_end(|m| c.apply(m));
+        assert!(c.done);
         c
     }
 

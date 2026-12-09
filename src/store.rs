@@ -100,6 +100,14 @@ impl Session {
         self.sort == sort && path_key(&self.source.to_string_lossy()) == path_key(&source.to_string_lossy())
     }
 
+    /// The media categories shown: the filter, or all when it names none.
+    pub fn mask(&self) -> u8 {
+        match self.filter & ALL_CATEGORIES {
+            0 => ALL_CATEGORIES,
+            m => m,
+        }
+    }
+
     /// Forget the position and deal a new random order ("start fresh").
     pub fn restart(&mut self) {
         self.seed = fresh_seed();
@@ -239,6 +247,21 @@ pub struct State {
 impl State {
     pub fn find(&self, source: &Path, sort: Sort) -> Option<&Session> {
         self.recents.iter().find(|s| s.same_as(source, sort))
+    }
+
+    pub fn find_mut(&mut self, source: &Path, sort: Sort) -> Option<&mut Session> {
+        self.recents.iter_mut().find(|s| s.same_as(source, sort))
+    }
+
+    /// The session for `source` in `sort`, or without one, its most recent.
+    pub fn find_any(&self, source: &Path, sort: Option<Sort>) -> Option<&Session> {
+        match sort {
+            Some(sort) => self.find(source, sort),
+            None => {
+                let key = path_key(&source.to_string_lossy());
+                self.recents.iter().find(|s| path_key(&s.source.to_string_lossy()) == key)
+            }
+        }
     }
 
     /// Record a session (new or updated) as the most recent.

@@ -150,36 +150,34 @@ fn apply_cli(cli: &Cli, s: &mut store::Session) {
 }
 
 /// Started from a terminal, a Windows GUI program can still print to it.
-#[cfg(windows)]
 fn attach_console() {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn AttachConsole(process: u32) -> i32;
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(process: u32) -> i32;
+        }
+        const PARENT: u32 = u32::MAX;
+        // Fails harmlessly when there is no console (started from Explorer).
+        unsafe { AttachConsole(PARENT) };
     }
-    const PARENT: u32 = u32::MAX;
-    // Fails harmlessly when there is no console (started from Explorer).
-    unsafe { AttachConsole(PARENT) };
 }
-
-#[cfg(not(windows))]
-fn attach_console() {}
 
 /// glibc raises its mmap threshold each time a large block is freed, after
 /// which decoded images (megabytes each) come from the heap and fragment
 /// it: memory then creeps up over a long slideshow.  A fixed threshold keeps
 /// every image buffer a mapping of its own, returned to the system on free.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn tune_allocator() {
-    unsafe extern "C" {
-        fn mallopt(param: i32, value: i32) -> i32;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        const M_MMAP_THRESHOLD: i32 = -3;
+        // SAFETY: called before any other thread exists.
+        unsafe { mallopt(M_MMAP_THRESHOLD, 1 << 20) };
     }
-    const M_MMAP_THRESHOLD: i32 = -3;
-    // SAFETY: called before any other thread exists.
-    unsafe { mallopt(M_MMAP_THRESHOLD, 1 << 20) };
 }
-
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn tune_allocator() {}
 
 /// Log to stderr in debug builds and when `RUST_LOG` is set.
 fn init_log() {

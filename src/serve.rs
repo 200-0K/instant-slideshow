@@ -15,13 +15,14 @@
 //!   ...) are converted on the way out.  Videos are served with byte ranges
 //!   so the browser can seek.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -33,7 +34,7 @@ use crate::collection::{Collection, Sort};
 use crate::media::anim;
 use crate::media::format::Format;
 use crate::media::still;
-use crate::store::{self, Session, SourceKind, Store};
+use crate::store::{self, Session, Settings, SourceKind, Store};
 
 pub const DEFAULT_PORT: u16 = 8765;
 const COOKIE: &str = "istk";
@@ -44,11 +45,20 @@ const MAX_PLAYLISTS: usize = 8;
 const FOLDER_REFRESH: Duration = Duration::from_secs(300);
 /// Converted pictures are scaled down to fit this (a phone needs no more).
 const CONVERT_BOUND: (u32, u32) = (3840, 3840);
-const PAGE: &str = include_str!("../assets/web_ui.html");
 const FONT: &[u8] = include_bytes!("../fonts/Noto_Sans/NotoSans-Regular.ttf");
 const FONT_URL: &str = "/fonts/NotoSans-Regular.ttf";
-const CONFIG_SLOT: &str = r#"<script id="config" type="application/json">{}</script>"#;
 const FORBIDDEN: &str = "forbidden - open the full URL printed by the server (it contains your token)";
+
+/// The page, with the limits it shares with the desktop filled in.
+static PAGE: LazyLock<String> = LazyLock::new(|| {
+    let slot = r#"<script id="config" type="application/json">{}</script>"#;
+    let config = json!({
+        "default_duration": store::DEFAULT_DURATION,
+        "max_duration": store::MAX_DURATION,
+        "loader_delay_ms": 300,
+    });
+    include_str!("../assets/web_ui.html").replacen(slot, &slot.replace("{}", &config.to_string()), 1)
+});
 
 pub struct Options {
     pub host: String,
@@ -68,13 +78,11 @@ pub fn run(store: Store, opts: Options) -> Result<(), String> {
     };
     let server = Server::http((opts.host.as_str(), opts.port))
         .map_err(|e| format!("Could not listen on {}:{}: {e} (is another copy already serving?)", opts.host, opts.port))?;
+    let host = if opts.host == "0.0.0.0" || opts.host == "::" { lan_address() } else { opts.host.clone() };
     println!("Instant Slideshow - web view");
     println!("Sessions from: {}\n", store.path().display());
     println!("Open on your phone (same network):");
-    let hosts = if opts.host == "0.0.0.0" || opts.host == "::" { lan_addresses() } else { vec![opts.host.clone()] };
-    for h in &hosts {
-        println!("  http://{h}:{}/?k={token}", opts.port);
-    }
+    println!("  http://{host}:{}/?k={token}", opts.port);
     println!("\nToken: {token} ({origin})\nPress Ctrl+C to stop.");
 
     let shared = Arc::new(Shared { store, token, playlists: Mutex::new(VecDeque::new()) });
@@ -101,115 +109,129 @@ pub fn run(store: Store, opts: Options) -> Result<(), String> {
 struct Shared {
     store: Store,
     token: String,
-    /// Built playlists, most recently used last.  Looked up by key, so a
-    /// playlist busy with a slow delete holds up no other.
-    playlists: Mutex<VecDeque<(PlaylistKey, Arc<Mutex<Playlist>>)>>,
+    /// Playlists, most recently used last.  Each sits in a slot of its own,
+    /// so a slow build or delete holds up only requests for that playlist,
+    /// and those wait for its one build instead of each scanning.
+    playlists: Mutex<VecDeque<(PlaylistKey, Slot)>>,
 }
+
+type Slot = Arc<Mutex<Option<Playlist>>>;
 
 /// A failure that maps to one HTTP status.
 struct ApiError(u16, String);
 
-fn err<T>(status: u16, msg: impl Into<String>) -> Result<T, ApiError> {
-    Err(ApiError(status, msg.into()))
+fn api(status: u16, msg: impl Into<String>) -> ApiError {
+    ApiError(status, msg.into())
 }
 
 type Reply = Response<Box<dyn Read + Send>>;
 
 fn handle(shared: &Shared, mut req: Request) {
     let started = Instant::now();
-    let (method, url) = (req.method().clone(), req.url().to_owned());
-    let reply = route(shared, &mut req).unwrap_or_else(|ApiError(status, msg)| {
+    let method = req.method().clone();
+    let url = req.url().to_owned();
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    let reply = route(shared, &mut req, path, &Args::from_query(query)).unwrap_or_else(|ApiError(status, msg)| {
         if status >= 500 {
-            log::warn!("{method} {}: {msg}", url.split('?').next().unwrap_or(""));
+            log::warn!("{method} {path}: {msg}");
         }
         json_reply(status, &json!({ "error": msg }))
     });
-    log::debug!(
-        "{method} {} -> {} in {:.1} ms",
-        url.split('?').next().unwrap_or(""),
-        reply.status_code().0,
-        started.elapsed().as_secs_f64() * 1e3
-    );
+    log::debug!("{method} {path} -> {} in {:.1} ms", reply.status_code().0, started.elapsed().as_secs_f64() * 1e3);
     let _ =
         req.respond(reply.with_header(header("X-Content-Type-Options", "nosniff")).with_header(header("Referrer-Policy", "no-referrer")));
 }
 
-fn route(shared: &Shared, req: &mut Request) -> Result<Reply, ApiError> {
-    let url = req.url().to_owned();
-    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-    let params = Params(query.to_owned());
+fn route(shared: &Shared, req: &mut Request, path: &str, query: &Args) -> Result<Reply, ApiError> {
     match (req.method(), path) {
-        (Method::Get, "/") => Ok(page(shared, &params)),
-        (Method::Get, FONT_URL) => {
-            Ok(bytes_reply(200, FONT.to_vec(), "font/ttf").with_header(header("Cache-Control", "public, max-age=604800")))
-        }
+        (Method::Get, "/") => Ok(page(shared, query)),
+        (Method::Get, FONT_URL) => Ok(static_reply(FONT, "font/ttf").with_header(header("Cache-Control", "public, max-age=604800"))),
         (Method::Get, p) if p.starts_with("/api/") => {
-            authorize(shared, req, &params)?;
+            authorize(shared, req, query)?;
             match p {
                 "/api/recents" => recents(shared),
-                "/api/playlist" => playlist_info(shared, &params),
-                "/api/item" => item(shared, &params),
-                "/api/image" => media(shared, req, &params),
-                _ => err(404, "not found"),
+                "/api/playlist" => playlist_info(shared, query),
+                "/api/item" => item(shared, query),
+                "/api/image" => media(shared, req, query),
+                _ => Err(api(404, "not found")),
             }
         }
         (Method::Post, p) => {
             let body = read_body(req)?;
-            authorize(shared, req, &params)?;
+            authorize(shared, req, query)?;
             match p {
                 "/api/delete" => delete(shared, &body),
                 "/api/session" => save_position(shared, &body),
-                "/api/restart" => edit_session(shared, &body, Session::restart),
-                "/api/remove" => {
-                    let (source, sort) = session_key(shared, &body)?;
-                    shared.store.edit(|st| st.remove(&source, sort));
+                "/api/restart" | "/api/remove" => {
+                    let (s, _) = session(shared, &body)?;
+                    let restart = p == "/api/restart";
+                    shared.store.edit(|st| {
+                        if restart {
+                            st.find_mut(&s.source, s.sort).map(Session::restart);
+                        } else {
+                            st.remove(&s.source, s.sort);
+                        }
+                    });
                     Ok(json_reply(200, &json!({ "ok": true })))
                 }
-                _ => err(404, "not found"),
+                _ => Err(api(404, "not found")),
             }
         }
-        _ => err(404, "not found"),
+        _ => Err(api(404, "not found")),
     }
 }
 
-// --- Pages and auth ----------------------------------------------------------
+/// A request's arguments: the query string's for GET, the JSON body's for
+/// POST.
+struct Args(serde_json::Map<String, Value>);
+
+impl Args {
+    fn from_query(query: &str) -> Args {
+        Args(form_urlencoded::parse(query.as_bytes()).map(|(k, v)| (k.into_owned(), Value::String(v.into_owned()))).collect())
+    }
+
+    fn str(&self, name: &str) -> Option<&str> {
+        self.0.get(name)?.as_str()
+    }
+
+    /// The slide position `i`, a number in a body or text in a query.
+    fn index(&self) -> Result<usize, ApiError> {
+        let i = match self.0.get("i") {
+            Some(Value::Number(n)) => n.as_u64(),
+            Some(Value::String(s)) => s.parse().ok(),
+            _ => None,
+        };
+        i.and_then(|i| usize::try_from(i).ok()).ok_or_else(|| api(400, "missing or invalid \"i\""))
+    }
+}
+
+// --- Page and auth -------------------------------------------------------------
 
 /// The page itself is public: it holds no data, and a visitor without the
 /// token sees a friendly message instead of raw JSON.
-fn page(shared: &Shared, params: &Params) -> Reply {
-    let config = json!({
-        "default_duration": store::DEFAULT_DURATION,
-        "max_duration": store::MAX_DURATION,
-        "loader_delay_ms": 300,
-    });
-    let body = PAGE.replacen(CONFIG_SLOT, &CONFIG_SLOT.replace("{}", &config.to_string()), 1);
-    let mut r = bytes_reply(200, body.into_bytes(), "text/html; charset=utf-8")
-        .with_header(header("Cache-Control", "no-store"))
-        .with_header(header(
+fn page(shared: &Shared, query: &Args) -> Reply {
+    let mut r =
+        static_reply(PAGE.as_bytes(), "text/html; charset=utf-8").with_header(header("Cache-Control", "no-store")).with_header(header(
             "Content-Security-Policy",
             "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; font-src 'self'; \
              script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
         ));
-    if params.get("k").is_some_and(|k| same_token(&k, &shared.token)) {
+    if query.str("k").is_some_and(|k| same_token(k, &shared.token)) {
         r = r.with_header(header("Set-Cookie", &format!("{COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000", shared.token)));
     }
     r
 }
 
-fn authorize(shared: &Shared, req: &Request, params: &Params) -> Result<(), ApiError> {
-    let mut candidates: Vec<String> = params.get("k").into_iter().collect();
+fn authorize(shared: &Shared, req: &Request, query: &Args) -> Result<(), ApiError> {
+    let mut candidates: Vec<&str> = query.str("k").into_iter().collect();
     for h in req.headers() {
         if h.field.equiv("X-Auth-Token") {
-            candidates.push(h.value.as_str().to_owned());
+            candidates.push(h.value.as_str());
         } else if h.field.equiv("Cookie") {
-            for part in h.value.as_str().split(';') {
-                if let Some((COOKIE, v)) = part.trim().split_once('=') {
-                    candidates.push(v.to_owned());
-                }
-            }
+            candidates.extend(h.value.as_str().split(';').filter_map(|part| part.trim().strip_prefix(COOKIE)?.strip_prefix('=')));
         }
     }
-    if candidates.iter().any(|c| same_token(c, &shared.token)) { Ok(()) } else { err(403, FORBIDDEN) }
+    if candidates.iter().any(|c| same_token(c, &shared.token)) { Ok(()) } else { Err(api(403, FORBIDDEN)) }
 }
 
 /// Constant-time comparison, so response timing reveals nothing.
@@ -255,13 +277,13 @@ fn write_private(file: &Path, token: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The addresses other devices can reach this one on (best effort).
-fn lan_addresses() -> Vec<String> {
+/// The address other devices can reach this one on (best effort).
+fn lan_address() -> String {
     // Connecting a UDP socket sends nothing; it picks the outgoing interface.
     let ip = UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("8.8.8.8:80").and_then(|()| s.local_addr())).map(|a| a.ip());
     match ip {
-        Ok(ip @ IpAddr::V4(v4)) if !v4.is_loopback() => vec![ip.to_string()],
-        _ => vec!["<this-computer's-address>".into()],
+        Ok(ip @ IpAddr::V4(v4)) if !v4.is_loopback() => ip.to_string(),
+        _ => "<this-computer's-address>".into(),
     }
 }
 
@@ -277,56 +299,54 @@ fn decode_id(id: &str) -> Result<PathBuf, ApiError> {
         .ok()
         .and_then(|b| String::from_utf8(b).ok())
         .map(PathBuf::from)
-        .ok_or(ApiError(400, "invalid slideshow id".into()))
+        .ok_or_else(|| api(400, "invalid slideshow id"))
 }
 
-/// The session a request names by `id` and `sort`.
-fn find_session(shared: &Shared, id: Option<&str>, sort: Option<&str>) -> Result<Session, ApiError> {
-    let source = decode_id(id.filter(|s| !s.is_empty()).ok_or(ApiError(400, "missing \"id\"".into()))?)?;
+/// The session a request names by `id` and `sort`, and the settings.
+fn session(shared: &Shared, args: &Args) -> Result<(Session, Settings), ApiError> {
+    let id = args.str("id").filter(|s| !s.is_empty()).ok_or_else(|| api(400, "missing \"id\""))?;
+    let source = decode_id(id)?;
     let state = shared.store.load();
-    let sort = sort.and_then(Sort::parse);
-    let key = crate::collection::path_key(&source.to_string_lossy());
-    state
-        .recents
-        .iter()
-        .filter(|s| crate::collection::path_key(&s.source.to_string_lossy()) == key)
-        .find(|s| sort.is_none_or(|x| s.sort == x))
-        .cloned()
-        .ok_or(ApiError(404, "this slideshow is no longer in the recent list".into()))
-}
-
-fn session_key(shared: &Shared, body: &Value) -> Result<(PathBuf, Sort), ApiError> {
-    let s = find_session(shared, body["id"].as_str(), body["sort"].as_str())?;
-    Ok((s.source, s.sort))
+    let s = state.find_any(&source, args.str("sort").and_then(Sort::parse)).cloned();
+    Ok((s.ok_or_else(|| api(404, "this slideshow is no longer in the recent list"))?, state.settings))
 }
 
 /// What makes two sessions play the same slides in the same order.
 type PlaylistKey = (String, SourceKind, Sort, u64, bool, u8);
 
 fn playlist_key(s: &Session) -> PlaylistKey {
-    (crate::collection::path_key(&s.source.to_string_lossy()), s.kind, s.sort, s.seed, s.recursive, s.filter)
+    (crate::collection::path_key(&s.source.to_string_lossy()), s.kind, s.sort, s.seed, s.recursive, s.mask())
 }
 
 /// One session's slides in the desktop's order, shared by every request.
 struct Playlist {
     source: PathBuf,
     kind: SourceKind,
-    sort: Sort,
-    seed: u64,
     mask: u8,
     coll: Collection,
     /// The session's saved file when the playlist was built.
     start: Option<u32>,
     /// Stamp of the list file when read (lists), or when scanned (folders).
-    stamp: Option<std::time::SystemTime>,
+    stamp: Option<SystemTime>,
     built: Instant,
+    /// Unique to this build: with `deletes`, the playlist's version.
     generation: u64,
     deletes: u32,
+    /// Animations' loop lengths, read once.
+    holds: HashMap<u32, u64>,
+}
+
+/// One position of a playlist, looked up.
+struct Slide {
+    id: u32,
+    path: PathBuf,
+    format: Format,
+    generation: u64,
 }
 
 impl Playlist {
     fn version(&self) -> String {
-        format!("{:?}-{:x}-{}-{}", self.sort, self.seed, self.generation, self.deletes).to_lowercase()
+        format!("{}-{}", self.generation, self.deletes)
     }
 
     fn stale(&self) -> bool {
@@ -341,11 +361,12 @@ impl Playlist {
     }
 
     /// The file at position `i`, checked against the client's version.
-    fn at(&self, i: usize, version: Option<&str>) -> Result<u32, ApiError> {
+    fn at(&self, i: usize, version: Option<&str>) -> Result<Slide, ApiError> {
         if version.is_some_and(|v| v != self.version()) {
-            return err(409, "the slideshow changed since it was loaded; reload it and try again");
+            return Err(api(409, "the slideshow changed since it was loaded; reload it and try again"));
         }
-        self.coll.at_rank(i, self.mask).ok_or(ApiError(404, "position out of range".into()))
+        let id = self.coll.at_rank(i, self.mask).ok_or_else(|| api(404, "position out of range"))?;
+        Ok(Slide { id, path: self.coll.path(id), format: self.coll.format(id), generation: self.generation })
     }
 
     /// Where the session resumes: its saved file if still there, else its
@@ -353,9 +374,15 @@ impl Playlist {
     fn resume(&self, s: &Session) -> usize {
         let total = self.total();
         let hint = s.last_index.unwrap_or(0).min(total.saturating_sub(1));
-        let Some(want) = &s.last_path else { return hint };
+        let Some(want) = s.last_path.as_ref().filter(|p| p.is_file()) else { return hint };
         let key = crate::collection::path_key(&want.to_string_lossy());
-        let is_want = |id: u32| crate::collection::path_key(&self.coll.path(id).to_string_lossy()) == key;
+        let name = crate::collection::path_key(&want.file_name().unwrap_or_default().to_string_lossy());
+        // The name first: it needs no allocation (outside Windows).
+        let is_want = |id: u32| {
+            let n = self.coll.name(id);
+            (if cfg!(windows) { n.to_lowercase() == name } else { n == name })
+                && crate::collection::path_key(&self.coll.path(id).to_string_lossy()) == key
+        };
         // Usually the saved position still holds the file, or the file is
         // the one registered when the playlist was built; searching every
         // position is the rare fallback.
@@ -369,78 +396,68 @@ impl Playlist {
     }
 }
 
-fn modified(path: &Path) -> Option<std::time::SystemTime> {
+fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// Read a session's source to the end into a collection.
-fn build(s: &Session, settings: &store::Settings) -> Result<Playlist, ApiError> {
-    let ready = Arc::new((Mutex::new(false), Condvar::new()));
-    let signal = ready.clone();
-    let wake: crate::media::loader::Wake = Arc::new(move || {
-        *signal.0.lock().unwrap() = true;
-        signal.1.notify_one();
-    });
-    let stamp = modified(&s.source);
-    if stamp.is_none() {
-        return err(404, format!("{} is gone", s.source.display()));
-    }
-    let mut src = crate::app::source::open(s, settings, wake);
+fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
+    static GENERATION: AtomicU64 = AtomicU64::new(1);
+    let stamp = modified(&s.source).ok_or_else(|| api(404, format!("{} is gone", s.source.display())))?;
+    let mut src = crate::app::source::open(s, settings, Arc::new(|| {}));
     let coll = &mut src.coll;
-    while !coll.done {
-        src.inbox.drain(Duration::from_millis(50), |m| coll.apply(m));
-        if !coll.done {
-            let mut woken = ready.0.lock().unwrap();
-            if !*woken {
-                woken = ready.1.wait_timeout(woken, Duration::from_millis(50)).unwrap().0;
-            }
-            *woken = false;
-        }
-    }
-    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    src.inbox.drain_to_end(|m| coll.apply(m));
     Ok(Playlist {
         source: s.source.clone(),
         kind: s.kind,
-        sort: s.sort,
-        seed: s.seed,
-        mask: s.filter,
+        mask: s.mask(),
         start: src.start,
         coll: src.coll,
-        stamp,
+        stamp: Some(stamp),
         built: Instant::now(),
-        generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        generation: GENERATION.fetch_add(1, Ordering::Relaxed),
         deletes: 0,
+        holds: HashMap::new(),
     })
 }
 
-/// The session's playlist, built (or rebuilt, when `refresh` and its
-/// source changed) as needed.
-fn playlist(shared: &Shared, s: &Session, refresh: bool) -> Result<Arc<Mutex<Playlist>>, ApiError> {
+/// Run `f` on the session's playlist, built first if need be (or rebuilt,
+/// when `refresh` and its source changed).
+fn with_playlist<T>(
+    shared: &Shared,
+    s: &Session,
+    settings: &Settings,
+    refresh: bool,
+    f: impl FnOnce(&mut Playlist) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
     let key = playlist_key(s);
-    let cached = {
+    let slot = {
         let mut cache = shared.playlists.lock().unwrap();
-        cache.iter().position(|(k, _)| *k == key).map(|pos| {
-            let entry = cache.remove(pos).expect("found above");
-            let p = entry.1.clone();
-            cache.push_back(entry);
-            p
-        })
+        let entry = match cache.iter().position(|(k, _)| *k == key) {
+            Some(pos) => cache.remove(pos).expect("found above"),
+            None => (key, Slot::default()),
+        };
+        let slot = entry.1.clone();
+        cache.push_back(entry);
+        if cache.len() > MAX_PLAYLISTS {
+            cache.pop_front();
+        }
+        slot
     };
-    if let Some(p) = cached
-        && !(refresh && p.lock().unwrap().stale())
-    {
-        return Ok(p);
+    let mut p = slot.lock().unwrap();
+    if p.as_ref().is_none_or(|p| refresh && p.stale()) {
+        *p = None;
+        *p = Some(build(s, settings)?);
     }
-    // Built outside the cache lock: a big folder takes a while.
-    let settings = shared.store.load().settings;
-    let p = Arc::new(Mutex::new(build(s, &settings)?));
-    let mut cache = shared.playlists.lock().unwrap();
-    cache.retain(|(k, _)| *k != key);
-    while cache.len() >= MAX_PLAYLISTS {
-        cache.pop_front();
-    }
-    cache.push_back((key, p.clone()));
-    Ok(p)
+    f(p.as_mut().expect("built above"))
+}
+
+/// Slide `i` of the session the request names.
+fn slide(shared: &Shared, args: &Args, version: Option<&str>) -> Result<(Session, Settings, Slide), ApiError> {
+    let (s, settings) = session(shared, args)?;
+    let i = args.index()?;
+    let slide = with_playlist(shared, &s, &settings, false, |p| p.at(i, version))?;
+    Ok((s, settings, slide))
 }
 
 // --- API -----------------------------------------------------------------------
@@ -460,7 +477,7 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
             json!({
                 "id": encode_id(&s.source),
                 "name": s.name(),
-                "sort": format!("{:?}", s.sort).to_lowercase(),
+                "sort": s.sort,
                 "meta": s.summary(),
                 "details": details,
                 "exists": exists,
@@ -470,52 +487,46 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
     Ok(json_reply(200, &json!({ "items": items })))
 }
 
-fn playlist_info(shared: &Shared, params: &Params) -> Result<Reply, ApiError> {
-    let s = find_session(shared, params.get("id").as_deref(), params.get("sort").as_deref())?;
-    let p = playlist(shared, &s, true)?;
-    let p = p.lock().unwrap();
+fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
+    let (s, settings) = session(shared, args)?;
+    let (total, index, version) = with_playlist(shared, &s, &settings, true, |p| Ok((p.total(), p.resume(&s), p.version())))?;
     Ok(json_reply(
         200,
         &json!({
             "id": encode_id(&s.source),
             "name": s.name(),
             "path": s.source.to_string_lossy(),
-            "sort": format!("{:?}", s.sort).to_lowercase(),
+            "sort": s.sort,
             "seed": s.seed,
-            "total": p.total(),
-            "index": p.resume(&s),
-            "version": p.version(),
+            "total": total,
+            "index": index,
+            "version": version,
             "duration": s.duration,
             "meta": s.summary(),
         }),
     ))
 }
 
-fn position(params: &Params) -> Result<usize, ApiError> {
-    params.get("i").and_then(|i| i.parse().ok()).ok_or(ApiError(400, "missing or invalid \"i\"".into()))
-}
-
-fn item(shared: &Shared, params: &Params) -> Result<Reply, ApiError> {
-    let s = find_session(shared, params.get("id").as_deref(), params.get("sort").as_deref())?;
-    let i = position(params)?;
-    let (path, format) = {
-        let p = playlist(shared, &s, false)?;
-        let p = p.lock().unwrap();
-        let id = p.at(i, params.get("v").as_deref())?;
-        (p.coll.path(id), p.coll.format(id))
-    };
+fn item(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
+    let (s, settings, sl) = slide(shared, args, args.str("v"))?;
     // An animation holds its slide for one full loop (the client shows the
-    // slide for whichever is longer, this or the slide time).
-    let hold = matches!(format, Format::Gif | Format::Webp | Format::Png).then(|| anim::loop_ms(&path, format)).flatten();
+    // slide for whichever is longer, this or the slide time).  Read once,
+    // outside the playlist's lock: a GIF is read to its end.
+    let cached = with_playlist(shared, &s, &settings, false, |p| Ok(p.holds.get(&sl.id).copied()))?;
+    let hold = cached.unwrap_or_else(|| {
+        let ms = anim::loop_ms(&sl.path, sl.format).unwrap_or(0);
+        let _ = with_playlist(shared, &s, &settings, false, |p| Ok(p.holds.insert(sl.id, ms)));
+        ms
+    });
     Ok(json_reply(
         200,
         &json!({
-            "i": i,
-            "name": path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
-            "path": path.to_string_lossy(),
-            "exists": path.is_file(),
-            "hold_ms": hold.unwrap_or(0),
-            "kind": if format.is_video() { "video" } else { "image" },
+            "i": args.index()?,
+            "name": sl.path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
+            "path": sl.path.to_string_lossy(),
+            "exists": sl.path.is_file(),
+            "hold_ms": hold,
+            "kind": if sl.format.is_video() { "video" } else { "image" },
         }),
     ))
 }
@@ -541,19 +552,14 @@ fn native_type(path: &Path, format: Format) -> Option<&'static str> {
     })
 }
 
-fn media(shared: &Shared, req: &Request, params: &Params) -> Result<Reply, ApiError> {
-    let s = find_session(shared, params.get("id").as_deref(), params.get("sort").as_deref())?;
-    let i = position(params)?;
-    let (path, format) = {
-        let p = playlist(shared, &s, false)?;
-        let p = p.lock().unwrap();
-        let id = p.at(i, None)?;
-        (p.coll.path(id), p.coll.format(id))
-    };
-    let name = || path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let meta = std::fs::metadata(&path).map_err(|_| ApiError(404, format!("file not found: {}", name())))?;
+fn media(shared: &Shared, req: &Request, args: &Args) -> Result<Reply, ApiError> {
+    let (_, _, Slide { path, format, .. }) = slide(shared, args, None)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut file = File::open(&path).map_err(|_| api(404, format!("file not found: {name}")))?;
+    let meta = file.metadata().map_err(|e| api(500, e.to_string()))?;
+    let len = meta.len();
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-    let etag = format!("\"{mtime:x}-{:x}\"", meta.len());
+    let etag = format!("\"{mtime:x}-{len:x}\"");
     // No max-age: after a delete a position names another file, so the
     // browser must revalidate (cheaply, with the ETag) every time.
     let cache = [
@@ -562,32 +568,18 @@ fn media(shared: &Shared, req: &Request, params: &Params) -> Result<Reply, ApiEr
         header("Content-Security-Policy", "default-src 'none'; sandbox"),
     ];
     if request_header(req, "If-None-Match").as_deref() == Some(etag.as_str()) {
-        return Ok(with_headers(
-            Response::new(StatusCode(304), vec![], Box::new(std::io::empty()) as Box<dyn Read + Send>, Some(0), None),
-            cache,
-        ));
+        return Ok(with_headers(empty_reply(304), cache));
     }
     let Some(ctype) = native_type(&path, format) else {
-        let body = convert(&path, format).map_err(|e| ApiError(500, format!("could not convert {}: {e}", name())))?;
-        return Ok(with_headers(bytes_reply(200, body.0, body.1), cache));
+        let (body, ctype) = convert(&path, format).map_err(|e| api(500, format!("could not convert {name}: {e}")))?;
+        return Ok(with_headers(bytes_reply(200, body, ctype), cache));
     };
-    let mut file = File::open(&path).map_err(|_| ApiError(404, format!("file not found: {}", name())))?;
-    let len = meta.len();
-    let range = request_header(req, "Range").and_then(|r| byte_range(&r, len));
-    let (status, start, count) = match range {
-        Some(Err(())) => {
-            return Ok(Response::new(
-                StatusCode(416),
-                vec![header("Content-Range", &format!("bytes */{len}"))],
-                Box::new(std::io::empty()) as Box<dyn Read + Send>,
-                Some(0),
-                None,
-            ));
-        }
+    let (status, start, count) = match request_header(req, "Range").and_then(|r| byte_range(&r, len)) {
+        Some(Err(())) => return Ok(empty_reply(416).with_header(header("Content-Range", &format!("bytes */{len}")))),
         Some(Ok((a, b))) => (206, a, b - a + 1),
         None => (200, 0, len),
     };
-    file.seek(SeekFrom::Start(start)).map_err(|e| ApiError(500, e.to_string()))?;
+    file.seek(SeekFrom::Start(start)).map_err(|e| api(500, e.to_string()))?;
     let mut r = Response::new(
         StatusCode(status),
         vec![header("Content-Type", ctype), header("Accept-Ranges", "bytes")],
@@ -644,50 +636,49 @@ fn convert(path: &Path, format: Format) -> Result<(Vec<u8>, &'static str), Strin
     Ok((out.into_inner(), ctype))
 }
 
-fn delete(shared: &Shared, body: &Value) -> Result<Reply, ApiError> {
-    let s = find_session(shared, body["id"].as_str(), body["sort"].as_str())?;
-    let i = body["i"].as_u64().ok_or(ApiError(400, "missing or invalid \"i\"".into()))? as usize;
-    let p = playlist(shared, &s, false)?;
-    let mut p = p.lock().unwrap();
+fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // The version is required: a missing one never matches, so a delete
     // cannot land on whatever file the position names by now.
-    let id = p.at(i, Some(body["v"].as_str().unwrap_or("")))?;
-    let path = p.coll.path(id);
-    trash::delete(&path).map_err(|e| ApiError(500, format!("could not delete {}: {e}", path.display())))?;
-    log::info!("moved to the trash: {}", path.display());
-    p.coll.remove(id);
-    p.deletes += 1;
-    let total = p.total();
-    Ok(json_reply(
-        200,
-        &json!({
-            "ok": true,
-            "total": total,
-            "index": if i < total { i } else { 0 },
-            "version": p.version(),
-            "path": path.to_string_lossy(),
-        }),
-    ))
+    let (s, settings, sl) = slide(shared, args, Some(args.str("v").unwrap_or("")))?;
+    // Trashed outside the playlist's lock: the Recycle Bin can be slow.
+    trash::delete(&sl.path).map_err(|e| api(500, format!("could not delete {}: {e}", sl.path.display())))?;
+    log::info!("moved to the trash: {}", sl.path.display());
+    let i = args.index()?;
+    with_playlist(shared, &s, &settings, false, |p| {
+        // A playlist rebuilt meanwhile no longer lists the file.
+        if p.generation == sl.generation && p.coll.remove(sl.id) {
+            p.deletes += 1;
+        }
+        let total = p.total();
+        Ok(json_reply(
+            200,
+            &json!({
+                "ok": true,
+                "total": total,
+                "index": if i < total { i } else { 0 },
+                "version": p.version(),
+                "path": sl.path.to_string_lossy(),
+            }),
+        ))
+    })
 }
 
 /// Checkpoint the web viewer's position (and duration) into the session.
-fn save_position(shared: &Shared, body: &Value) -> Result<Reply, ApiError> {
-    let s = find_session(shared, body["id"].as_str(), body["sort"].as_str())?;
-    let i = body["i"].as_u64().ok_or(ApiError(400, "missing or invalid \"i\"".into()))? as usize;
-    let (path, i, total) = {
-        let p = playlist(shared, &s, false)?;
-        let p = p.lock().unwrap();
+fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
+    let (s, settings) = session(shared, args)?;
+    let i = args.index()?;
+    let (path, i, total) = with_playlist(shared, &s, &settings, false, |p| {
         let total = p.total();
         if total == 0 {
-            return err(404, "the slideshow is empty");
+            return Err(api(404, "the slideshow is empty"));
         }
         let i = i.min(total - 1);
-        (p.coll.path(p.at(i, None)?), i, total)
-    };
-    let duration = body["duration"].as_f64();
+        Ok((p.at(i, None)?.path, i, total))
+    })?;
+    let duration = args.0.get("duration").and_then(Value::as_f64);
     let mut found = false;
     shared.store.edit(|st| {
-        if let Some(x) = st.recents.iter_mut().find(|x| x.same_as(&s.source, s.sort)) {
+        if let Some(x) = st.find_mut(&s.source, s.sort) {
             x.last_path = Some(path);
             x.last_index = Some(i);
             x.total = Some(total);
@@ -701,60 +692,22 @@ fn save_position(shared: &Shared, body: &Value) -> Result<Reply, ApiError> {
     Ok(json_reply(200, &json!({ "ok": found, "index": i, "total": total })))
 }
 
-fn edit_session(shared: &Shared, body: &Value, change: fn(&mut Session)) -> Result<Reply, ApiError> {
-    let (source, sort) = session_key(shared, body)?;
-    shared.store.edit(|st| {
-        if let Some(x) = st.recents.iter_mut().find(|x| x.same_as(&source, sort)) {
-            change(x);
-        }
-    });
-    Ok(json_reply(200, &json!({ "ok": true })))
-}
-
 // --- HTTP helpers ----------------------------------------------------------------
 
-struct Params(String);
-
-impl Params {
-    /// A query parameter, percent-decoded.
-    fn get(&self, name: &str) -> Option<String> {
-        self.0.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| percent_decode(v))
-    }
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'+' => out.push(b' '),
-            b'%' if i + 2 < b.len()
-                && let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) =>
-            {
-                out.push(v);
-                i += 2;
-            }
-            c => out.push(c),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn read_body(req: &mut Request) -> Result<Value, ApiError> {
+fn read_body(req: &mut Request) -> Result<Args, ApiError> {
+    let too_big = || api(400, "expected a JSON body under 1 MB");
     if req.body_length().is_some_and(|n| n > MAX_BODY) {
-        return err(400, "expected a JSON body under 1 MB");
+        return Err(too_big());
     }
     let mut raw = Vec::new();
-    req.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut raw).map_err(|e| ApiError(400, e.to_string()))?;
+    req.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut raw).map_err(|e| api(400, e.to_string()))?;
     if raw.len() > MAX_BODY {
-        return err(400, "expected a JSON body under 1 MB");
+        return Err(too_big());
     }
     match serde_json::from_slice::<Value>(&raw) {
-        Ok(v @ Value::Object(_)) => Ok(v),
-        Ok(_) => err(400, "expected a JSON object"),
-        Err(_) => err(400, "invalid JSON body"),
+        Ok(Value::Object(map)) => Ok(Args(map)),
+        Ok(_) => Err(api(400, "expected a JSON object")),
+        Err(_) => Err(api(400, "invalid JSON body")),
     }
 }
 
@@ -773,15 +726,22 @@ fn with_headers(mut r: Reply, headers: impl IntoIterator<Item = Header>) -> Repl
     r
 }
 
+fn reply(status: u16, body: impl Read + Send + 'static, len: usize, ctype: Option<&str>) -> Reply {
+    let headers = ctype.map(|c| header("Content-Type", c)).into_iter().collect();
+    Response::new(StatusCode(status), headers, Box::new(body) as Box<dyn Read + Send>, Some(len), None)
+}
+
+fn empty_reply(status: u16) -> Reply {
+    reply(status, std::io::empty(), 0, None)
+}
+
+fn static_reply(body: &'static [u8], ctype: &str) -> Reply {
+    reply(200, body, body.len(), Some(ctype))
+}
+
 fn bytes_reply(status: u16, body: Vec<u8>, ctype: &str) -> Reply {
     let len = body.len();
-    Response::new(
-        StatusCode(status),
-        vec![header("Content-Type", ctype)],
-        Box::new(Cursor::new(body)) as Box<dyn Read + Send>,
-        Some(len),
-        None,
-    )
+    reply(status, Cursor::new(body), len, Some(ctype))
 }
 
 fn json_reply(status: u16, v: &Value) -> Reply {
@@ -813,6 +773,8 @@ mod tests {
         let p = Path::new("/photos/été 2024");
         assert_eq!(decode_id(&encode_id(p)).ok(), Some(p.to_path_buf()));
         assert!(decode_id("%%%").is_err());
-        assert_eq!(percent_decode("a%20b+c%2"), "a b c%2");
+        let q = Args::from_query("id=a%20b+c&i=7");
+        assert_eq!(q.str("id"), Some("a b c"));
+        assert_eq!(q.index().ok(), Some(7));
     }
 }

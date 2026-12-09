@@ -170,7 +170,7 @@ fn run(job: &Job, shared: &Shared) -> Output {
         Want::Fit(w, h) => Some((w.max(1), h.max(1))),
         Want::Full => None,
     };
-    if matches!(job.format, Format::Gif | Format::Webp | Format::Png) && anim::is_animated(&job.path, job.format) {
+    if anim::is_animated(&job.path, job.format) {
         // Animations are always fitted: a zoomed animation is scaled by the GPU.
         let fit = bound.unwrap_or((u32::MAX, u32::MAX));
         return Output::Anim(anim::start(&job.path, job.format, fit, shared.anim_budget, Some(shared.wake.clone())));

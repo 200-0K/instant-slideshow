@@ -125,7 +125,7 @@ impl Viewer {
     pub fn new(mut session: Session, settings: &Settings, wake: Wake, bound: (u32, u32)) -> Viewer {
         let src = source::open(&session, settings, wake.clone());
         let resume_rank = if src.start.is_none() && session.last_path.is_some() { session.last_index } else { None };
-        let mask = if session.filter & ALL_CATEGORIES == 0 { ALL_CATEGORIES } else { session.filter & ALL_CATEGORIES };
+        let mask = session.mask();
         session.filter = mask;
         let now = Instant::now();
         Viewer {

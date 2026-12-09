@@ -514,6 +514,7 @@
     id: null, sort: null, total: 0, index: 0, version: '',
     durationMs: 30000, paused: false, elapsed: 0, lastTick: 0,
     ready: false,       // the slide at index is on screen (or known to be broken)
+    played: false,      // its video has played through once (pictures: at once)
     pressing: false,    // a header button is held: freeze, like the desktop
     durationDirty: false,   // changed here, so saves carry it (see flushSession)
     items: new Map(),   // index -> {name, path, hold_ms, kind}
@@ -657,6 +658,7 @@
       if (!video) stopVideo();
       state.ready = true;
       state.elapsed = 0;
+      state.played = !video;     // a video has yet to play through once
       return true;
     };
     fetchItem(i).then((item) => {
@@ -670,16 +672,16 @@
     });
   }
 
-  // A video plays to its end, then again until the slide time is up (the
-  // desktop's rule); it starts with sound when the browser allows it.
+  // A video loops; the timer ends the slide (see tick).  It starts with
+  // sound when the browser allows it.
   function loadVideo(url, settle) {
     const v = els.slideVid;
     v.onloadeddata = () => { if (settle(true, true)) playVideo(); };
     v.onerror = () => settle(false, false);
     v.onended = () => {
-      if (v.hidden) return;
-      if (state.elapsed >= state.durationMs && !state.paused) show(state.index + 1);
-      else { v.currentTime = 0; playVideo(); }
+      state.played = true;
+      v.currentTime = 0;
+      playVideo();
     };
     v.src = url;
     v.load();
@@ -707,9 +709,20 @@
     els.capPaused.textContent = state.paused ? ' [PAUSED]' : '';
   }
 
-  // Slide i's details (null if they could not be had).
-  async function fetchItem(i) {
-    if (state.items.has(i)) return state.items.get(i);
+  // Slide i's details (null if they could not be had).  Callers asking at
+  // once (showing a slide while it is still being preloaded) share one
+  // request.
+  const itemRequests = new Map();
+  function fetchItem(i) {
+    if (state.items.has(i)) return Promise.resolve(state.items.get(i));
+    const key = state.id + '|' + state.version + '|' + i;
+    if (!itemRequests.has(key)) {
+      itemRequests.set(key, requestItem(i).finally(() => itemRequests.delete(key)));
+    }
+    return itemRequests.get(key);
+  }
+
+  async function requestItem(i) {
     // The answer describes index i of *this* list and version.  If a delete
     // or another list replaced that mapping while the request was in flight,
     // caching it would label a slide with a neighbour's (or a trashed) name.
@@ -738,12 +751,11 @@
     state.lastTick = now;
     if (!state.paused && state.ready && !state.pressing && els.busy.hidden) {
       state.elapsed += dt;
-      // Full-loop playback: an animation longer than the slide duration
-      // keeps the slide until it has played once; a video moves on when it
-      // ends (see loadVideo).
+      // The desktop's rule: the slide ends when its time is up, but not
+      // before its animation or video has played through once.
       const item = state.items.get(state.index);
-      const limit = Math.max(state.durationMs, item ? item.hold_ms : 0);
-      if (state.elapsed >= limit && els.slideVid.hidden) show(state.index + 1);
+      const played = state.played && state.elapsed >= (item ? item.hold_ms : 0);
+      if (played && state.elapsed >= state.durationMs) show(state.index + 1);
     }
     raf = requestAnimationFrame(tick);
   }

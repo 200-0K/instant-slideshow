@@ -9,23 +9,23 @@ OLD=${OLD_APP:-}
 B=$1; OUT=$2
 export DISPLAY=${DISPLAY:-:99}
 : > "$OUT"
-run_new() {  # scenario mode target runs
-  for i in $(seq 1 "$4"); do
-    rm -rf "$B/newcfg"; mkdir -p "$B/newcfg"
-    r=$(XDG_CONFIG_HOME=$B/newcfg T0=$(date +%s%N) timeout 180 "$NEW" "$3" -s native -d 3600 --bench "$2" 2>/dev/null | grep '^RESULT' | cut -c8-)
-    [ -n "$r" ] && echo "{\"app\":\"new\",\"scenario\":\"$1\",\"run\":$i,\"r\":$r}" >> "$OUT"
+run() {  # app scenario mode target runs
+  [ "$1" = old ] && [ -z "$OLD" ] && return 0
+  for i in $(seq 1 "$5"); do
+    if [ "$1" = new ]; then
+      rm -rf "$B/newcfg"; mkdir -p "$B/newcfg"
+      r=$(XDG_CONFIG_HOME=$B/newcfg T0=$(date +%s%N) timeout 180 "$NEW" "$4" -s native -d 3600 --bench "$3" 2>/dev/null)
+    else
+      rm -f "$B"/bench_recents.json*
+      r=$(cd "$B" && APP_DIR=$OLD TMPDIR=$B T0=$(date +%s%N) timeout 180 python3 "$HERE/bench_original.py" "$3" "$4" 2>/dev/null)
+    fi
+    r=$(echo "$r" | grep '^RESULT' | cut -c8-)
+    [ -n "$r" ] && echo "{\"app\":\"$1\",\"scenario\":\"$2\",\"run\":$i,\"r\":$r}" >> "$OUT"
     sleep 0.5
   done
 }
-run_old() {
-  [ -n "$OLD" ] || return 0
-  for i in $(seq 1 "$4"); do
-    rm -f "$B"/bench_recents.json*
-    r=$(cd "$B" && APP_DIR=$OLD TMPDIR=$B T0=$(date +%s%N) timeout 180 python3 "$HERE/bench_original.py" "$2" "$3" 2>/dev/null | grep '^RESULT' | cut -c8-)
-    [ -n "$r" ] && echo "{\"app\":\"old\",\"scenario\":\"$1\",\"run\":$i,\"r\":$r}" >> "$OUT"
-    sleep 0.5
-  done
-}
+run_new() { run new "$@"; }
+run_old() { run old "$@"; }
 # Warm the page cache for both.
 run_new warm startup "$B/nav.txt" 1; run_old warm startup "$B/nav.txt" 1
 for s in 1k 100k 1m; do
