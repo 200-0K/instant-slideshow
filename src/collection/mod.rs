@@ -459,7 +459,12 @@ impl Collection {
     fn apply_paths(&mut self, first_seq: u32, paths: Vec<String>) {
         for (k, path) in paths.into_iter().enumerate() {
             let seq = first_seq + k as u32;
-            let split = path.rfind(['/', '\\']).map(|i| (&path[..i], &path[i + 1..]));
+            let split = path.rfind(['/', '\\']).map(|i| {
+                // A drive's root keeps its separator: "C:" alone means that
+                // drive's current folder.
+                let dir_end = if path[..i].ends_with(':') { i + 1 } else { i };
+                (&path[..dir_end], &path[i + 1..])
+            });
             let Some((dir_path, name)) = split.filter(|(_, n)| !n.is_empty()) else {
                 self.stats.non_media_lines += 1;
                 continue;
@@ -469,29 +474,32 @@ impl Collection {
                 continue;
             };
             let dir_path = if dir_path.is_empty() { "/" } else { dir_path };
+            // Lists are usually grouped by folder: try the last one first.
+            let dir = match self.last_list_dir {
+                Some(d) if *self.st.dirs[d as usize].as_ref().expect("list folder").path == *dir_path => d,
+                _ => {
+                    let key = path_key(dir_path);
+                    match self.list_dirs.get(&key) {
+                        Some(&d) => d,
+                        None => {
+                            let d = self.alloc_dir();
+                            self.set_dir(d, dir_path.into(), Box::new([]));
+                            self.list_dirs.insert(key, d);
+                            d
+                        }
+                    }
+                }
+            };
+            self.last_list_dir = Some(dir);
             let id = match self.take_prereg(dir_path, name) {
                 Some(id) => {
-                    self.st.items[id as usize].seq = seq;
+                    // It joins its folder, to sort among its neighbours.
+                    let it = &mut self.st.items[id as usize];
+                    it.seq = seq;
+                    it.dir = dir;
                     id
                 }
                 None => {
-                    // Lists are usually grouped by folder: try the last one first.
-                    let dir = match self.last_list_dir {
-                        Some(d) if *self.st.dirs[d as usize].as_ref().expect("list folder").path == *dir_path => d,
-                        _ => {
-                            let key = path_key(dir_path);
-                            match self.list_dirs.get(&key) {
-                                Some(&d) => d,
-                                None => {
-                                    let d = self.alloc_dir();
-                                    self.set_dir(d, dir_path.into(), Box::new([]));
-                                    self.list_dirs.insert(key, d);
-                                    d
-                                }
-                            }
-                        }
-                    };
-                    self.last_list_dir = Some(dir);
                     let mtime = if self.st.sort == Sort::Date { file_mtime(Path::new(&path)) } else { 0 };
                     match self.push_item(dir, dir_path, name, format, seq, mtime) {
                         Some(id) => id,
@@ -899,6 +907,28 @@ mod tests {
         assert_eq!(names(&c), ["2.jpg", "1.png", "v.MP4"]);
         assert_eq!(c.stats.non_media_lines, 1);
         assert_eq!(c.count(1 << Category::Video as u8), 1);
+    }
+
+    #[test]
+    fn resumed_list_entry_sorts_among_its_folder() {
+        // The file a session resumes at is registered before the list is
+        // read; it must still land in its name position.
+        let mut c = Collection::for_list(Sort::Name, 0);
+        let early = c.preregister(Path::new("/p/c.jpg")).unwrap();
+        c.apply(Msg::Paths { first_seq: 0, paths: vec!["/p/a.jpg".into(), "/p/b.jpg".into(), "/p/c.jpg".into()] });
+        c.apply(Msg::Done);
+        assert_eq!(names(&c), ["a.jpg", "b.jpg", "c.jpg"]);
+        assert_eq!(c.rank(early, 0xff), Some(2));
+    }
+
+    #[test]
+    fn list_entries_at_a_drive_root_keep_the_root() {
+        let mut c = Collection::for_list(Sort::Native, 0);
+        c.apply(Msg::Paths { first_seq: 0, paths: vec!["D:\\photo.jpg".into()] });
+        c.apply(Msg::Done);
+        let id = c.at_rank(0, 0xff).unwrap();
+        // On Windows "D:photo.jpg" would mean the drive's current folder.
+        assert!(c.path(id).starts_with("D:\\"), "{:?}", c.path(id));
     }
 
     #[test]

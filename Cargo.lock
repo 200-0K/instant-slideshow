@@ -1937,6 +1937,7 @@ dependencies = [
  "libwebp-sys",
  "log",
  "opener",
+ "percent-encoding",
  "raw-window-handle",
  "rawler",
  "resvg",

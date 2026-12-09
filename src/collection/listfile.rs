@@ -27,18 +27,35 @@ pub fn decode(data: &[u8]) -> Cow<'_, str> {
     }
 }
 
-/// The paths in a list file's text: blank lines dropped, stray BOMs (lists
-/// concatenated with `copy a+b`) and surrounding quotes removed, relative
+/// The paths in a list file's text: blank lines and `#` comments (M3U
+/// playlists) dropped, stray BOMs (lists concatenated with `copy a+b`) and
+/// surrounding quotes removed, `file://` URIs turned into paths, relative
 /// paths taken relative to the list file's folder.
 pub fn paths(text: &str, base: &Path) -> impl Iterator<Item = String> {
     text.lines().filter_map(move |line| {
         let line: Cow<'_, str> = if line.contains('\u{feff}') { line.replace('\u{feff}', "").into() } else { line.into() };
         let line = line.trim().trim_matches('"').trim();
-        if line.is_empty() {
+        if line.is_empty() || line.starts_with('#') {
             return None;
         }
+        let line = file_uri(line).map_or(Cow::Borrowed(line), Cow::Owned);
+        let line = &*line;
         let p = Path::new(line);
         Some(if p.is_absolute() { line.to_owned() } else { base.join(p).to_string_lossy().into_owned() })
+    })
+}
+
+/// The path a `file://` URI names: `file:///C:/a%20b.jpg` is `C:/a b.jpg`,
+/// `file://host/share/x` is the network path `//host/share/x`.
+fn file_uri(line: &str) -> Option<String> {
+    let rest = line.get(..7).filter(|s| s.eq_ignore_ascii_case("file://")).map(|_| &line[7..])?;
+    let rest = rest.strip_prefix("localhost").filter(|r| r.starts_with('/')).unwrap_or(rest);
+    let path = percent_encoding::percent_decode_str(rest).decode_utf8_lossy();
+    Some(match path.strip_prefix('/') {
+        // A drive letter: `/C:/x` is `C:/x`.
+        Some(p) if p.as_bytes().get(1) == Some(&b':') => p.to_owned(),
+        Some(_) => path.into_owned(),
+        None => format!("//{path}"),
     })
 }
 
@@ -114,5 +131,14 @@ mod tests {
         assert_eq!(Path::new(&got[1]), Path::new("/lists/rel/2.png"));
         assert_eq!(got[2], "/b/3.gif");
         assert_eq!(got.len(), 3);
+    }
+
+    #[test]
+    fn comments_are_skipped_and_file_uris_become_paths() {
+        let text = "#EXTM3U\n#EXTINF:5,x\nfile:///home/u/a%20b.jpg\nFILE://localhost/c.png\nfile://nas/share/e.jpg";
+        let got: Vec<String> = paths(text, Path::new("/lists")).collect();
+        assert_eq!(got, ["/home/u/a b.jpg", "/c.png", "//nas/share/e.jpg"]);
+        // A drive path, which is only absolute on Windows.
+        assert_eq!(file_uri("file:///D:/p/d.gif").as_deref(), Some("D:/p/d.gif"));
     }
 }

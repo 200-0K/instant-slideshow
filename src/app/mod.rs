@@ -18,9 +18,9 @@ mod video;
 mod viewer;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -130,6 +130,9 @@ pub struct App {
     woken: Arc<AtomicBool>,
     state: State,
     saver: Saver,
+    /// The saved sessions as the store has them now (`--serve` may have
+    /// moved one on), for the start screen.
+    fresh_recents: Arc<Mutex<Option<Vec<Session>>>>,
     gfx: Option<Gfx>,
     screen: Screen,
     picker: Picker,
@@ -170,6 +173,7 @@ impl App {
             woken,
             state,
             saver: Saver::new(store),
+            fresh_recents: Arc::default(),
             gfx: None,
             screen: Screen::Picker,
             picker: Picker::default(),
@@ -244,7 +248,17 @@ impl App {
             if let Some(gfx) = &mut self.gfx {
                 v.dispose(gfx);
             }
+            self.refresh_recents();
         }
+    }
+
+    /// Read the saved sessions again, after the saves still pending.
+    fn refresh_recents(&self) {
+        let (slot, wake) = (self.fresh_recents.clone(), self.wake.clone());
+        self.saver.save(move |st| {
+            *slot.lock().unwrap() = Some(st.recents.clone());
+            wake();
+        });
     }
 
     /// Remember the video volume and mute for next time.
@@ -681,6 +695,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.quit(event_loop);
             }
             WindowEvent::RedrawRequested => self.draw(event_loop),
+            WindowEvent::Focused(true) if matches!(self.screen, Screen::Picker) => {
+                self.refresh_recents();
+                self.redraw();
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(_) => self.redraw(),
             WindowEvent::Moved(_) => {
                 let bound = self.bound();
@@ -710,6 +728,13 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(recents) = self.fresh_recents.lock().unwrap().take()
+            && matches!(self.screen, Screen::Picker)
+            && recents != self.state.recents
+        {
+            self.state.recents = recents;
+            self.redraw();
+        }
         let now = Instant::now();
         // A deadline passed: something on screen changes with time.  Drawn
         // after the pump below, which brings it up to date (an animation's

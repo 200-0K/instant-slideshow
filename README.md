@@ -17,8 +17,9 @@ files or a million. It is written in Rust and draws with OpenGL.
 - **Playback rules.** Each slide shows for its slide time. An animation or a
   video always plays to its end first, then loops until the slide time is up.
   Slides change instantly, with no transition.
-- **Sources.** A folder (with or without subfolders), a `.txt` list of files,
-  or one file (its folder plays, starting there).
+- **Sources.** A folder (with or without subfolders), a list of files
+  (`.txt`, `.m3u`, `.m3u8`: one path or `file://` URI per line, `#` lines
+  skipped), or one file (its folder plays, starting there).
 - **Orders.** Random (reproducible), Name (natural, like Explorer), Date,
   and Native (disk order, or the list's own order).
 - **Sessions.** Every folder or list, in each order, remembers where you

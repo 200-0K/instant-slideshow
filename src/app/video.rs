@@ -49,6 +49,8 @@ pub struct Video {
     /// Times it played to the end since it was loaded.
     pub plays: u32,
     pub has_frame: bool,
+    /// mpv opened the current file (it may have no video track).
+    loaded: bool,
     pub volume: f64,
     pub muted: bool,
 }
@@ -115,6 +117,7 @@ impl Video {
             error: None,
             plays: 0,
             has_frame: false,
+            loaded: false,
             volume: volume.clamp(0.0, 100.0),
             muted,
         })
@@ -129,6 +132,7 @@ impl Video {
         self.error = None;
         self.plays = 0;
         self.has_frame = false;
+        self.loaded = false;
         self.frame_due = false;
         self.paused = false;
     }
@@ -140,6 +144,7 @@ impl Video {
         }
         self.pending = None;
         self.has_frame = false;
+        self.loaded = false;
     }
 
     pub fn set_pause(&mut self, paused: bool) {
@@ -175,7 +180,12 @@ impl Video {
         let mut ch = Changes::default();
         while let Some(ev) = self.mpv.next_event() {
             match ev {
-                Event::FileLoaded => ch.redraw = true,
+                Event::FileLoaded => {
+                    // Only once the current file was sent: an earlier one's
+                    // event may still be queued.
+                    self.loaded = self.item.is_some() && self.pending.is_none();
+                    ch.redraw = true;
+                }
                 Event::EndFile { error: Some(e) } if self.item.is_some() => {
                     self.error = Some(e);
                     ch.redraw = true;
@@ -186,7 +196,7 @@ impl Video {
                         (P_DURATION, Value::Double(d)) => self.duration = d,
                         (P_TIME, Value::Double(t)) => self.position = t,
                         (P_PAUSE, Value::Flag(p)) => self.paused = p,
-                        (P_EOF, Value::Flag(true)) if self.item.is_some() && self.has_frame => {
+                        (P_EOF, Value::Flag(true)) if self.item.is_some() && (self.has_frame || self.loaded) => {
                             self.plays += 1;
                             ch.ended = true;
                         }

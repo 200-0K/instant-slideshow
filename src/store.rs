@@ -441,6 +441,15 @@ pub fn import_legacy(path: &Path) -> std::io::Result<Vec<Session>> {
         .collect())
 }
 
+/// Add imported sessions (newest first), keeping when each was last used.
+pub fn add_imported(st: &mut State, sessions: Vec<Session>) {
+    for s in sessions.into_iter().rev() {
+        let last_used = s.last_used;
+        st.upsert(s);
+        st.recents[0].last_used = last_used;
+    }
+}
+
 /// On first run, bring over the Python version's sessions if its
 /// `recents.json` is next to the program or in the working folder.
 pub fn import_legacy_once(store: &Store, candidates: &[PathBuf]) -> Option<usize> {
@@ -451,13 +460,7 @@ pub fn import_legacy_once(store: &Store, candidates: &[PathBuf]) -> Option<usize
     match import_legacy(file) {
         Ok(sessions) => {
             let n = sessions.len();
-            store.edit(|st| {
-                for s in sessions.into_iter().rev() {
-                    let last_used = s.last_used;
-                    st.upsert(s);
-                    st.recents[0].last_used = last_used;
-                }
-            });
+            store.edit(|st| add_imported(st, sessions));
             log::info!("imported {n} sessions from {}", file.display());
             Some(n)
         }

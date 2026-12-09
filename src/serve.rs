@@ -553,7 +553,7 @@ fn native_type(path: &Path, format: Format) -> Option<&'static str> {
 }
 
 fn media(shared: &Shared, req: &Request, args: &Args) -> Result<Reply, ApiError> {
-    let (_, _, Slide { path, format, .. }) = slide(shared, args, None)?;
+    let (_, _, Slide { path, format, .. }) = slide(shared, args, args.str("v"))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut file = File::open(&path).map_err(|_| api(404, format!("file not found: {name}")))?;
     let meta = file.metadata().map_err(|e| api(500, e.to_string()))?;

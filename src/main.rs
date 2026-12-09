@@ -64,7 +64,7 @@ fn main() {
             match store::import_legacy(file) {
                 Ok(sessions) => {
                     let n = sessions.len();
-                    store.edit(|st| sessions.into_iter().rev().for_each(|s| st.upsert(s)));
+                    store.edit(|st| store::add_imported(st, sessions));
                     println!("Imported {n} sessions from {}", file.display());
                 }
                 Err(e) => {

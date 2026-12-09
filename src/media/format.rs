@@ -104,7 +104,6 @@ pub const EXTENSIONS: &[(&str, Format)] = &[
     ("mpg", Format::Video),
     ("mts", Format::Video),
     ("ogv", Format::Video),
-    ("ts", Format::Video),
     ("webm", Format::Video),
     ("wmv", Format::Video),
 ];

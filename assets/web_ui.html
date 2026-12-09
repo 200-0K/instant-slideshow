@@ -690,7 +690,11 @@
   function playVideo() {
     const v = els.slideVid;
     if (state.paused || v.hidden) return;
-    v.play().catch(() => { v.muted = true; v.play().catch(() => {}); });
+    v.play().catch(() => {
+      v.muted = true;
+      // Autoplay refused even muted: hold it like a picture instead.
+      v.play().catch(() => { state.played = true; });
+    });
   }
 
   function stopVideo() {

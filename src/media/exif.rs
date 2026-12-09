@@ -33,7 +33,8 @@ fn exif_block(jpeg: &[u8]) -> Option<(usize, &[u8])> {
         let body = pos + 4;
         let end = (pos + 2 + len).min(jpeg.len());
         if marker == 0xE1 && jpeg.get(body..body + 6) == Some(b"Exif\0\0") {
-            return Some((body + 6, &jpeg[body + 6..end]));
+            // `get`: a damaged length can put the end before the start.
+            return jpeg.get(body + 6..end).map(|tiff| (body + 6, tiff));
         }
         pos = pos + 2 + len;
     }
