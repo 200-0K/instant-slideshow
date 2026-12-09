@@ -1,0 +1,441 @@
+//! Animated GIF, WebP and APNG.
+//!
+//! Frames are decoded on a thread of their own and handed over through a
+//! bounded channel; the viewer uploads them as textures.  Memory stays
+//! bounded without ever dropping frames:
+//!
+//! * An animation whose frames fit the budget is decoded once, kept whole,
+//!   and loops for free.
+//! * One that would not fit is *streamed*: the decoder runs just ahead of
+//!   playback (the channel's bound is the backpressure) and decodes the file
+//!   again for each loop.
+//!
+//! Every animation plays its full length; the slideshow waits for the first
+//! loop to finish before moving on.
+
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::thread;
+use std::time::Duration;
+
+use image::{AnimationDecoder, Frames};
+
+use super::format::Format;
+use super::still::{Pixels, resize};
+
+/// GIF stores delays in centiseconds, and browsers treat anything under
+/// 20 ms as "unspecified" and use 100 ms.  WebP and APNG store honest
+/// millisecond delays, so only a missing (zero) delay is replaced there.
+pub const GIF_MIN_FRAME_MS: u32 = 20;
+pub const DEFAULT_FRAME_MS: u32 = 100;
+
+pub fn frame_delay_ms(delay: u32, is_gif: bool) -> u32 {
+    if delay == 0 || (is_gif && delay < GIF_MIN_FRAME_MS) { DEFAULT_FRAME_MS } else { delay }
+}
+
+pub struct Frame {
+    pub pixels: Pixels,
+    pub delay_ms: u32,
+}
+
+pub enum Msg {
+    Frame(Frame),
+    /// The frames sent so far exceeded the budget: from here on the decoder
+    /// streams, and the receiver must not keep frames it has shown.
+    Streaming,
+    /// One full loop has been sent (`frames` frames).  In streaming mode the
+    /// next loop's frames follow.
+    LoopEnd {
+        frames: usize,
+    },
+    Error(String),
+}
+
+/// Receiving end of an animation.  Dropping it stops the decoder.
+pub struct Stream {
+    pub rx: Receiver<Msg>,
+    stop: Arc<AtomicBool>,
+    pub path: PathBuf,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// Whether a GIF/WebP/PNG file is animated, from its headers alone.
+pub fn is_animated(path: &Path, format: Format) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut r = BufReader::new(file);
+    match format {
+        Format::Gif => gif_has_two_frames(&mut r).unwrap_or(false),
+        Format::Webp => {
+            let mut h = [0u8; 21];
+            r.read_exact(&mut h).is_ok() && &h[0..4] == b"RIFF" && &h[8..16] == b"WEBPVP8X" && h[20] & 0x02 != 0
+        }
+        Format::Png => png_has_actl(&mut r).unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn skip_sub_blocks(r: &mut impl Read) -> std::io::Result<()> {
+    let mut len = [0u8; 1];
+    loop {
+        r.read_exact(&mut len)?;
+        if len[0] == 0 {
+            return Ok(());
+        }
+        std::io::copy(&mut r.take(u64::from(len[0])), &mut std::io::sink())?;
+    }
+}
+
+/// Walk GIF blocks until a second image descriptor (animated) or the end.
+fn gif_has_two_frames(r: &mut (impl Read + Seek)) -> std::io::Result<bool> {
+    let mut h = [0u8; 13];
+    r.read_exact(&mut h)?;
+    if &h[..3] != b"GIF" {
+        return Ok(false);
+    }
+    if h[10] & 0x80 != 0 {
+        r.seek(SeekFrom::Current(3 << ((h[10] & 7) + 1)))?;
+    }
+    let mut images = 0;
+    let mut b = [0u8; 1];
+    loop {
+        r.read_exact(&mut b)?;
+        match b[0] {
+            0x21 => {
+                r.read_exact(&mut b)?; // label
+                skip_sub_blocks(r)?;
+            }
+            0x2C => {
+                images += 1;
+                if images == 2 {
+                    return Ok(true);
+                }
+                let mut d = [0u8; 9];
+                r.read_exact(&mut d)?;
+                if d[8] & 0x80 != 0 {
+                    r.seek(SeekFrom::Current(3 << ((d[8] & 7) + 1)))?;
+                }
+                r.read_exact(&mut b)?; // LZW minimum code size
+                skip_sub_blocks(r)?;
+            }
+            _ => return Ok(false), // trailer or garbage
+        }
+    }
+}
+
+/// An `acTL` chunk before the image data marks an APNG.
+fn png_has_actl(r: &mut (impl Read + Seek)) -> std::io::Result<bool> {
+    let mut sig = [0u8; 8];
+    r.read_exact(&mut sig)?;
+    if sig != *b"\x89PNG\r\n\x1a\n" {
+        return Ok(false);
+    }
+    let mut h = [0u8; 8];
+    loop {
+        r.read_exact(&mut h)?;
+        match &h[4..] {
+            b"acTL" => return Ok(true),
+            b"IDAT" | b"IEND" => return Ok(false),
+            _ => {
+                let len = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
+                r.seek(SeekFrom::Current(i64::from(len) + 4))?;
+            }
+        }
+    }
+}
+
+/// One decoded, full-canvas RGBA frame and how long it shows.
+struct RawFrame {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    delay_ms: u32,
+}
+
+/// Where frames come from: the image crate for GIF and APNG, libwebp's
+/// animation decoder for WebP (several times faster than the pure-Rust one).
+enum Source {
+    Image(Frames<'static>),
+    Webp(WebpAnim),
+}
+
+impl Source {
+    fn open(path: &Path, format: Format) -> Result<Source, String> {
+        let e = |e: image::ImageError| e.to_string();
+        if format == Format::Webp {
+            return WebpAnim::new(std::fs::read(path).map_err(|e| e.to_string())?).map(Source::Webp);
+        }
+        let r = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+        Ok(Source::Image(match format {
+            Format::Gif => image::codecs::gif::GifDecoder::new(r).map_err(e)?.into_frames(),
+            _ => image::codecs::png::PngDecoder::new(r).map_err(e)?.apng().map_err(e)?.into_frames(),
+        }))
+    }
+
+    fn next(&mut self) -> Option<Result<RawFrame, String>> {
+        match self {
+            Source::Image(frames) => Some(frames.next()?.map_err(|e| e.to_string()).map(|f| {
+                let (n, d) = f.delay().numer_denom_ms();
+                let buf = f.into_buffer();
+                RawFrame { width: buf.width(), height: buf.height(), delay_ms: n.checked_div(d).unwrap_or(0), rgba: buf.into_raw() }
+            })),
+            Source::Webp(w) => w.next(),
+        }
+    }
+}
+
+/// libwebp's `WebPAnimDecoder`, which composites frames onto the canvas.
+struct WebpAnim {
+    dec: *mut libwebp_sys::WebPAnimDecoder,
+    width: u32,
+    height: u32,
+    last_ts: i32,
+    /// The file; the decoder reads from it until `Drop` deletes the decoder.
+    _data: Vec<u8>,
+}
+
+// SAFETY: the decoder is used from one thread at a time and owns its state.
+unsafe impl Send for WebpAnim {}
+
+impl WebpAnim {
+    fn new(data: Vec<u8>) -> Result<WebpAnim, String> {
+        use libwebp_sys as w;
+        // SAFETY: plain FFI; `data` outlives the decoder (both live in `Self`,
+        // and `Drop` deletes the decoder first).
+        unsafe {
+            let mut opt = std::mem::zeroed::<w::WebPAnimDecoderOptions>();
+            if w::WebPAnimDecoderOptionsInit(&mut opt) == 0 {
+                return Err("libwebp version mismatch".into());
+            }
+            opt.color_mode = w::WEBP_CSP_MODE::MODE_RGBA;
+            opt.use_threads = 1;
+            let wd = w::WebPData { bytes: data.as_ptr(), size: data.len() };
+            let dec = w::WebPAnimDecoderNew(&wd, &opt);
+            if dec.is_null() {
+                return Err("not a valid animated WebP".into());
+            }
+            let mut info = std::mem::zeroed::<w::WebPAnimInfo>();
+            w::WebPAnimDecoderGetInfo(dec, &mut info);
+            let (width, height) = (info.canvas_width, info.canvas_height);
+            if u64::from(width) * u64::from(height) * 4 > super::still::MAX_ALLOC {
+                w::WebPAnimDecoderDelete(dec);
+                return Err(format!("animation canvas too large ({width}x{height})"));
+            }
+            Ok(WebpAnim { dec, width, height, last_ts: 0, _data: data })
+        }
+    }
+
+    fn next(&mut self) -> Option<Result<RawFrame, String>> {
+        use libwebp_sys as w;
+        // SAFETY: `dec` is valid until drop; the returned buffer holds
+        // width*height*4 bytes and stays valid until the next call, so it is
+        // copied out at once.
+        unsafe {
+            if w::WebPAnimDecoderHasMoreFrames(self.dec) == 0 {
+                return None;
+            }
+            let mut buf = std::ptr::null_mut();
+            let mut ts = 0;
+            if w::WebPAnimDecoderGetNext(self.dec, &mut buf, &mut ts) == 0 || buf.is_null() {
+                return Some(Err("corrupt WebP frame".into()));
+            }
+            let len = self.width as usize * self.height as usize * 4;
+            let rgba = std::slice::from_raw_parts(buf, len).to_vec();
+            // Timestamps are when each frame ends.
+            let delay_ms = (ts - self.last_ts).max(0) as u32;
+            self.last_ts = ts;
+            Some(Ok(RawFrame { width: self.width, height: self.height, rgba, delay_ms }))
+        }
+    }
+}
+
+impl Drop for WebpAnim {
+    fn drop(&mut self) {
+        // SAFETY: created by WebPAnimDecoderNew and deleted only here.
+        unsafe { libwebp_sys::WebPAnimDecoderDelete(self.dec) }
+    }
+}
+
+/// Frames buffered ahead of playback.
+const AHEAD: usize = 6;
+
+/// Start decoding an animation, frames scaled to fit `bound`.  `budget` is
+/// how many bytes of frames may be kept for free looping.
+pub fn start(path: &Path, format: Format, bound: (u32, u32), budget: usize) -> Stream {
+    let (tx, rx) = sync_channel(AHEAD);
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let owned = path.to_path_buf();
+    thread::Builder::new()
+        .name("anim".into())
+        .spawn(move || run(&owned, format, bound, budget, &tx, &flag))
+        .expect("spawning an animation thread");
+    Stream { rx, stop, path: path.to_path_buf() }
+}
+
+/// Blocking send that still notices `stop` (the viewer moved on).
+fn send(tx: &SyncSender<Msg>, stop: &AtomicBool, mut msg: Msg) -> bool {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        match tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(m)) => {
+                msg = m;
+                thread::sleep(Duration::from_millis(4));
+            }
+        }
+    }
+}
+
+fn run(path: &Path, format: Format, bound: (u32, u32), budget: usize, tx: &SyncSender<Msg>, stop: &AtomicBool) {
+    let is_gif = format == Format::Gif;
+    let mut streaming = false;
+    let mut sent_bytes = 0usize;
+    loop {
+        let mut frames = match Source::open(path, format) {
+            Ok(f) => f,
+            Err(e) => {
+                send(tx, stop, Msg::Error(e));
+                return;
+            }
+        };
+        let mut count = 0usize;
+        while let Some(frame) = frames.next() {
+            let frame = match frame {
+                Ok(f) => f,
+                // A truncated file: keep the frames before the damage.
+                Err(e) if count > 0 => {
+                    log::debug!("{}: animation ends early: {e}", path.display());
+                    break;
+                }
+                Err(e) => {
+                    send(tx, stop, Msg::Error(e));
+                    return;
+                }
+            };
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let delay_ms = frame_delay_ms(frame.delay_ms, is_gif);
+            let px = Pixels { width: frame.width, height: frame.height, channels: 4, data: frame.rgba };
+            let px = match resize(px, Some(bound)) {
+                Ok(p) => p,
+                Err(e) => {
+                    send(tx, stop, Msg::Error(e.to_string()));
+                    return;
+                }
+            };
+            if !streaming {
+                sent_bytes += px.bytes();
+                if sent_bytes > budget {
+                    streaming = true;
+                    if !send(tx, stop, Msg::Streaming) {
+                        return;
+                    }
+                }
+            }
+            if !send(tx, stop, Msg::Frame(Frame { pixels: px, delay_ms })) {
+                return;
+            }
+            count += 1;
+        }
+        if count == 0 {
+            send(tx, stop, Msg::Error("no frames".into()));
+            return;
+        }
+        if !send(tx, stop, Msg::LoopEnd { frames: count }) || !streaming {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Delay, Frame as ImgFrame, RgbaImage};
+
+    fn write_gif(path: &Path, n: usize, delay_ms: u32) {
+        let f = File::create(path).unwrap();
+        let mut enc = image::codecs::gif::GifEncoder::new(f);
+        for i in 0..n {
+            let img = RgbaImage::from_pixel(8, 8, image::Rgba([i as u8 * 20, 0, 0, 255]));
+            enc.encode_frame(ImgFrame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1))).unwrap();
+        }
+    }
+
+    fn collect(s: &Stream, max: usize) -> Vec<Msg> {
+        let mut out = Vec::new();
+        while out.len() < max {
+            match s.rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(m) => {
+                    let end = matches!(m, Msg::LoopEnd { .. } | Msg::Error(_));
+                    out.push(m);
+                    if end && max == usize::MAX {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn detects_animation_from_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, many) = (dir.path().join("1.gif"), dir.path().join("n.gif"));
+        write_gif(&one, 1, 50);
+        write_gif(&many, 3, 50);
+        assert!(!is_animated(&one, Format::Gif));
+        assert!(is_animated(&many, Format::Gif));
+    }
+
+    #[test]
+    fn small_animation_is_sent_once_with_delays() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.gif");
+        write_gif(&p, 3, 10); // 10 ms in a GIF means "unspecified": 100 ms
+        let s = start(&p, Format::Gif, (100, 100), 1 << 20);
+        let msgs = collect(&s, usize::MAX);
+        let delays: Vec<u32> = msgs.iter().filter_map(|m| if let Msg::Frame(f) = m { Some(f.delay_ms) } else { None }).collect();
+        assert_eq!(delays, [100, 100, 100]);
+        assert!(matches!(msgs.last(), Some(Msg::LoopEnd { frames: 3 })));
+    }
+
+    #[test]
+    fn over_budget_animation_streams_and_loops() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.gif");
+        write_gif(&p, 4, 50);
+        let s = start(&p, Format::Gif, (100, 100), 300); // 8x8x4 = 256 bytes a frame
+        let msgs = collect(&s, 12);
+        assert!(msgs.iter().any(|m| matches!(m, Msg::Streaming)));
+        let loops = msgs.iter().filter(|m| matches!(m, Msg::LoopEnd { .. })).count();
+        assert!(loops >= 1, "streams past the first loop");
+        assert!(matches!(msgs.last(), Some(Msg::Frame(_)) | Some(Msg::LoopEnd { .. })));
+    }
+
+    #[test]
+    fn animated_webp_through_libwebp() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/anim3.webp");
+        assert!(is_animated(&p, Format::Webp));
+        let s = start(&p, Format::Webp, (100, 100), 1 << 20);
+        let msgs = collect(&s, usize::MAX);
+        let frames: Vec<&Frame> = msgs.iter().filter_map(|m| if let Msg::Frame(f) = m { Some(f) } else { None }).collect();
+        assert_eq!(frames.len(), 3);
+        assert!(frames.iter().all(|f| (f.pixels.width, f.pixels.height, f.delay_ms) == (16, 12, 40)));
+    }
+}

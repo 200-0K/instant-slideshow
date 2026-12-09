@@ -1,0 +1,182 @@
+//! What a file is, judged from its name alone.
+//!
+//! Scanning never opens files: that is what keeps it fast on huge folders,
+//! cheap under antivirus, and safe on cloud drives where opening a file
+//! downloads it.  So the extension decides which decoder will get the file;
+//! the decoder still verifies the contents and reports a mismatch.
+
+/// Decoder family for a file.  Stored as a `u8` in every collection item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Format {
+    Jpeg,
+    Png,
+    Gif,
+    Webp,
+    Bmp,
+    Tiff,
+    Tga,
+    Pcx,
+    Ico,
+    Qoi,
+    Pnm,
+    Avif,
+    Jxl,
+    Svg,
+    /// Camera raw: shown through the full-size preview JPEG every raw
+    /// format embeds, not by developing the sensor data.
+    Raw,
+    Video,
+}
+
+/// Coarse kind used by the media filter (`1`/`2`/`3`/`0` keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Category {
+    Image = 0,
+    Video = 1,
+    /// GIF, WebP and APNG: the formats that may be animated.  Whether a
+    /// given file actually is only shows once it is decoded.
+    Animation = 2,
+}
+
+pub const ALL_CATEGORIES: u8 = 0b111;
+
+const TABLE: &[(&str, Format)] = &[
+    ("jpg", Format::Jpeg),
+    ("jpeg", Format::Jpeg),
+    ("jpe", Format::Jpeg),
+    ("jfif", Format::Jpeg),
+    ("png", Format::Png),
+    ("apng", Format::Png),
+    ("gif", Format::Gif),
+    ("webp", Format::Webp),
+    ("bmp", Format::Bmp),
+    ("dib", Format::Bmp),
+    ("tif", Format::Tiff),
+    ("tiff", Format::Tiff),
+    ("tga", Format::Tga),
+    ("pcx", Format::Pcx),
+    ("ico", Format::Ico),
+    ("qoi", Format::Qoi),
+    ("pbm", Format::Pnm),
+    ("pgm", Format::Pnm),
+    ("ppm", Format::Pnm),
+    ("pnm", Format::Pnm),
+    ("avif", Format::Avif),
+    ("jxl", Format::Jxl),
+    ("svg", Format::Svg),
+    ("3fr", Format::Raw),
+    ("arw", Format::Raw),
+    ("cr2", Format::Raw),
+    ("cr3", Format::Raw),
+    ("crw", Format::Raw),
+    ("dcr", Format::Raw),
+    ("dng", Format::Raw),
+    ("erf", Format::Raw),
+    ("iiq", Format::Raw),
+    ("kdc", Format::Raw),
+    ("mef", Format::Raw),
+    ("mos", Format::Raw),
+    ("mrw", Format::Raw),
+    ("nef", Format::Raw),
+    ("nrw", Format::Raw),
+    ("orf", Format::Raw),
+    ("pef", Format::Raw),
+    ("raf", Format::Raw),
+    ("rw2", Format::Raw),
+    ("rwl", Format::Raw),
+    ("sr2", Format::Raw),
+    ("srf", Format::Raw),
+    ("srw", Format::Raw),
+    ("x3f", Format::Raw),
+    ("3g2", Format::Video),
+    ("3gp", Format::Video),
+    ("avi", Format::Video),
+    ("flv", Format::Video),
+    ("m2ts", Format::Video),
+    ("m4v", Format::Video),
+    ("mkv", Format::Video),
+    ("mov", Format::Video),
+    ("mp4", Format::Video),
+    ("mpeg", Format::Video),
+    ("mpg", Format::Video),
+    ("mts", Format::Video),
+    ("ogv", Format::Video),
+    ("ts", Format::Video),
+    ("webm", Format::Video),
+    ("wmv", Format::Video),
+];
+
+impl Format {
+    /// The format for a file name, or `None` for files that are not media.
+    pub fn from_name(name: &str) -> Option<Format> {
+        let ext = name.rsplit_once('.')?.1;
+        if ext.len() > 4 || ext.is_empty() {
+            return None;
+        }
+        let mut buf = [0u8; 4];
+        for (dst, src) in buf.iter_mut().zip(ext.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let ext = std::str::from_utf8(&buf[..ext.len()]).ok()?;
+        TABLE.iter().find(|(e, _)| *e == ext).map(|&(_, f)| f)
+    }
+
+    pub fn from_u8(v: u8) -> Format {
+        assert!(v <= Format::Video as u8, "invalid format tag {v}");
+        // SAFETY: `Format` is `repr(u8)` with contiguous discriminants
+        // 0..=Video, and `v` was checked to be in that range.
+        unsafe { std::mem::transmute::<u8, Format>(v) }
+    }
+
+    pub fn category(self) -> Category {
+        match self {
+            Format::Video => Category::Video,
+            Format::Gif | Format::Webp => Category::Animation,
+            _ => Category::Image,
+        }
+    }
+
+    pub fn is_video(self) -> bool {
+        self == Format::Video
+    }
+}
+
+/// Like `Format::category`, but `.apng` counts as an animation even though
+/// it shares the PNG decoder.
+pub fn category_of(name: &str, format: Format) -> Category {
+    let bytes = name.as_bytes();
+    if format == Format::Png && bytes.len() > 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".apng") {
+        Category::Animation
+    } else {
+        format.category()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_by_extension_case_insensitively() {
+        assert_eq!(Format::from_name("IMG_0001.JPG"), Some(Format::Jpeg));
+        assert_eq!(Format::from_name("clip.Mp4"), Some(Format::Video));
+        assert_eq!(Format::from_name("raw.NEF"), Some(Format::Raw));
+        assert_eq!(Format::from_name("notes.txt"), None);
+        assert_eq!(Format::from_name("jpg"), None);
+        assert_eq!(Format::from_name("archive.tar.gz"), None);
+        assert_eq!(Format::from_name("写真.jpeg"), Some(Format::Jpeg));
+    }
+
+    #[test]
+    fn categories() {
+        assert_eq!(category_of("a.gif", Format::Gif), Category::Animation);
+        assert_eq!(category_of("a.APNG", Format::Png), Category::Animation);
+        assert_eq!(category_of("a.png", Format::Png), Category::Image);
+        assert_eq!(category_of("a.mkv", Format::Video), Category::Video);
+        for v in 0..=Format::Video as u8 {
+            assert_eq!(Format::from_u8(v) as u8, v);
+        }
+    }
+}

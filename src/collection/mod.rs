@@ -1,0 +1,948 @@
+//! A slideshow's items: everything found in a folder tree or list file,
+//! kept in the session's order while the scan is still running.
+//!
+//! Items are compact records in one arena (about 40 bytes each, plus the
+//! file name) and are addressed by a stable `u32` id, never by position:
+//! positions shift as the scan inserts items, ids do not.  The order is a
+//! comparator over ids (see `Store::cmp`), materialised by `OrderedIndex`.
+//!
+//! Orders and how they behave while a scan is in progress:
+//!
+//! * `Random` - by a seeded hash of the path.  Reproducible from the seed
+//!   alone and unaffected by files appearing or disappearing elsewhere.
+//! * `Name` - natural order of the full path, a folder's own files before
+//!   its subfolders.  The scanner walks folders in this same order, so the
+//!   first items are final as soon as the folders before them are read
+//!   ("settled", see `Collection::is_settled`).
+//! * `Date` - newest modification time first; final once the scan ends.
+//! * `Native` - list file order, or the order the file system returns
+//!   folder entries in (the fastest: nothing is sorted).
+
+pub mod index;
+pub mod listfile;
+pub mod natural;
+pub mod scan;
+
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::media::format::{Category, Format, category_of};
+pub use index::Mask;
+use index::OrderedIndex;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Sort {
+    #[default]
+    Random,
+    Name,
+    Date,
+    /// List order for a list file, file system order for a folder.
+    Native,
+}
+
+impl Sort {
+    pub const ALL: [Sort; 4] = [Sort::Random, Sort::Name, Sort::Date, Sort::Native];
+
+    pub fn label(self, list_mode: bool) -> &'static str {
+        match self {
+            Sort::Random => "Random",
+            Sort::Name => "Name",
+            Sort::Date => "Newest first",
+            Sort::Native if list_mode => "List order",
+            Sort::Native => "Disk order",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Sort> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "random" | "shuffle" => Sort::Random,
+            "name" => Sort::Name,
+            "date" | "newest" => Sort::Date,
+            "native" | "file" | "disk" | "list" => Sort::Native,
+            _ => return None,
+        })
+    }
+}
+
+/// One file as reported by the scanner or a list file.
+#[derive(Debug)]
+pub struct FileEntry {
+    pub name: String,
+    pub format: Format,
+    /// Modification time (seconds since the epoch); 0 when not needed.
+    pub mtime: i64,
+}
+
+/// A folder announced by its parent's batch, not read yet.
+#[derive(Debug)]
+pub struct NewDir {
+    pub id: u32,
+    pub path: Box<str>,
+    pub seqpath: Box<[u32]>,
+}
+
+/// Part of one folder's listing.  A large folder arrives in several batches;
+/// the last one carries its subfolders.
+#[derive(Debug)]
+pub struct DirBatch {
+    pub id: u32,
+    pub path: Box<str>,
+    /// Position of this folder in a file-system-order walk: the entry index
+    /// of each folder on the way down from the root.
+    pub seqpath: Box<[u32]>,
+    /// Entry index (in the folder) of `files[0]`.
+    pub first_seq: u32,
+    pub files: Vec<FileEntry>,
+    pub subdirs: Vec<NewDir>,
+    pub last: bool,
+}
+
+/// Messages from a source (scanner or list file reader) to its collection.
+#[derive(Debug)]
+pub enum Msg {
+    Dir(DirBatch),
+    /// Absolute paths from a list file, in list order from line `first_seq`.
+    Paths {
+        first_seq: u32,
+        paths: Vec<String>,
+    },
+    /// A folder that could not be read (permissions, vanished, I/O error).
+    Unreadable(PathBuf),
+    /// Files left out on purpose: cloud-only placeholders that opening
+    /// would download, or names that are not valid Unicode.
+    Skipped(u32),
+    /// The source failed as a whole (list file missing, root unreadable).
+    Failed(String),
+    Done,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Stats {
+    pub unreadable_dirs: u32,
+    pub skipped: u32,
+    pub non_media_lines: u32,
+    pub failure: Option<String>,
+}
+
+const INDEXED: u8 = 1;
+const DELETED: u8 = 2;
+/// `seq` of an item that is known but not found by the source yet.
+const UNSEEN: u32 = u32::MAX;
+
+struct Dir {
+    path: Box<str>,
+    seqpath: Box<[u32]>,
+}
+
+struct Item {
+    dir: u32,
+    name_at: u32,
+    name_len: u16,
+    format: u8,
+    cat: u8,
+    flags: u8,
+    seq: u32,
+    hash: u64,
+    mtime: i64,
+}
+
+/// Everything the order comparator needs, kept apart from the index so the
+/// index can be mutated while the comparator borrows this.
+struct Store {
+    sort: Sort,
+    list_mode: bool,
+    dirs: Vec<Option<Dir>>,
+    items: Vec<Item>,
+    names: String,
+}
+
+impl Store {
+    fn name(&self, id: u32) -> &str {
+        let it = &self.items[id as usize];
+        &self.names[it.name_at as usize..it.name_at as usize + it.name_len as usize]
+    }
+
+    fn dir(&self, id: u32) -> &Dir {
+        self.dirs[self.items[id as usize].dir as usize].as_ref().expect("an item's folder is registered before the item")
+    }
+
+    fn cmp(&self, a: u32, b: u32) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        let (x, y) = (&self.items[a as usize], &self.items[b as usize]);
+        let by_order = match self.sort {
+            Sort::Random => x.hash.cmp(&y.hash),
+            Sort::Date => y.mtime.cmp(&x.mtime),
+            Sort::Name if x.dir == y.dir => natural::compare(self.name(a), self.name(b)),
+            Sort::Name => natural::compare(&self.dir(a).path, &self.dir(b).path),
+            Sort::Native if self.list_mode || x.dir == y.dir => x.seq.cmp(&y.seq),
+            Sort::Native => self.dir(a).seqpath.cmp(&self.dir(b).seqpath),
+        };
+        by_order.then(a.cmp(&b))
+    }
+}
+
+/// Folder key in the order a scan is walked, for the "settled" frontier.
+#[derive(PartialEq, Eq)]
+enum PendingKey {
+    Name(Box<str>),
+    Seq(Box<[u32]>),
+}
+
+impl Ord for PendingKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (PendingKey::Name(a), PendingKey::Name(b)) => natural::compare(a, b),
+            (PendingKey::Seq(a), PendingKey::Seq(b)) => a.cmp(b),
+            _ => unreachable!("one collection uses one kind of key"),
+        }
+    }
+}
+
+impl PartialOrd for PendingKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Key used to match paths: case-insensitive where the file system is.
+pub fn path_key(path: &str) -> String {
+    let unified: String = path.chars().map(|c| if c == '\\' { '/' } else { c }).collect();
+    let trimmed = unified.trim_end_matches('/');
+    let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
+    if cfg!(windows) { trimmed.to_lowercase() } else { trimmed.to_owned() }
+}
+
+/// Feed `s` to the hasher exactly as `path_key(s)` would spell it, without
+/// allocating: this runs once per item, a million times on a big folder.
+fn hash_key_part(h: &mut xxhash_rust::xxh3::Xxh3, s: &str) {
+    let s = s.trim_end_matches(['/', '\\']);
+    let s = if s.is_empty() { "/" } else { s };
+    let mut buf = [0u8; 256];
+    let mut n = 0;
+    for c in s.chars() {
+        let c = if c == '\\' { '/' } else { c };
+        let mut fold = |c: char| {
+            if n + 4 > buf.len() {
+                h.update(&buf[..n]);
+                n = 0;
+            }
+            n += c.encode_utf8(&mut buf[n..]).len();
+        };
+        if cfg!(windows) && !c.is_ascii() {
+            c.to_lowercase().for_each(&mut fold);
+        } else if cfg!(windows) {
+            fold(c.to_ascii_lowercase());
+        } else {
+            fold(c);
+        }
+    }
+    h.update(&buf[..n]);
+}
+
+fn path_hash(seed: u64, dir: &str, name: &str) -> u64 {
+    let mut h = xxhash_rust::xxh3::Xxh3::with_seed(seed);
+    hash_key_part(&mut h, dir);
+    h.update(b"/");
+    hash_key_part(&mut h, name);
+    h.digest()
+}
+
+pub struct Collection {
+    pub seed: u64,
+    st: Store,
+    index: OrderedIndex,
+    /// Files shown before the source reached them, by folder key then name.
+    prereg: HashMap<String, Vec<(String, u32)>>,
+    /// Folders announced but not read yet (Name and Native orders only).
+    pending: BTreeSet<PendingKey>,
+    /// List mode: folder id by folder key.
+    list_dirs: HashMap<String, u32>,
+    last_list_dir: Option<u32>,
+    next_dir: Arc<AtomicU32>,
+    pub done: bool,
+    pub stats: Stats,
+}
+
+impl Collection {
+    fn new(sort: Sort, seed: u64, list_mode: bool) -> Collection {
+        Collection {
+            seed,
+            st: Store { sort, list_mode, dirs: Vec::new(), items: Vec::new(), names: String::new() },
+            index: OrderedIndex::default(),
+            prereg: HashMap::new(),
+            pending: BTreeSet::new(),
+            list_dirs: HashMap::new(),
+            last_list_dir: None,
+            next_dir: Arc::new(AtomicU32::new(0)),
+            done: false,
+            stats: Stats::default(),
+        }
+    }
+
+    /// A collection fed by a folder scan; returns it with the root's id.
+    pub fn for_folder(root: &str, sort: Sort, seed: u64) -> (Collection, u32) {
+        let mut c = Collection::new(sort, seed, false);
+        let root_id = c.alloc_dir();
+        c.track_pending(root, &[]);
+        (c, root_id)
+    }
+
+    pub fn for_list(sort: Sort, seed: u64) -> Collection {
+        Collection::new(sort, seed, true)
+    }
+
+    /// Shared folder id counter: the scanner numbers the folders it finds.
+    pub fn dir_ids(&self) -> Arc<AtomicU32> {
+        self.next_dir.clone()
+    }
+
+    pub fn sort(&self) -> Sort {
+        self.st.sort
+    }
+
+    pub fn list_mode(&self) -> bool {
+        self.st.list_mode
+    }
+
+    fn alloc_dir(&self) -> u32 {
+        self.next_dir.fetch_add(1, AtomicOrdering::Relaxed)
+    }
+
+    fn set_dir(&mut self, id: u32, path: Box<str>, seqpath: Box<[u32]>) {
+        let i = id as usize;
+        if self.st.dirs.len() <= i {
+            self.st.dirs.resize_with(i + 1, || None);
+        }
+        self.st.dirs[i] = Some(Dir { path, seqpath });
+    }
+
+    fn pending_key(&self, path: &str, seqpath: &[u32]) -> Option<PendingKey> {
+        match self.st.sort {
+            Sort::Name => Some(PendingKey::Name(path.into())),
+            Sort::Native => Some(PendingKey::Seq(seqpath.into())),
+            Sort::Random | Sort::Date => None,
+        }
+    }
+
+    fn track_pending(&mut self, path: &str, seqpath: &[u32]) {
+        if let Some(k) = self.pending_key(path, seqpath) {
+            self.pending.insert(k);
+        }
+    }
+
+    fn push_item(&mut self, dir: u32, dir_path: &str, name: &str, format: Format, seq: u32, mtime: i64) -> Option<u32> {
+        let id = u32::try_from(self.st.items.len()).ok().filter(|&id| id < u32::MAX)?;
+        let name_at = u32::try_from(self.st.names.len()).ok()?;
+        let name_len = u16::try_from(name.len()).ok()?;
+        self.st.names.push_str(name);
+        self.st.items.push(Item {
+            dir,
+            name_at,
+            name_len,
+            format: format as u8,
+            cat: category_of(name, format) as u8,
+            flags: 0,
+            seq,
+            hash: path_hash(self.seed, dir_path, name),
+            mtime,
+        });
+        Some(id)
+    }
+
+    /// Make a file known before the source finds it, so it can be shown at
+    /// once (the file a session resumes at, or the one the user opened).
+    /// It joins the order when the scan reaches it, keeping this id.
+    pub fn preregister(&mut self, path: &Path) -> Option<u32> {
+        let name = path.file_name()?.to_str()?;
+        let dir_path = path.parent()?.to_str()?;
+        let format = Format::from_name(name)?;
+        let mtime = if self.st.sort == Sort::Date { file_mtime(path) } else { 0 };
+        let dir = self.alloc_dir();
+        self.set_dir(dir, dir_path.into(), Box::new([]));
+        let id = self.push_item(dir, dir_path, name, format, UNSEEN, mtime)?;
+        self.prereg.entry(path_key(dir_path)).or_default().push((path_key(name), id));
+        Some(id)
+    }
+
+    fn take_prereg(&mut self, dir_path: &str, name: &str) -> Option<u32> {
+        if self.prereg.is_empty() {
+            return None;
+        }
+        let key = path_key(dir_path);
+        let list = self.prereg.get_mut(&key)?;
+        let at = list.iter().position(|(n, _)| *n == path_key(name))?;
+        let (_, id) = list.swap_remove(at);
+        if list.is_empty() {
+            self.prereg.remove(&key);
+        }
+        Some(id)
+    }
+
+    /// Add whatever a source sent.  Cheap per message; the caller decides how
+    /// many to apply per frame.
+    pub fn apply(&mut self, msg: Msg) {
+        match msg {
+            Msg::Dir(batch) => self.apply_dir(batch),
+            Msg::Paths { first_seq, paths } => self.apply_paths(first_seq, paths),
+            Msg::Unreadable(_) => self.stats.unreadable_dirs += 1,
+            Msg::Skipped(n) => self.stats.skipped += n,
+            Msg::Failed(why) => {
+                self.stats.failure = Some(why);
+                self.done = true;
+            }
+            Msg::Done => {
+                self.done = true;
+                self.pending.clear();
+            }
+        }
+    }
+
+    fn apply_dir(&mut self, b: DirBatch) {
+        self.set_dir(b.id, b.path.clone(), b.seqpath.clone());
+        if b.last {
+            if let Some(k) = self.pending_key(&b.path, &b.seqpath) {
+                self.pending.remove(&k);
+            }
+            for sub in &b.subdirs {
+                self.track_pending(&sub.path, &sub.seqpath);
+            }
+        }
+        let mut ids = Vec::with_capacity(b.files.len());
+        let mut cats = Vec::with_capacity(b.files.len());
+        for (k, f) in b.files.into_iter().enumerate() {
+            let seq = b.first_seq + k as u32;
+            let id = match self.take_prereg(&b.path, &f.name) {
+                Some(id) => {
+                    let it = &mut self.st.items[id as usize];
+                    it.dir = b.id;
+                    it.seq = seq;
+                    if f.mtime != 0 {
+                        it.mtime = f.mtime;
+                    }
+                    if it.flags & DELETED != 0 {
+                        continue;
+                    }
+                    id
+                }
+                None => match self.push_item(b.id, &b.path, &f.name, f.format, seq, f.mtime) {
+                    Some(id) => id,
+                    None => {
+                        self.stats.skipped += 1;
+                        continue;
+                    }
+                },
+            };
+            self.st.items[id as usize].flags |= INDEXED;
+            ids.push(id);
+            cats.push(self.st.items[id as usize].cat);
+        }
+        let st = &self.st;
+        match st.sort {
+            // One folder's files are adjacent in these orders.
+            Sort::Name | Sort::Native => self.index.insert_run(&ids, &cats, |a, b| st.cmp(a, b)),
+            Sort::Random | Sort::Date => {
+                for (&id, &cat) in ids.iter().zip(&cats) {
+                    self.index.insert(id, cat, |a, b| st.cmp(a, b));
+                }
+            }
+        }
+    }
+
+    fn apply_paths(&mut self, first_seq: u32, paths: Vec<String>) {
+        for (k, path) in paths.into_iter().enumerate() {
+            let seq = first_seq + k as u32;
+            let split = path.rfind(['/', '\\']).map(|i| (&path[..i], &path[i + 1..]));
+            let Some((dir_path, name)) = split.filter(|(_, n)| !n.is_empty()) else {
+                self.stats.non_media_lines += 1;
+                continue;
+            };
+            let Some(format) = Format::from_name(name) else {
+                self.stats.non_media_lines += 1;
+                continue;
+            };
+            let dir_path = if dir_path.is_empty() { "/" } else { dir_path };
+            let id = match self.take_prereg(dir_path, name) {
+                Some(id) => {
+                    self.st.items[id as usize].seq = seq;
+                    id
+                }
+                None => {
+                    // Lists are usually grouped by folder: try the last one first.
+                    let dir = match self.last_list_dir {
+                        Some(d) if *self.st.dirs[d as usize].as_ref().expect("list folder").path == *dir_path => d,
+                        _ => {
+                            let key = path_key(dir_path);
+                            match self.list_dirs.get(&key) {
+                                Some(&d) => d,
+                                None => {
+                                    let d = self.alloc_dir();
+                                    self.set_dir(d, dir_path.into(), Box::new([]));
+                                    self.list_dirs.insert(key, d);
+                                    d
+                                }
+                            }
+                        }
+                    };
+                    self.last_list_dir = Some(dir);
+                    let mtime = if self.st.sort == Sort::Date { file_mtime(Path::new(&path)) } else { 0 };
+                    match self.push_item(dir, dir_path, name, format, seq, mtime) {
+                        Some(id) => id,
+                        None => {
+                            self.stats.skipped += 1;
+                            continue;
+                        }
+                    }
+                }
+            };
+            let it = &mut self.st.items[id as usize];
+            if it.flags & DELETED != 0 {
+                continue;
+            }
+            it.flags |= INDEXED;
+            let cat = it.cat;
+            let st = &self.st;
+            self.index.insert(id, cat, |a, b| st.cmp(a, b));
+        }
+    }
+
+    // --- Queries --------------------------------------------------------
+
+    pub fn path(&self, id: u32) -> PathBuf {
+        Path::new(&*self.st.dir(id).path).join(self.st.name(id))
+    }
+
+    pub fn name(&self, id: u32) -> &str {
+        self.st.name(id)
+    }
+
+    pub fn format(&self, id: u32) -> Format {
+        Format::from_u8(self.st.items[id as usize].format)
+    }
+
+    pub fn category(&self, id: u32) -> Category {
+        match self.st.items[id as usize].cat {
+            0 => Category::Image,
+            1 => Category::Video,
+            _ => Category::Animation,
+        }
+    }
+
+    pub fn is_live(&self, id: u32) -> bool {
+        self.st.items.get(id as usize).is_some_and(|it| it.flags & DELETED == 0)
+    }
+
+    pub fn is_indexed(&self, id: u32) -> bool {
+        self.st.items.get(id as usize).is_some_and(|it| it.flags & INDEXED != 0)
+    }
+
+    pub fn matches(&self, id: u32, mask: Mask) -> bool {
+        mask & (1 << self.st.items[id as usize].cat) != 0
+    }
+
+    /// Items in the order (found so far) matching `mask`.
+    pub fn count(&self, mask: Mask) -> usize {
+        self.index.count(mask)
+    }
+
+    /// Every item found so far, media or not filtered.
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    /// 0-based position of `id` among items matching `mask`.
+    pub fn rank(&self, id: u32, mask: Mask) -> Option<usize> {
+        if !self.is_indexed(id) || !self.matches(id, mask) {
+            return None;
+        }
+        let st = &self.st;
+        let pos = self.index.position(id, |a, b| st.cmp(a, b))?;
+        Some(self.index.rank(pos, mask))
+    }
+
+    /// The `k`-th item (0-based) among items matching `mask`.
+    pub fn at_rank(&self, k: usize, mask: Mask) -> Option<u32> {
+        self.index.select(k, mask).and_then(|p| self.index.get(p))
+    }
+
+    /// Whether `id`'s place in the order is final: nothing still to be read
+    /// can sort before it.  Always true once the source is done.
+    pub fn is_settled(&self, id: u32) -> bool {
+        if self.done {
+            return true;
+        }
+        match self.st.sort {
+            Sort::Random | Sort::Date => false,
+            Sort::Native if self.st.list_mode => self.is_indexed(id),
+            Sort::Name if self.st.list_mode => false,
+            Sort::Name | Sort::Native => match self.pending.first() {
+                None => true,
+                Some(PendingKey::Name(p)) => natural::compare(&self.st.dir(id).path, p) == Ordering::Less,
+                Some(PendingKey::Seq(s)) => *self.st.dir(id).seqpath < **s,
+            },
+        }
+    }
+
+    /// Where a fresh session starts: the first item matching `mask` once it
+    /// can no longer be displaced (Name, Native), or the first in the order
+    /// found so far (Random: whatever the scan found by the time the window
+    /// is ready, so each fresh session starts somewhere new; Date: newest so
+    /// far).  `None` means "not yet".
+    pub fn start_item(&self, mask: Mask) -> Option<u32> {
+        let id = self.index.next_match(0, mask).and_then(|p| self.index.get(p))?;
+        match self.st.sort {
+            Sort::Name | Sort::Native if !self.is_settled(id) => None,
+            _ => Some(id),
+        }
+    }
+
+    /// The item after (or before) `id` in the order among items matching
+    /// `mask`, wrapping around at the ends.  `id` need not be in the order
+    /// any more (deleted) or yet (pre-registered): its neighbours are found
+    /// by its sort key, except in Native order where an unseen item has no
+    /// key and `hint` (its last known rank) is used.
+    pub fn neighbour(&self, id: u32, mask: Mask, forward: bool, hint: Option<usize>) -> Option<u32> {
+        let st = &self.st;
+        let ix = &self.index;
+        let pos = match ix.position(id, |a, b| st.cmp(a, b)) {
+            Some(p) => p + usize::from(forward),
+            None if st.sort == Sort::Native && st.items[id as usize].seq == UNSEEN => {
+                let k = hint.unwrap_or(0);
+                let at = ix.select(k, mask).unwrap_or(ix.len());
+                if forward { at } else { at.min(ix.len()) }
+            }
+            None => ix.partition(|x| st.cmp(x, id) == Ordering::Less),
+        };
+        let found = if forward {
+            ix.next_match(pos, mask).or_else(|| ix.next_match(0, mask))
+        } else {
+            ix.prev_match(pos, mask).or_else(|| ix.prev_match(ix.len(), mask))
+        };
+        found.and_then(|p| ix.get(p))
+    }
+
+    /// Take an item out of the order (its file was deleted).  Returns false
+    /// if it was already gone.
+    pub fn remove(&mut self, id: u32) -> bool {
+        let Some(it) = self.st.items.get_mut(id as usize) else {
+            return false;
+        };
+        if it.flags & DELETED != 0 {
+            return false;
+        }
+        it.flags |= DELETED;
+        let was_indexed = it.flags & INDEXED != 0;
+        it.flags &= !INDEXED;
+        if was_indexed {
+            let st = &self.st;
+            self.index.remove(id, |a, b| st.cmp(a, b));
+        }
+        true
+    }
+
+    /// Put a removed item back (its deletion was undone).
+    pub fn restore(&mut self, id: u32) {
+        let Some(it) = self.st.items.get_mut(id as usize) else {
+            return;
+        };
+        if it.flags & DELETED == 0 {
+            return;
+        }
+        it.flags &= !DELETED;
+        if it.seq != UNSEEN {
+            it.flags |= INDEXED;
+            let cat = it.cat;
+            let st = &self.st;
+            self.index.insert(id, cat, |a, b| st.cmp(a, b));
+        }
+    }
+
+    /// Unread folders and pending pre-registrations, for debugging/tests.
+    #[cfg(test)]
+    fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+}
+
+fn file_mtime(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Where the user is in a collection, and how they got there.
+///
+/// "Previous" walks back through what was actually shown (like a browser's
+/// Back), so it stays meaningful in Random order and while the scan is still
+/// inserting items between the ones already seen.  With nothing to go back
+/// to it falls back to the order's predecessor.
+#[derive(Default)]
+pub struct Navigator {
+    pub current: Option<u32>,
+    back: Vec<u32>,
+    forward: Vec<u32>,
+    pub mask: Mask,
+    /// Last known rank of `current`, for Native order before the scan has
+    /// reached a resumed item.
+    pub hint: Option<usize>,
+}
+
+const HISTORY_MAX: usize = 10_000;
+
+impl Navigator {
+    pub fn new(mask: Mask) -> Navigator {
+        Navigator { mask, ..Navigator::default() }
+    }
+
+    fn usable(&self, c: &Collection, id: u32) -> bool {
+        c.is_live(id) && c.matches(id, self.mask) && Some(id) != self.current
+    }
+
+    fn push_back(&mut self, id: u32) {
+        self.back.push(id);
+        if self.back.len() > HISTORY_MAX {
+            self.back.drain(..HISTORY_MAX / 10);
+        }
+    }
+
+    /// Show `id` as a jump (picking a position, a fresh start).
+    pub fn jump(&mut self, id: u32) {
+        if self.current == Some(id) {
+            return;
+        }
+        if let Some(cur) = self.current {
+            self.push_back(cur);
+        }
+        self.forward.clear();
+        self.current = Some(id);
+        self.hint = None;
+    }
+
+    /// Step forward; returns the new current item if it changed.
+    pub fn next(&mut self, c: &Collection) -> Option<u32> {
+        while let Some(id) = self.forward.pop() {
+            if self.usable(c, id) {
+                if let Some(cur) = self.current {
+                    self.push_back(cur);
+                }
+                self.current = Some(id);
+                return Some(id);
+            }
+        }
+        let next = match self.current {
+            Some(cur) => c.neighbour(cur, self.mask, true, self.hint)?,
+            None => c.start_item(self.mask).or_else(|| c.at_rank(0, self.mask))?,
+        };
+        if Some(next) == self.current {
+            return None;
+        }
+        if let Some(cur) = self.current {
+            self.push_back(cur);
+        }
+        self.hint = self.hint.map(|h| h + 1);
+        self.current = Some(next);
+        Some(next)
+    }
+
+    /// Step back; returns the new current item if it changed.
+    pub fn prev(&mut self, c: &Collection) -> Option<u32> {
+        while let Some(id) = self.back.pop() {
+            if self.usable(c, id) {
+                if let Some(cur) = self.current {
+                    self.forward.push(cur);
+                }
+                self.current = Some(id);
+                return Some(id);
+            }
+        }
+        let cur = self.current?;
+        let prev = c.neighbour(cur, self.mask, false, self.hint)?;
+        if prev == cur {
+            return None;
+        }
+        self.forward.push(cur);
+        self.hint = self.hint.and_then(|h| h.checked_sub(1));
+        self.current = Some(prev);
+        Some(prev)
+    }
+
+    /// The current item is being deleted: move to what follows it.
+    pub fn leave_deleted(&mut self, c: &Collection) -> Option<u32> {
+        let cur = self.current?;
+        let next = c.neighbour(cur, self.mask, true, self.hint).filter(|&n| n != cur);
+        self.current = next;
+        next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn batch(id: u32, path: &str, seqpath: &[u32], files: &[&str], subdirs: Vec<NewDir>) -> Msg {
+        Msg::Dir(DirBatch {
+            id,
+            path: path.into(),
+            seqpath: seqpath.into(),
+            first_seq: 0,
+            files: files.iter().map(|n| FileEntry { name: n.to_string(), format: Format::from_name(n).unwrap(), mtime: 0 }).collect(),
+            subdirs,
+            last: true,
+        })
+    }
+
+    fn sub(id: u32, path: &str, seqpath: &[u32]) -> NewDir {
+        NewDir { id, path: path.into(), seqpath: seqpath.into() }
+    }
+
+    fn names(c: &Collection) -> Vec<String> {
+        (0..c.count(0xff)).map(|k| c.name(c.at_rank(k, 0xff).unwrap()).to_owned()).collect()
+    }
+
+    #[test]
+    fn name_order_streams_and_settles_folder_by_folder() {
+        let (mut c, root) = Collection::for_folder("/r", Sort::Name, 1);
+        assert_eq!(c.start_item(0xff), None);
+        // Root holds b.jpg and two subfolders; "a" sorts first but files of
+        // the root itself come before any subfolder.
+        c.apply(batch(root, "/r", &[], &["b.jpg", "a10.jpg", "a2.jpg"], vec![sub(1, "/r/z", &[0]), sub(2, "/r/a", &[1])]));
+        let first = c.start_item(0xff).expect("root files are settled");
+        assert_eq!(c.name(first), "a2.jpg");
+        // /r/z arrives before /r/a: its files are not settled yet.
+        c.apply(batch(1, "/r/z", &[0], &["z.jpg"], vec![]));
+        let z = c.at_rank(3, 0xff).unwrap();
+        assert!(!c.is_settled(z));
+        c.apply(batch(2, "/r/a", &[1], &["x.jpg"], vec![]));
+        assert!(c.is_settled(z));
+        assert_eq!(names(&c), ["a2.jpg", "a10.jpg", "b.jpg", "x.jpg", "z.jpg"]);
+        assert_eq!(c.pending_count(), 0);
+    }
+
+    #[test]
+    fn random_order_is_a_pure_function_of_seed_and_paths() {
+        let build = |order: &[&str]| {
+            let (mut c, root) = Collection::for_folder("/r", Sort::Random, 42);
+            for (i, n) in order.iter().enumerate() {
+                c.apply(Msg::Dir(DirBatch {
+                    id: root,
+                    path: "/r".into(),
+                    seqpath: Box::new([]),
+                    first_seq: i as u32,
+                    files: vec![FileEntry { name: n.to_string(), format: Format::Jpeg, mtime: 0 }],
+                    subdirs: vec![],
+                    last: false,
+                }));
+            }
+            names(&c)
+        };
+        let files = ["1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg", "6.jpg"];
+        let mut reversed = files;
+        reversed.reverse();
+        assert_eq!(build(&files), build(&reversed));
+        assert_ne!(build(&files), files.map(String::from).to_vec());
+    }
+
+    #[test]
+    fn preregistered_item_keeps_its_id_when_found() {
+        let (mut c, root) = Collection::for_folder("/r", Sort::Name, 1);
+        let id = c.preregister(Path::new("/r/b.jpg")).unwrap();
+        assert!(!c.is_indexed(id));
+        // Before discovery its neighbours are found by key.
+        c.apply(batch(root, "/r", &[], &["a.jpg", "b.jpg", "c.jpg"], vec![]));
+        assert!(c.is_indexed(id));
+        assert_eq!(c.count(0xff), 3);
+        assert_eq!(c.rank(id, 0xff), Some(1));
+        assert_eq!(c.path(id), PathBuf::from("/r/b.jpg"));
+    }
+
+    #[test]
+    fn list_files_keep_line_order_and_skip_non_media() {
+        let mut c = Collection::for_list(Sort::Native, 0);
+        c.apply(Msg::Paths {
+            first_seq: 0,
+            paths: vec!["/x/2.jpg".into(), "/y/notes.txt".into(), "/x/1.png".into(), "C:\\w\\v.MP4".into()],
+        });
+        c.apply(Msg::Done);
+        assert_eq!(names(&c), ["2.jpg", "1.png", "v.MP4"]);
+        assert_eq!(c.stats.non_media_lines, 1);
+        assert_eq!(c.count(1 << Category::Video as u8), 1);
+    }
+
+    #[test]
+    fn navigation_history_filter_delete_and_undo() {
+        let mut c = Collection::for_list(Sort::Native, 0);
+        let paths = ["/a/0.jpg", "/a/1.mp4", "/a/2.jpg", "/a/3.jpg"];
+        c.apply(Msg::Paths { first_seq: 0, paths: paths.iter().map(|s| s.to_string()).collect() });
+        c.apply(Msg::Done);
+        let mut nav = Navigator::new(0xff);
+        let n0 = nav.next(&c).unwrap();
+        assert_eq!(c.name(n0), "0.jpg");
+        nav.next(&c);
+        let n2 = nav.next(&c).unwrap();
+        assert_eq!(c.name(n2), "2.jpg");
+        // Jump to the end, then Back returns to where we jumped from.
+        let last = c.at_rank(3, 0xff).unwrap();
+        nav.jump(last);
+        assert_eq!(nav.prev(&c), Some(n2));
+        assert_eq!(nav.next(&c), Some(last));
+        // Wrap around.
+        assert_eq!(nav.next(&c), Some(n0));
+        // Images only: the video is skipped.
+        nav.mask = 1 << Category::Image as u8;
+        let after = nav.next(&c).unwrap();
+        assert_eq!(c.name(after), "2.jpg");
+        // Delete current; the next one takes its place; undo restores it.
+        let next = nav.leave_deleted(&c).unwrap();
+        assert!(c.remove(after));
+        assert_eq!(c.name(next), "3.jpg");
+        assert_eq!(c.count(0xff), 3);
+        c.restore(after);
+        assert_eq!(c.rank(after, 0xff), Some(2));
+    }
+
+    #[test]
+    fn hash_matches_path_key_spelling() {
+        let expect = |dir: &str, name: &str| {
+            let mut h = xxhash_rust::xxh3::Xxh3::with_seed(9);
+            h.update(path_key(dir).as_bytes());
+            h.update(b"/");
+            h.update(path_key(name).as_bytes());
+            h.digest()
+        };
+        let long = "x".repeat(600);
+        for (d, n) in [("/a/b/", "C.jpg"), ("C:\\Fotos\\", "Äpfel.JPG"), ("/", "a.png"), (long.as_str(), "写真.jpg")] {
+            assert_eq!(path_hash(9, d, n), expect(d, n), "{d} {n}");
+        }
+    }
+
+    #[test]
+    fn date_order_newest_first() {
+        let (mut c, root) = Collection::for_folder("/r", Sort::Date, 0);
+        c.apply(Msg::Dir(DirBatch {
+            id: root,
+            path: "/r".into(),
+            seqpath: Box::new([]),
+            first_seq: 0,
+            files: [("old.jpg", 10), ("new.jpg", 30), ("mid.jpg", 20)]
+                .iter()
+                .map(|&(n, t)| FileEntry { name: n.into(), format: Format::Jpeg, mtime: t })
+                .collect(),
+            subdirs: vec![],
+            last: true,
+        }));
+        assert_eq!(names(&c), ["new.jpg", "mid.jpg", "old.jpg"]);
+    }
+}

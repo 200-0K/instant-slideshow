@@ -1,0 +1,405 @@
+//! Decoding a still image to pixels sized for the screen.
+//!
+//! Images are decoded *near* display size rather than at full resolution
+//! and scaled by the GPU: a 24 MP photo is 96 MB as RGBA but 4 MB at 1080p.
+//! JPEG goes further and decodes at 1/2, 1/4 or 1/8 scale inside the DCT,
+//! roughly halving decode time for large photos.  Full resolution is only
+//! decoded when the user zooms past the fit size.
+
+use std::io::{BufReader, Read};
+use std::path::Path;
+use std::sync::OnceLock;
+
+use fast_image_resize as fr;
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+
+use super::exif;
+use super::format::Format;
+
+/// Decoded pixels, rows packed: 1 (gray), 3 (RGB) or 4 (RGBA, straight
+/// alpha) bytes per pixel.  Fewer channels mean less memory and faster
+/// uploads; the renderer handles all three.
+pub struct Pixels {
+    pub width: u32,
+    pub height: u32,
+    pub channels: u8,
+    pub data: Vec<u8>,
+}
+
+impl Pixels {
+    pub fn bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    fn from_dynamic(img: DynamicImage) -> Pixels {
+        let (width, height) = (img.width(), img.height());
+        let (channels, data) = match img {
+            DynamicImage::ImageLuma8(b) => (1, b.into_raw()),
+            DynamicImage::ImageRgb8(b) => (3, b.into_raw()),
+            DynamicImage::ImageRgba8(b) => (4, b.into_raw()),
+            img if !img.color().has_alpha() && img.color().channel_count() <= 2 => (1, img.into_luma8().into_raw()),
+            img if !img.color().has_alpha() => (3, img.into_rgb8().into_raw()),
+            img => (4, img.into_rgba8().into_raw()),
+        };
+        Pixels { width, height, channels, data }
+    }
+}
+
+/// A decoded still: its pixels, and its full (upright) size, which differs
+/// from the pixels' size when it was decoded smaller to fit the screen.
+pub struct Still {
+    pub pixels: Pixels,
+    pub full_size: (u32, u32),
+}
+
+#[derive(Debug)]
+pub struct DecodeError(pub String);
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn err(e: impl std::fmt::Display) -> DecodeError {
+    DecodeError(e.to_string())
+}
+
+pub type Result<T> = std::result::Result<T, DecodeError>;
+
+/// Largest size with `size`'s aspect ratio inside `bound`, never larger
+/// than `size` itself unless `upscale`.
+pub fn fit(size: (u32, u32), bound: (u32, u32), upscale: bool) -> (u32, u32) {
+    let (w, h) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
+    let mut r = (f64::from(bound.0) / w).min(f64::from(bound.1) / h);
+    if !upscale {
+        r = r.min(1.0);
+    }
+    (((w * r).round() as u32).max(1), ((h * r).round() as u32).max(1))
+}
+
+/// Pixel budget for one decode; anything larger is refused rather than
+/// risking the allocation (a 1 GB image would otherwise be attempted).
+pub(crate) const MAX_ALLOC: u64 = 1 << 30;
+
+fn limits() -> Limits {
+    let mut l = Limits::default();
+    l.max_alloc = Some(MAX_ALLOC);
+    l
+}
+
+/// Decode `path` to fit inside `bound` (physical pixels), or at full
+/// resolution when `bound` is `None`.
+pub fn decode(path: &Path, format: Format, bound: Option<(u32, u32)>) -> Result<Still> {
+    match format {
+        Format::Jpeg => {
+            let data = std::fs::read(path).map_err(err)?;
+            decode_jpeg(&data, bound).or_else(|e| {
+                // jpeg-decoder does not do arithmetic coding or 12-bit; the
+                // image crate's decoder covers some of what it rejects.
+                log::debug!("scaled JPEG decode failed ({e}), using the general decoder");
+                let reader = ImageReader::new(std::io::Cursor::new(&data[..])).with_guessed_format().map_err(err)?;
+                generic_from_reader(reader, bound)
+            })
+        }
+        Format::Webp => {
+            let data = std::fs::read(path).map_err(err)?;
+            decode_webp(&data, bound).or_else(|e| {
+                log::debug!("libwebp decode failed ({e}), using the general decoder");
+                let reader = ImageReader::new(std::io::Cursor::new(&data[..])).with_guessed_format().map_err(err)?;
+                generic_from_reader(reader, bound)
+            })
+        }
+        Format::Svg => decode_svg(path, bound),
+        Format::Avif => decode_avif(path, bound),
+        Format::Jxl => {
+            let file = std::fs::File::open(path).map_err(err)?;
+            let dec = jxl_oxide::integration::JxlDecoder::new(BufReader::new(file)).map_err(err)?;
+            from_decoder(dec, bound)
+        }
+        Format::Raw => {
+            let img = rawler::analyze::extract_preview_pixels(path, &rawler::decoders::RawDecodeParams::default()).map_err(err)?;
+            let full = (img.width(), img.height());
+            Ok(Still { pixels: resize(Pixels::from_dynamic(img), bound)?, full_size: full })
+        }
+        Format::Video => Err(DecodeError("not an image".into())),
+        _ => {
+            register_extra_formats();
+            let reader = ImageReader::open(path).map_err(err)?.with_guessed_format().map_err(err)?;
+            generic_from_reader(reader, bound)
+        }
+    }
+}
+
+fn register_extra_formats() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(image_extras::register);
+}
+
+fn generic_from_reader<R: std::io::BufRead + std::io::Seek>(mut reader: ImageReader<R>, bound: Option<(u32, u32)>) -> Result<Still> {
+    reader.limits(limits());
+    let dec = reader.into_decoder().map_err(err)?;
+    from_decoder(dec, bound)
+}
+
+fn from_decoder(mut dec: impl ImageDecoder, bound: Option<(u32, u32)>) -> Result<Still> {
+    let orientation = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(dec).map_err(err)?;
+    img.apply_orientation(orientation);
+    let full = (img.width(), img.height());
+    Ok(Still { pixels: resize(Pixels::from_dynamic(img), bound)?, full_size: full })
+}
+
+/// Downscale to fit `bound` (never up: the GPU does that for free).
+pub fn resize(p: Pixels, bound: Option<(u32, u32)>) -> Result<Pixels> {
+    let Some(bound) = bound else {
+        return Ok(p);
+    };
+    let (tw, th) = fit((p.width, p.height), bound, false);
+    if (tw, th) == (p.width, p.height) {
+        return Ok(p);
+    }
+    let pt = match p.channels {
+        1 => fr::PixelType::U8,
+        3 => fr::PixelType::U8x3,
+        _ => fr::PixelType::U8x4,
+    };
+    let src = fr::images::Image::from_vec_u8(p.width, p.height, p.data, pt).map_err(err)?;
+    let mut dst = fr::images::Image::new(tw, th, pt);
+    // Lanczos would ring on hard edges; Catmull-Rom is sharp without it.
+    // Alpha is premultiplied during the resize, so transparent edges don't
+    // bleed colour.
+    let opts = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::CatmullRom));
+    fr::Resizer::new().resize(&src, &mut dst, &opts).map_err(err)?;
+    Ok(Pixels { width: tw, height: th, channels: p.channels, data: dst.into_vec() })
+}
+
+fn decode_jpeg(data: &[u8], bound: Option<(u32, u32)>) -> Result<Still> {
+    let meta = exif::read_jpeg_meta(data);
+    let mut dec = jpeg_decoder::Decoder::new(data);
+    dec.read_info().map_err(err)?;
+    let info = dec.info().ok_or_else(|| err("no JPEG header"))?;
+    let channels = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => 1,
+        jpeg_decoder::PixelFormat::RGB24 => 3,
+        other => return Err(DecodeError(format!("unsupported JPEG pixel format {other:?}"))),
+    };
+    let swaps = meta.orientation >= 5;
+    let stored = (u32::from(info.width), u32::from(info.height));
+    let upright = if swaps { (stored.1, stored.0) } else { stored };
+    let (w, h) = match bound {
+        Some(bound) => {
+            // The target in stored (pre-rotation) pixels.
+            let (tw, th) = fit(upright, bound, false);
+            let (tw, th) = if swaps { (th, tw) } else { (tw, th) };
+            let (sw, sh) = dec.scale(u16::try_from(tw).unwrap_or(u16::MAX), u16::try_from(th).unwrap_or(u16::MAX)).map_err(err)?;
+            (u32::from(sw), u32::from(sh))
+        }
+        None => stored,
+    };
+    let data = dec.decode().map_err(err)?;
+    let px = Pixels { width: w, height: h, channels, data };
+    let px = resize(px, bound.map(|b| if swaps { (b.1, b.0) } else { b }))?;
+    Ok(Still { pixels: orient(px, meta.orientation), full_size: upright })
+}
+
+/// The embedded EXIF preview of a JPEG, read from the first bytes of the
+/// file only.  `None` if it has none.  Already upright.
+pub fn jpeg_thumbnail(path: &Path) -> Option<Pixels> {
+    let mut head = Vec::with_capacity(70_000);
+    std::fs::File::open(path).ok()?.take(70_000).read_to_end(&mut head).ok()?;
+    let meta = exif::read_jpeg_meta(&head);
+    let thumb = &head[meta.thumbnail?];
+    let mut dec = jpeg_decoder::Decoder::new(thumb);
+    let data = dec.decode().ok()?;
+    let info = dec.info()?;
+    let channels = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => 1,
+        jpeg_decoder::PixelFormat::RGB24 => 3,
+        _ => return None,
+    };
+    let px = Pixels { width: u32::from(info.width), height: u32::from(info.height), channels, data };
+    Some(orient(px, meta.orientation))
+}
+
+/// Apply an EXIF orientation (1-8) to packed pixels.
+pub fn orient(p: Pixels, orientation: u16) -> Pixels {
+    if !(2..=8).contains(&orientation) {
+        return p;
+    }
+    let (w, h, c) = (p.width as usize, p.height as usize, p.channels as usize);
+    let swaps = orientation >= 5;
+    let (nw, nh) = if swaps { (h, w) } else { (w, h) };
+    let mut out = vec![0u8; p.data.len()];
+    for y in 0..h {
+        for x in 0..w {
+            // Destination of source pixel (x, y), per the EXIF definitions.
+            let (dx, dy) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (h - 1 - y, x),
+                7 => (h - 1 - y, w - 1 - x),
+                _ => (y, w - 1 - x), // 8
+            };
+            let s = (y * w + x) * c;
+            let d = (dy * nw + dx) * c;
+            out[d..d + c].copy_from_slice(&p.data[s..s + c]);
+        }
+    }
+    Pixels { width: nw as u32, height: nh as u32, channels: p.channels, data: out }
+}
+
+/// Still WebP through libwebp, which scales inside the decoder (about 1.7x
+/// faster than decoding full size and resizing).  Animated WebP goes
+/// through `anim` instead.
+fn decode_webp(data: &[u8], bound: Option<(u32, u32)>) -> Result<Still> {
+    use libwebp_sys as w;
+    // SAFETY: plain FFI on a config struct libwebp initialises itself; the
+    // output buffer is owned by libwebp until WebPFreeDecBuffer, and is
+    // copied out before that.
+    unsafe {
+        let mut cfg: w::WebPDecoderConfig = std::mem::zeroed();
+        if !w::WebPInitDecoderConfig(&mut cfg) {
+            return Err(err("libwebp version mismatch"));
+        }
+        if w::WebPGetFeatures(data.as_ptr(), data.len(), &mut cfg.input) != w::VP8StatusCode::VP8_STATUS_OK {
+            return Err(err("not a WebP file"));
+        }
+        let full = (cfg.input.width as u32, cfg.input.height as u32);
+        let alpha = cfg.input.has_alpha != 0;
+        let (tw, th) = bound.map_or(full, |b| fit(full, b, false));
+        if (tw, th) != full {
+            cfg.options.use_scaling = 1;
+            cfg.options.scaled_width = tw as i32;
+            cfg.options.scaled_height = th as i32;
+        }
+        cfg.output.colorspace = if alpha { w::WEBP_CSP_MODE::MODE_RGBA } else { w::WEBP_CSP_MODE::MODE_RGB };
+        let status = w::WebPDecode(data.as_ptr(), data.len(), &mut cfg);
+        if status != w::VP8StatusCode::VP8_STATUS_OK {
+            w::WebPFreeDecBuffer(&mut cfg.output);
+            return Err(DecodeError(format!("WebP decode failed: {status:?}")));
+        }
+        let rgba = &cfg.output.u.RGBA;
+        let channels: u8 = if alpha { 4 } else { 3 };
+        let (ow, oh) = (cfg.output.width as usize, cfg.output.height as usize);
+        let row = ow * channels as usize;
+        let mut out = Vec::with_capacity(row * oh);
+        for y in 0..oh {
+            let src = std::slice::from_raw_parts(rgba.rgba.add(y * rgba.stride as usize), row);
+            out.extend_from_slice(src);
+        }
+        w::WebPFreeDecBuffer(&mut cfg.output);
+        Ok(Still { pixels: Pixels { width: ow as u32, height: oh as u32, channels, data: out }, full_size: full })
+    }
+}
+
+fn decode_svg(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
+    use resvg::{tiny_skia, usvg};
+    // System fonts load the first time an SVG actually contains text.
+    static FONTS: OnceLock<usvg::FontdbResolver> = OnceLock::new();
+    let data = std::fs::read(path).map_err(err)?;
+    let resolvers = usvg::Resolvers { font: FONTS.get_or_init(usvg::FontdbResolver::system), ..usvg::Resolvers::default() };
+    let opt = usvg::Options { resources_dir: path.parent().map(Path::to_path_buf), ..usvg::Options::default() };
+    let tree = usvg::Tree::from_data(&data, &opt, &resolvers).map_err(err)?;
+    let size = tree.size();
+    let full = (size.width().ceil() as u32, size.height().ceil() as u32);
+    // Vector art is rendered at the size it is shown, upscaling included.
+    let (w, h) = match bound {
+        Some(b) => fit(full, b, true),
+        None => full,
+    };
+    let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or_else(|| err("SVG has no area"))?;
+    let t = tiny_skia::Transform::from_scale(w as f32 / size.width(), h as f32 / size.height());
+    resvg::render(&tree, t, &mut pixmap.as_mut());
+    let data = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    Ok(Still { pixels: Pixels { width: w, height: h, channels: 4, data }, full_size: full })
+}
+
+fn decode_avif(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
+    let data = std::fs::read(path).map_err(err)?;
+    let img = avif_decode::Decoder::from_avif(&data).map_err(err)?.to_image().map_err(err)?;
+    let px = match img {
+        avif_decode::Image::Rgb8(i) => {
+            let (w, h) = (i.width() as u32, i.height() as u32);
+            Pixels { width: w, height: h, channels: 3, data: i.pixels().flat_map(|p| [p.r, p.g, p.b]).collect() }
+        }
+        avif_decode::Image::Rgba8(i) => {
+            let (w, h) = (i.width() as u32, i.height() as u32);
+            Pixels { width: w, height: h, channels: 4, data: i.pixels().flat_map(|p| [p.r, p.g, p.b, p.a]).collect() }
+        }
+        avif_decode::Image::Rgb16(i) => {
+            let (w, h) = (i.width() as u32, i.height() as u32);
+            let to8 = |v: u16| (v >> 8) as u8;
+            Pixels { width: w, height: h, channels: 3, data: i.pixels().flat_map(|p| [to8(p.r), to8(p.g), to8(p.b)]).collect() }
+        }
+        avif_decode::Image::Rgba16(i) => {
+            let (w, h) = (i.width() as u32, i.height() as u32);
+            let to8 = |v: u16| (v >> 8) as u8;
+            Pixels { width: w, height: h, channels: 4, data: i.pixels().flat_map(|p| [to8(p.r), to8(p.g), to8(p.b), to8(p.a)]).collect() }
+        }
+        avif_decode::Image::Gray8(i) => {
+            let (w, h) = (i.width() as u32, i.height() as u32);
+            Pixels { width: w, height: h, channels: 1, data: i.pixels().map(|p| p.value()).collect() }
+        }
+        avif_decode::Image::Gray16(i) => {
+            let (w, h) = (i.width() as u32, i.height() as u32);
+            Pixels { width: w, height: h, channels: 1, data: i.pixels().map(|p| (p.value() >> 8) as u8).collect() }
+        }
+    };
+    let full = (px.width, px.height);
+    Ok(Still { pixels: resize(px, bound)?, full_size: full })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_keeps_aspect_and_never_upscales() {
+        assert_eq!(fit((6000, 4000), (1920, 1080), false), (1620, 1080));
+        assert_eq!(fit((100, 50), (1920, 1080), false), (100, 50));
+        assert_eq!(fit((100, 50), (1920, 1080), true), (1920, 960));
+    }
+
+    #[test]
+    fn orientation_matches_exif_definitions() {
+        // 2x1 image: pixel values 1, 2.
+        let px = || Pixels { width: 2, height: 1, channels: 1, data: vec![1, 2] };
+        let o6 = orient(px(), 6); // rotate 90 CW: becomes 1x2, top=1
+        assert_eq!((o6.width, o6.height, o6.data.clone()), (1, 2, vec![1, 2]));
+        let o8 = orient(px(), 8); // rotate 90 CCW: top=2
+        assert_eq!((o8.width, o8.height, o8.data.clone()), (1, 2, vec![2, 1]));
+        assert_eq!(orient(px(), 2).data, vec![2, 1]);
+        assert_eq!(orient(px(), 3).data, vec![2, 1]);
+        assert_eq!(orient(px(), 1).data, vec![1, 2]);
+    }
+
+    #[test]
+    fn jpeg_decodes_scaled_and_upright() {
+        // 64x32 JPEG with orientation 6 (to show as 32x64).
+        let img = image::RgbImage::from_fn(64, 32, |x, _| image::Rgb([x as u8 * 4, 0, 0]));
+        let mut plain = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut plain).encode_image(&img).unwrap();
+        // Splice an EXIF APP1 (orientation 6, no thumbnail) after SOI.
+        let exif = crate::media::exif::tests::fake_jpeg_app1(6);
+        let mut jpeg = plain[..2].to_vec();
+        jpeg.extend_from_slice(&exif);
+        jpeg.extend_from_slice(&plain[2..]);
+        let full = decode_jpeg(&jpeg, None).unwrap();
+        assert_eq!((full.pixels.width, full.pixels.height), (32, 64));
+        assert_eq!(full.full_size, (32, 64));
+        let small = decode_jpeg(&jpeg, Some((16, 16))).unwrap();
+        assert_eq!((small.pixels.width, small.pixels.height), (8, 16));
+        // Left edge of the stored image (dark) is now the top.
+        assert!(small.pixels.data[0] < small.pixels.data[small.pixels.data.len() - 3]);
+    }
+}

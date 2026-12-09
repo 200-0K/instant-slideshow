@@ -1,0 +1,499 @@
+//! Settings and recent sessions, in one JSON file in the per-user config
+//! folder (`%APPDATA%\InstantSlideshow\state.json`,
+//! `~/.config/instant-slideshow/state.json`).
+//!
+//! The desktop app and the LAN server (`--serve`) both read and write it, so
+//! every change is a locked read-modify-write (`Store::edit`): two writers
+//! that each loaded the file and saved their own copy would silently drop
+//! each other's changes.  Saves are atomic (temp file, fsync, rename) and
+//! the previous good copy is kept as `state.json.bak` for `load` to fall
+//! back on if the main file is ever unreadable.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::collection::{Sort, path_key};
+use crate::media::format::ALL_CATEGORIES;
+
+pub const DEFAULT_DURATION: f64 = 30.0;
+pub const MIN_DURATION: f64 = 0.1;
+pub const MAX_DURATION: f64 = 3600.0;
+const MAX_RECENTS: usize = 50;
+
+/// Slide duration in seconds, clamped to the supported range.
+pub fn clamp_duration(seconds: f64) -> f64 {
+    if seconds.is_nan() { DEFAULT_DURATION } else { seconds.clamp(MIN_DURATION, MAX_DURATION) }
+}
+
+/// Move a duration by whole seconds, as the +/- controls do.  Steps stop at
+/// 1 s but never raise a shorter duration set on the command line.
+pub fn step_duration(seconds: f64, steps: i32) -> f64 {
+    let floor = seconds.min(1.0);
+    (seconds + f64::from(steps)).clamp(floor, MAX_DURATION)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    Folder,
+    List,
+}
+
+/// One slideshow: a source played in one order, with its own position.  The
+/// same folder in two orders is two sessions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    pub source: PathBuf,
+    pub kind: SourceKind,
+    pub sort: Sort,
+    pub duration: f64,
+    /// Random order's seed; a session keeps it for life so its order and
+    /// saved position stay meaningful.
+    pub seed: u64,
+    #[serde(default = "yes")]
+    pub recursive: bool,
+    #[serde(default = "all_categories")]
+    pub filter: u8,
+    #[serde(default)]
+    pub last_path: Option<PathBuf>,
+    /// 0-based position of `last_path` when it was saved (display, and the
+    /// fallback position if that file is gone).
+    #[serde(default)]
+    pub last_index: Option<usize>,
+    #[serde(default)]
+    pub total: Option<usize>,
+    /// Unix seconds.
+    #[serde(default)]
+    pub last_used: i64,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn all_categories() -> u8 {
+    ALL_CATEGORIES
+}
+
+impl Session {
+    pub fn new(source: PathBuf, kind: SourceKind, sort: Sort, duration: f64, recursive: bool) -> Session {
+        Session {
+            source,
+            kind,
+            sort,
+            duration: clamp_duration(duration),
+            seed: fresh_seed(),
+            recursive,
+            filter: ALL_CATEGORIES,
+            last_path: None,
+            last_index: None,
+            total: None,
+            last_used: now(),
+        }
+    }
+
+    pub fn same_as(&self, source: &Path, sort: Sort) -> bool {
+        self.sort == sort && path_key(&self.source.to_string_lossy()) == path_key(&source.to_string_lossy())
+    }
+
+    /// Forget the position and deal a new random order ("start fresh").
+    pub fn restart(&mut self) {
+        self.seed = fresh_seed();
+        self.last_path = None;
+        self.last_index = None;
+    }
+
+    pub fn name(&self) -> String {
+        self.source.file_name().map_or_else(|| self.source.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
+    }
+
+    /// One-line summary: "stopped at 42/1500 (3%) • 30s • Random • 5m ago".
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        match (self.last_index, self.total) {
+            (Some(i), Some(t)) if self.last_path.is_some() && t > 0 => {
+                let pct = ((i as f64 / t as f64) * 100.0).round();
+                parts.push(format!("stopped at {}/{} ({pct}%)", group(i + 1), group(t)));
+            }
+            (_, Some(t)) => parts.push(format!("{} items", group(t))),
+            _ => parts.push("not started".to_owned()),
+        }
+        parts.push(format!("{}s", trim_float(self.duration)));
+        parts.push(self.sort.label(self.kind == SourceKind::List).to_owned());
+        let ago = format_ago(self.last_used, now());
+        if !ago.is_empty() {
+            parts.push(ago);
+        }
+        parts.join(" • ")
+    }
+}
+
+pub fn fresh_seed() -> u64 {
+    // RandomState is seeded from the OS's entropy source.
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(std::time::SystemTime::now())
+}
+
+pub fn now() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+/// "1,500,000".
+pub fn group(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "30", "0.5": a duration as typed, without a trailing ".0".
+pub fn trim_float(v: f64) -> String {
+    let s = format!("{:.1}", v);
+    s.strip_suffix(".0").map_or(s.clone(), str::to_owned)
+}
+
+pub fn format_ago(then: i64, now: i64) -> String {
+    if then <= 0 {
+        return String::new();
+    }
+    let s = (now - then).max(0);
+    match s {
+        0..60 => "just now".to_owned(),
+        60..3600 => format!("{}m ago", s / 60),
+        3600..86_400 => format!("{}h ago", s / 3600),
+        86_400..2_592_000 => format!("{}d ago", s / 86_400),
+        _ => jiff::Timestamp::from_second(then)
+            .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d").to_string())
+            .unwrap_or_default(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Defaults for new sessions.
+    pub duration: f64,
+    pub sort: Sort,
+    pub recursive: bool,
+    pub include_cloud_files: bool,
+    pub include_hidden: bool,
+    /// Video volume 0-100, and mute.
+    pub volume: f64,
+    pub muted: bool,
+    /// Decoded-image cache, in megabytes.
+    pub cache_mb: u32,
+    /// Animations whose frames fit in this many megabytes are kept whole
+    /// (free looping); longer ones are streamed.
+    pub animation_budget_mb: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            duration: DEFAULT_DURATION,
+            sort: Sort::Random,
+            recursive: true,
+            include_cloud_files: false,
+            include_hidden: false,
+            volume: 100.0,
+            muted: false,
+            cache_mb: 384,
+            animation_budget_mb: 256,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub settings: Settings,
+    /// Most recently used first.
+    pub recents: Vec<Session>,
+}
+
+impl State {
+    pub fn find(&self, source: &Path, sort: Sort) -> Option<&Session> {
+        self.recents.iter().find(|s| s.same_as(source, sort))
+    }
+
+    /// Record a session (new or updated) as the most recent.
+    pub fn upsert(&mut self, mut session: Session) {
+        session.last_used = now();
+        self.recents.retain(|s| !s.same_as(&session.source, session.sort));
+        self.recents.insert(0, session);
+        self.recents.truncate(MAX_RECENTS);
+    }
+
+    pub fn remove(&mut self, source: &Path, sort: Sort) {
+        self.recents.retain(|s| !s.same_as(source, sort));
+    }
+}
+
+/// Handle on the state file.
+#[derive(Clone)]
+pub struct Store {
+    path: PathBuf,
+}
+
+impl Store {
+    pub fn new(path: PathBuf) -> Store {
+        Store { path }
+    }
+
+    /// The per-user default location.
+    pub fn default_location() -> Option<Store> {
+        let base = dirs::config_dir()?;
+        let dir = if cfg!(windows) || cfg!(target_os = "macos") { "InstantSlideshow" } else { "instant-slideshow" };
+        Some(Store::new(base.join(dir).join("state.json")))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn sibling(&self, ext: &str) -> PathBuf {
+        let mut p = self.path.clone().into_os_string();
+        p.push(ext);
+        PathBuf::from(p)
+    }
+
+    pub fn exists(&self) -> bool {
+        self.path.exists()
+    }
+
+    /// Current state; a missing file is the default state, a damaged one
+    /// falls back to the backup copy.
+    pub fn load(&self) -> State {
+        for path in [self.path.clone(), self.sibling(".bak")] {
+            match fs::read(&path) {
+                Ok(data) => match serde_json::from_slice::<State>(&data) {
+                    Ok(mut state) => {
+                        state.settings.duration = clamp_duration(state.settings.duration);
+                        return state;
+                    }
+                    Err(e) => log::warn!("{} is damaged ({e}); trying the backup", path.display()),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => log::warn!("cannot read {}: {e}", path.display()),
+            }
+        }
+        State::default()
+    }
+
+    fn save(&self, state: &State) -> std::io::Result<()> {
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let tmp = self.sibling(".tmp");
+        let data = serde_json::to_vec_pretty(state).map_err(std::io::Error::other)?;
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&data)?;
+            f.sync_all()?; // survive power loss, not just a crash
+        }
+        if self.path.exists() {
+            // Keep the last good copy for `load` to fall back on.
+            if let Err(e) = fs::copy(&self.path, self.sibling(".bak")) {
+                log::warn!("could not back up {}: {e}", self.path.display());
+            }
+        }
+        replace(&tmp, &self.path)
+    }
+
+    /// Exclusive lock shared with every other process using this file.  Best
+    /// effort: a file system that cannot lock, or a holder stuck for longer
+    /// than the timeout, lets the edit go ahead rather than lose it.
+    fn lock(&self) -> Option<File> {
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir).ok()?;
+        }
+        let f = OpenOptions::new().create(true).truncate(false).write(true).open(self.sibling(".lock")).ok()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Some(f),
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    log::warn!("could not lock {}: {e:?}", self.path.display());
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Load, change and save under the lock.  Saves only if something
+    /// changed; returns the state as saved.
+    pub fn edit(&self, change: impl FnOnce(&mut State)) -> State {
+        let _lock = self.lock();
+        let mut state = self.load();
+        let before = state.clone();
+        change(&mut state);
+        if state != before
+            && let Err(e) = self.save(&state)
+        {
+            log::warn!("could not save {}: {e}", self.path.display());
+        }
+        state
+    }
+}
+
+/// `fs::rename` that rides out a brief Windows sharing violation (the other
+/// process reading the file at that moment).
+fn replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match fs::rename(src, dst) {
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 10 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}
+
+// --- Import from the Python version -------------------------------------
+
+fn legacy_time(iso: &str) -> i64 {
+    iso.parse::<jiff::civil::DateTime>()
+        .ok()
+        .and_then(|dt| dt.to_zoned_datetime(jiff::tz::TimeZone::system()).ok())
+        .map_or(0, |z| z.timestamp().as_second())
+}
+
+/// Sessions from the Python version's `recents.json`: list file, duration,
+/// order and the image it stopped at.  Its random order came from Python's
+/// shuffle and is not reproduced; the session resumes on the same image.
+pub fn import_legacy(path: &Path) -> std::io::Result<Vec<Session>> {
+    let data = fs::read(path)?;
+    let entries: Vec<serde_json::Value> = serde_json::from_slice(&data).map_err(std::io::Error::other)?;
+    // Field by field: the old app tolerated hand-edited files, so one bad
+    // field drops that field, not the session.
+    Ok(entries
+        .iter()
+        .filter_map(|v| {
+            let path = v.get("path")?.as_str().filter(|p| !p.is_empty())?;
+            let text = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty());
+            let count = |k: &str| v.get(k).and_then(serde_json::Value::as_u64).and_then(|n| usize::try_from(n).ok());
+            let sort = match text("sort") {
+                Some("name") => Sort::Name,
+                Some("file") => Sort::Native,
+                _ => Sort::Random,
+            };
+            let duration = v.get("duration").and_then(serde_json::Value::as_f64).unwrap_or(DEFAULT_DURATION);
+            let mut s = Session::new(PathBuf::from(path), SourceKind::List, sort, duration, true);
+            s.last_path = text("last_image").map(PathBuf::from);
+            s.last_index = count("last_index");
+            s.total = count("total");
+            s.last_used = text("last_used").map_or(0, legacy_time);
+            Some(s)
+        })
+        .collect())
+}
+
+/// On first run, bring over the Python version's sessions if its
+/// `recents.json` is next to the program or in the working folder.
+pub fn import_legacy_once(store: &Store, candidates: &[PathBuf]) -> Option<usize> {
+    if store.exists() {
+        return None;
+    }
+    let file = candidates.iter().find(|p| p.is_file())?;
+    match import_legacy(file) {
+        Ok(sessions) => {
+            let n = sessions.len();
+            store.edit(|st| {
+                for s in sessions.into_iter().rev() {
+                    let last_used = s.last_used;
+                    st.upsert(s);
+                    st.recents[0].last_used = last_used;
+                }
+            });
+            log::info!("imported {n} sessions from {}", file.display());
+            Some(n)
+        }
+        Err(e) => {
+            log::warn!("could not import {}: {e}", file.display());
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_round_trips_and_keeps_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("cfg").join("state.json"));
+        assert_eq!(store.load(), State::default());
+        store.edit(|st| st.upsert(Session::new("/a".into(), SourceKind::Folder, Sort::Name, 5.0, true)));
+        store.edit(|st| st.upsert(Session::new("/b".into(), SourceKind::List, Sort::Random, 0.01, true)));
+        let st = store.load();
+        assert_eq!(st.recents.len(), 2);
+        assert_eq!(st.recents[0].source, PathBuf::from("/b"));
+        assert_eq!(st.recents[0].duration, MIN_DURATION);
+        // Damage the main file: the backup (previous save) is used.
+        fs::write(store.path(), b"{not json").unwrap();
+        assert_eq!(store.load().recents.len(), 1);
+    }
+
+    #[test]
+    fn sessions_are_per_source_and_order() {
+        let mut st = State::default();
+        st.upsert(Session::new("/a".into(), SourceKind::Folder, Sort::Name, 5.0, true));
+        st.upsert(Session::new("/a".into(), SourceKind::Folder, Sort::Random, 5.0, true));
+        st.upsert(Session::new("/a/".into(), SourceKind::Folder, Sort::Name, 7.0, true));
+        assert_eq!(st.recents.len(), 2);
+        assert_eq!(st.find(Path::new("/a"), Sort::Name).unwrap().duration, 7.0);
+    }
+
+    #[test]
+    fn imports_python_recents() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("recents.json");
+        fs::write(
+            &legacy,
+            r#"[{"path": "C:\\lists\\a.txt", "last_used": "2025-01-02T03:04:05", "duration": 7.5,
+                 "sort": "file", "seed": 3, "last_image": "C:\\p\\x.jpg", "last_index": 41, "total": 100},
+                {"path": "/b.txt", "sort": "bogus", "duration": "x"},
+                {"nonsense": true}]"#,
+        )
+        .unwrap();
+        let store = Store::new(dir.path().join("new").join("state.json"));
+        assert_eq!(import_legacy_once(&store, std::slice::from_ref(&legacy)), Some(2));
+        let st = store.load();
+        let a = &st.recents[0];
+        assert_eq!(a.kind, SourceKind::List);
+        assert_eq!(a.sort, Sort::Native);
+        assert_eq!(a.duration, 7.5);
+        assert_eq!(a.last_index, Some(41));
+        assert!(a.last_used > 0);
+        assert_eq!(st.recents[1].sort, Sort::Random);
+        // Only ever once.
+        assert_eq!(import_legacy_once(&store, &[legacy]), None);
+    }
+
+    #[test]
+    fn text_helpers() {
+        assert_eq!(group(1_500_000), "1,500,000");
+        assert_eq!(group(999), "999");
+        assert_eq!(trim_float(30.0), "30");
+        assert_eq!(trim_float(0.5), "0.5");
+        assert_eq!(step_duration(0.5, -1), 0.5);
+        assert_eq!(step_duration(5.0, -10), 1.0);
+        assert_eq!(format_ago(100, 130), "just now");
+        assert_eq!(format_ago(100, 100 + 7200), "2h ago");
+    }
+}

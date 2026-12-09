@@ -1,0 +1,40 @@
+[package]
+name = "instant-slideshow"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "GPL-3.0-or-later"
+description = "A fast, minimal slideshow and media viewer for huge folders"
+repository = "https://github.com/200-0K/instant-slideshow"
+default-run = "instant-slideshow"
+
+[dependencies]
+avif-decode = { version = "3.0.0", default-features = false }
+dirs = "7.0.0"
+encoding_rs = "0.8.44"
+fast_image_resize = "6.2.0"
+image = { version = "0.25.10", default-features = false, features = ["gif", "png", "webp", "bmp", "tiff", "tga", "ico", "qoi", "pnm", "jpeg"] }
+image-extras = "0.1.1"
+jiff = "1.1.0"
+jpeg-decoder = "0.3.2"
+jxl-oxide = { version = "0.12.6", features = ["image"] }
+libwebp-sys = "0.14"
+log = "0.4.35"
+rawler = "0.8.0"
+resvg = "0.51.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# Decoders are the hot path: keep them optimised even in debug builds so
+# day-to-day runs behave like the real thing.
+[profile.dev.package."*"]
+opt-level = 3
+
+[dev-dependencies]
+tempfile = "3.27.0"
