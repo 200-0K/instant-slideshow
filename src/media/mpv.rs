@@ -404,10 +404,12 @@ impl Render {
     }
 
     /// Draw the current frame into framebuffer `fbo` of `w`×`h` pixels,
-    /// top row first (as textures are sampled).
+    /// top row at y = 0 (as textures are sampled).
     pub fn render(&self, fbo: u32, w: u32, h: u32) -> Result<(), String> {
         let mut target = GlFbo { fbo: fbo as c_int, w: w as c_int, h: h as c_int, internal_format: 0 };
-        let mut flip: c_int = 1;
+        // Unflipped, mpv puts the picture's top row at y = 0 of a framebuffer
+        // object: texel row 0, which is the top as egui samples textures.
+        let mut flip: c_int = 0;
         let mut params = [
             RenderParam { kind: RENDER_PARAM_OPENGL_FBO, data: (&raw mut target).cast() },
             RenderParam { kind: RENDER_PARAM_FLIP_Y, data: (&raw mut flip).cast() },
