@@ -9,21 +9,36 @@ repository = "https://github.com/200-0K/instant-slideshow"
 default-run = "instant-slideshow"
 
 [dependencies]
+arboard = "3.7"
 avif-decode = { version = "3.0.0", default-features = false }
+clap = { version = "4.6", features = ["derive"] }
 dirs = "7.0.0"
+egui = { version = "0.38", features = ["default_fonts"] }
+egui-winit = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
+egui_glow = { version = "0.38", features = ["winit"] }
+egui_system_font_provider = "0.38"
 encoding_rs = "0.8.44"
 fast_image_resize = "6.2.0"
+glow = "0.17"
+glutin = "0.32.3"
+glutin-winit = "0.5.0"
 image = { version = "0.25.10", default-features = false, features = ["gif", "png", "webp", "bmp", "tiff", "tga", "ico", "qoi", "pnm", "jpeg"] }
 image-extras = "0.1.1"
 jiff = "1.1.0"
 jpeg-decoder = "0.3.2"
 jxl-oxide = { version = "0.12.6", features = ["image"] }
+libloading = "0.8"
 libwebp-sys = "0.14"
 log = "0.4.35"
+opener = { version = "0.9", features = ["reveal"] }
+raw-window-handle = "0.6"
 rawler = "0.8.0"
 resvg = "0.51.0"
+rfd = "0.18"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+trash = "5.4"
+winit = "0.30.13"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
 [profile.release]
@@ -35,6 +50,9 @@ strip = true
 # day-to-day runs behave like the real thing.
 [profile.dev.package."*"]
 opt-level = 3
+# Like release: rav1d's debug assertions deadlock its worker threads.
+debug-assertions = false
+overflow-checks = false
 
 [dev-dependencies]
 tempfile = "3.27.0"

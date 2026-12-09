@@ -1,0 +1,709 @@
+//! The slideshow: what is shown, what is decoded next, and what the keys do.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crate::collection::{Navigator, Sort};
+use crate::media::format::{ALL_CATEGORIES, Category, Format};
+use crate::media::loader::{self, Job, Loader, Output, Wake, Want};
+use crate::media::still::fit;
+use crate::store::{self, Session, Settings};
+
+use super::gfx::Gfx;
+use super::ops::{self, Ops, Reply, Request};
+use super::slides::{AnimPlayer, Cache, Img};
+use super::source::{self, Source};
+use super::texture::Graveyard;
+
+/// Something the user asked for, by key, mouse or button.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Next,
+    Prev,
+    First,
+    Last,
+    Skip(i64),
+    JumpRank(usize),
+    TogglePause,
+    Zoom(f32, Option<egui::Pos2>),
+    ZoomReset,
+    Pan(egui::Vec2),
+    Rotate(i32),
+    Copy,
+    Delete,
+    Undo,
+    Mute,
+    Duration(i32),
+    Filter(u8),
+    ToggleScrubber,
+    Reveal,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct View {
+    /// 1.0 = fit the window.
+    pub zoom: f32,
+    pub pan: egui::Vec2,
+    /// Clockwise quarter turns.
+    pub turns: u8,
+}
+
+pub struct Deleted {
+    pub id: u32,
+    pub path: PathBuf,
+    pub name: String,
+}
+
+/// A slide with no picture yet keeps the previous one on screen this long,
+/// so fast decodes swap instantly instead of flashing black.
+pub const HOLD_PREVIOUS: Duration = Duration::from_millis(150);
+/// A file that cannot be shown is skipped after this long.
+const FAILED_SLIDE: Duration = Duration::from_secs(2);
+/// Chrome stays this long after the last mouse movement, then fades.
+pub const CHROME_HOLD: Duration = Duration::from_millis(1500);
+pub const CHROME_FADE: Duration = Duration::from_millis(300);
+const TOAST: Duration = Duration::from_millis(2500);
+/// How much scan work to fold in per event-loop turn.
+const DRAIN_BUDGET: Duration = Duration::from_millis(4);
+
+pub struct Viewer {
+    pub session: Session,
+    pub src: Source,
+    pub nav: Navigator,
+    /// The resume file is gone: start at its old position instead.
+    resume_rank: Option<usize>,
+    loader: Loader,
+    ops: Ops,
+    /// Decode size: the screen, so going fullscreen needs no new decode.
+    pub bound: (u32, u32),
+    pub max_texture: u32,
+    pub cache: Cache,
+    pub players: HashMap<u32, AnimPlayer>,
+    pub graveyard: Graveyard,
+    /// The current slide and the ones prefetched around it.
+    keep: Vec<u32>,
+    plan_needed: bool,
+    planned_at: Instant,
+    /// When the current slide's picture first appeared (the slide clock).
+    pub shown_at: Option<Instant>,
+    pub nav_at: Instant,
+    /// The last slide drawn with a picture, kept briefly while the next loads.
+    pub last_drawn: Option<u32>,
+    pub paused: bool,
+    paused_elapsed: Duration,
+    pub view: View,
+    /// Centre of the area the slide is laid out in, from the last frame
+    /// (zooming about the pointer needs it).
+    pub stage_center: Option<egui::Pos2>,
+    pub activity: Instant,
+    pub scrubber: bool,
+    /// Rank under the scrubber while it is dragged.
+    pub scrub: Option<usize>,
+    undo: Vec<Deleted>,
+    pub toast: Option<(String, Instant)>,
+    pub dirty: bool,
+    pub session_dirty: bool,
+    pub failures: u32,
+}
+
+impl Viewer {
+    pub fn new(mut session: Session, settings: &Settings, wake: Wake, bound: (u32, u32)) -> Viewer {
+        let src = source::open(&session, settings, wake.clone());
+        let resume_rank = if src.start.is_none() && session.last_path.is_some() { session.last_index } else { None };
+        let mask = if session.filter & ALL_CATEGORIES == 0 { ALL_CATEGORIES } else { session.filter & ALL_CATEGORIES };
+        session.filter = mask;
+        let now = Instant::now();
+        Viewer {
+            nav: Navigator::new(mask),
+            resume_rank,
+            loader: Loader::new(Loader::default_workers(), settings.animation_budget_mb as usize * (1 << 20), wake.clone()),
+            ops: Ops::new(wake),
+            bound,
+            max_texture: 8192,
+            cache: Cache::new(settings.cache_mb.max(64) as usize * (1 << 20)),
+            players: HashMap::new(),
+            graveyard: Graveyard::default(),
+            keep: Vec::new(),
+            plan_needed: true,
+            planned_at: now,
+            shown_at: None,
+            nav_at: now,
+            last_drawn: None,
+            paused: false,
+            paused_elapsed: Duration::ZERO,
+            view: View { zoom: 1.0, ..View::default() },
+            stage_center: None,
+            activity: now,
+            scrubber: false,
+            scrub: None,
+            undo: Vec::new(),
+            toast: None,
+            dirty: true,
+            session_dirty: false,
+            failures: 0,
+            session,
+            src,
+        }
+    }
+
+    pub fn current(&self) -> Option<u32> {
+        self.nav.current
+    }
+
+    /// How long the current slide has shown, while paused.
+    pub fn paused_elapsed(&self) -> Duration {
+        self.paused_elapsed
+    }
+
+    pub fn duration(&self) -> Duration {
+        Duration::from_secs_f64(self.session.duration)
+    }
+
+    pub fn set_bound(&mut self, bound: (u32, u32)) {
+        if bound != self.bound && bound.0 > 0 && bound.1 > 0 {
+            self.bound = bound;
+            self.plan_needed = true;
+        }
+    }
+
+    pub fn toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+        self.dirty = true;
+    }
+
+    // --- The event-loop turn ------------------------------------------
+
+    /// Fold in whatever arrived (scan results, decodes, file operations),
+    /// advance animations and the slideshow.  `gfx` is `None` until the
+    /// window exists.
+    pub fn pump(&mut self, mut gfx: Option<&mut Gfx>, now: Instant) {
+        let before = (self.src.coll.len(), self.src.coll.done);
+        {
+            let coll = &mut self.src.coll;
+            self.src.inbox.drain(DRAIN_BUDGET, |m| coll.apply(m));
+        }
+        let grew = (self.src.coll.len(), self.src.coll.done) != before;
+        if grew {
+            self.dirty = true; // the position counter
+        }
+        self.try_start();
+        // Prefetch neighbours change as the scan inserts items; re-plan at a
+        // gentle pace while it runs.
+        if grew && now.duration_since(self.planned_at) > Duration::from_millis(250) {
+            self.plan_needed = true;
+        }
+
+        for done in self.loader.poll().collect::<Vec<_>>() {
+            self.on_decoded(done, gfx.as_deref_mut());
+        }
+        for reply in self.ops.poll().collect::<Vec<_>>() {
+            self.on_reply(reply);
+        }
+
+        let cur = self.nav.current;
+        for (&id, p) in &mut self.players {
+            let active = Some(id) == cur;
+            if p.receive(gfx.as_deref_mut(), active, &mut self.graveyard) && active {
+                self.dirty = true;
+            }
+            if active && p.tick(now, &mut self.graveyard) {
+                self.dirty = true;
+            }
+        }
+
+        if let Some(id) = cur
+            && self.shown_at.is_none()
+            && self.has_picture(id)
+        {
+            self.shown_at = Some(now - self.paused_elapsed.min(self.duration()));
+            self.paused_elapsed = Duration::ZERO;
+            self.dirty = true;
+        }
+
+        if let Some(due) = self.slide_due()
+            && now >= due
+        {
+            self.step(true, now);
+        }
+        if self.plan_needed {
+            self.plan(now);
+        }
+        if let Some(gfx) = gfx {
+            self.cache.upload_all(gfx);
+        }
+        if self.toast.as_ref().is_some_and(|(_, at)| now.duration_since(*at) > TOAST) {
+            self.toast = None;
+            self.dirty = true;
+        }
+    }
+
+    /// The next moment something will change on its own.
+    pub fn deadline(&self, now: Instant) -> Option<Instant> {
+        let mut d: Option<Instant> = None;
+        let mut at = |t: Instant| d = Some(d.map_or(t, |x| x.min(t)));
+        if let Some(t) = self.slide_due() {
+            at(t);
+        }
+        if let Some(p) = self.nav.current.and_then(|id| self.players.get(&id))
+            && let Some(t) = p.next_frame_at()
+        {
+            at(t);
+        }
+        if self.nav.current.is_some_and(|id| !self.has_picture(id)) && now < self.nav_at + HOLD_PREVIOUS {
+            at(self.nav_at + HOLD_PREVIOUS);
+        }
+        let quiet = now.duration_since(self.activity);
+        if quiet < CHROME_HOLD {
+            at(self.activity + CHROME_HOLD);
+        } else if quiet < CHROME_HOLD + CHROME_FADE {
+            at(now + Duration::from_millis(16));
+        }
+        if let Some((_, t)) = &self.toast {
+            at(*t + TOAST);
+        }
+        // The slide's progress line moves; a few updates a second is plenty.
+        if self.shown_at.is_some() && !self.paused && self.chrome_alpha(now) > 0.0 {
+            at(now + Duration::from_millis(250));
+        }
+        d
+    }
+
+    pub fn chrome_alpha(&self, now: Instant) -> f32 {
+        if self.nav.current.is_none() || self.scrubber {
+            return 1.0;
+        }
+        let quiet = now.duration_since(self.activity);
+        if quiet <= CHROME_HOLD { 1.0 } else { 1.0 - ((quiet - CHROME_HOLD).as_secs_f32() / CHROME_FADE.as_secs_f32()).min(1.0) }
+    }
+
+    fn try_start(&mut self) {
+        if self.nav.current.is_some() {
+            return;
+        }
+        let coll = &self.src.coll;
+        let mask = self.nav.mask;
+        let id = if let Some(id) = self.src.start.take() {
+            self.nav.jump(id);
+            self.nav.hint = self.session.last_index;
+            self.went_to(Instant::now());
+            return;
+        } else if let Some(rank) = self.resume_rank {
+            let settled_order = matches!(coll.sort(), Sort::Name | Sort::Native);
+            let ready = coll.done || (settled_order && coll.at_rank(rank, mask).is_some_and(|id| coll.is_settled(id)));
+            if !ready {
+                return;
+            }
+            self.resume_rank = None;
+            coll.at_rank(rank.min(coll.count(mask).saturating_sub(1)), mask)
+        } else {
+            coll.start_item(mask).or_else(|| if coll.done { coll.at_rank(0, mask) } else { None })
+        };
+        if let Some(id) = id {
+            self.nav.jump(id);
+            self.went_to(Instant::now());
+        }
+    }
+
+    /// Bookkeeping after the current slide changed.
+    fn went_to(&mut self, now: Instant) {
+        self.shown_at = None;
+        self.nav_at = now;
+        self.view = View { zoom: 1.0, ..View::default() };
+        self.plan_needed = true;
+        self.dirty = true;
+        self.session_dirty = true;
+        self.paused_elapsed = Duration::ZERO;
+        // A file that failed may be readable now (a cloud file finished
+        // downloading): try it again when it comes round.
+        if let Some(id) = self.nav.current
+            && !self.players.contains_key(&id)
+        {
+            self.cache.failed.remove(&id);
+        }
+    }
+
+    pub fn has_picture(&self, id: u32) -> bool {
+        self.cache.contains(id)
+            || self.cache.failed.contains_key(&id)
+            || self.players.get(&id).is_some_and(|p| p.frame().is_some() || p.error.is_some())
+            || self.src.coll.format(id).is_video()
+    }
+
+    fn slide_due(&self) -> Option<Instant> {
+        if self.paused || self.scrub.is_some() {
+            return None;
+        }
+        let id = self.nav.current?;
+        let at = self.shown_at?;
+        if self.cache.failed.contains_key(&id) || self.players.get(&id).is_some_and(|p| p.error.is_some()) {
+            return Some(at + FAILED_SLIDE.min(self.duration()));
+        }
+        // Animations play through at least once, however long they are.
+        if let Some(p) = self.players.get(&id)
+            && p.loops == 0
+        {
+            return None;
+        }
+        Some(at + self.duration())
+    }
+
+    /// Next/previous slide.
+    fn step(&mut self, forward: bool, now: Instant) {
+        let moved = if forward { self.nav.next(&self.src.coll) } else { self.nav.prev(&self.src.coll) };
+        if moved.is_some() {
+            self.went_to(now);
+        } else if self.shown_at.is_some() {
+            // Nothing else to show (yet): show this one for another round.
+            self.shown_at = Some(now);
+        }
+    }
+
+    fn jump_rank(&mut self, rank: usize) {
+        let mask = self.nav.mask;
+        let n = self.src.coll.count(mask);
+        if n == 0 {
+            return;
+        }
+        if let Some(id) = self.src.coll.at_rank(rank.min(n - 1), mask) {
+            self.nav.jump(id);
+            self.went_to(Instant::now());
+        }
+    }
+
+    /// 0-based position of the current slide among the filtered ones.
+    pub fn position(&self) -> Option<usize> {
+        let id = self.nav.current?;
+        self.src.coll.rank(id, self.nav.mask).or(self.nav.hint)
+    }
+
+    // --- Decoding -------------------------------------------------------
+
+    /// Ask the loader for the current slide and its neighbours.
+    fn plan(&mut self, now: Instant) {
+        self.plan_needed = false;
+        self.planned_at = now;
+        let coll = &self.src.coll;
+        let Some(cur) = self.nav.current else {
+            self.loader.request([]);
+            return;
+        };
+        let next = self.nav.peek_next(coll);
+        let after = next.and_then(|n| coll.neighbour(n, self.nav.mask, true, None)).filter(|&a| a != cur);
+        let prev = self.nav.peek_prev(coll);
+        let mut keep = vec![cur];
+        for id in [next, after, prev].into_iter().flatten() {
+            if !keep.contains(&id) {
+                keep.push(id);
+            }
+        }
+
+        let mut jobs = Vec::new();
+        let job = |id: u32, want: Want| Job { id, path: coll.path(id), format: coll.format(id), want };
+        let fmt = coll.format(cur);
+        if !fmt.is_video() && !self.players.contains_key(&cur) && !self.cache.failed.contains_key(&cur) {
+            if fmt == Format::Jpeg
+                && !self.cache.contains(cur)
+                && !self.cache.thumbs.contains_key(&cur)
+                && !self.cache.no_thumb.contains(&cur)
+            {
+                jobs.push(job(cur, Want::Thumb));
+            }
+            if let Some(want) = self.wanted(cur) {
+                jobs.push(job(cur, want));
+            }
+        }
+        for &id in &keep[1..] {
+            let f = coll.format(id);
+            if !f.is_video() && !self.cache.contains(id) && !self.players.contains_key(&id) && !self.cache.failed.contains_key(&id) {
+                jobs.push(job(id, Want::Fit(self.bound.0, self.bound.1)));
+            }
+        }
+        self.loader.request(jobs);
+
+        let stale: Vec<u32> = self.players.keys().copied().filter(|id| !keep.contains(id)).collect();
+        for id in stale {
+            if let Some(p) = self.players.remove(&id) {
+                p.bury(&mut self.graveyard);
+            }
+        }
+        self.keep = keep;
+    }
+
+    /// What decode the current slide still needs at the current zoom, if
+    /// what is cached is not sharp enough.
+    fn wanted(&self, id: u32) -> Option<Want> {
+        let zoom = self.view.zoom.max(1.0);
+        let target = ((self.bound.0 as f32 * zoom) as u32, (self.bound.1 as f32 * zoom) as u32);
+        if let Some(e) = self.cache.peek(id) {
+            let need = fit(e.full_size, target, false);
+            let have = e.img.size();
+            if have.0 + 2 >= need.0 && have.1 + 2 >= need.1 {
+                return None;
+            }
+        }
+        let max = self.max_texture;
+        Some(if zoom > 1.01 {
+            if target.0 >= max || target.1 >= max { Want::Fit(max, max) } else { Want::Full }
+        } else {
+            Want::Fit(self.bound.0, self.bound.1)
+        })
+    }
+
+    fn on_decoded(&mut self, done: loader::Done, gfx: Option<&mut Gfx>) {
+        let id = done.id;
+        let current = self.nav.current == Some(id);
+        log::debug!("decoded {id} {:?} in {:.1} ms", done.want, done.elapsed.as_secs_f64() * 1e3);
+        match done.output {
+            Output::Still(s) => {
+                let mut img = Img::Cpu(s.pixels);
+                if let Some(gfx) = gfx {
+                    img.upload(gfx, true);
+                }
+                self.cache.insert(id, img, s.full_size, &self.keep, &mut self.graveyard);
+                if current {
+                    self.dirty = true;
+                }
+            }
+            Output::Thumb(px) => {
+                let mut img = Img::Cpu(px);
+                if let Some(gfx) = gfx {
+                    img.upload(gfx, false);
+                }
+                self.cache.insert_thumb(id, img, &self.keep, &mut self.graveyard);
+                if current {
+                    self.dirty = true;
+                }
+            }
+            Output::NoThumb => {
+                self.cache.no_thumb.insert(id);
+            }
+            Output::Anim(stream) => {
+                if self.keep.contains(&id) && !self.players.contains_key(&id) {
+                    self.players.insert(id, AnimPlayer::new(stream));
+                }
+            }
+            Output::Failed(e) => {
+                log::info!("{}: {e}", self.src.coll.path(id).display());
+                if done.want != Want::Thumb {
+                    self.failures += 1;
+                    self.cache.failed.insert(id, e);
+                    if current {
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_reply(&mut self, reply: Reply) {
+        match reply {
+            Reply::Deleted => {}
+            Reply::DeleteFailed { id, path, error } => {
+                self.src.coll.restore(id);
+                self.undo.retain(|d| d.id != id);
+                self.toast(format!("Could not delete {}: {error}", path.display()));
+                self.plan_needed = true;
+            }
+            Reply::Restored { id, path } => {
+                self.src.coll.restore(id);
+                self.nav.jump(id);
+                self.went_to(Instant::now());
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.toast(format!("Restored {name}"));
+            }
+            Reply::RestoreFailed { path, error } => self.toast(format!("Could not restore {}: {error}", path.display())),
+            Reply::Info(msg) => {
+                if !msg.is_empty() {
+                    self.toast(msg);
+                }
+            }
+            Reply::Failed(msg) => self.toast(msg),
+        }
+    }
+
+    // --- Actions --------------------------------------------------------
+
+    pub fn apply(&mut self, a: Action) {
+        let now = Instant::now();
+        self.dirty = true;
+        let coll = &self.src.coll;
+        let mask = self.nav.mask;
+        match a {
+            Action::Next => self.step(true, now),
+            Action::Prev => self.step(false, now),
+            Action::First => self.jump_rank(0),
+            Action::Last => self.jump_rank(coll.count(mask).saturating_sub(1)),
+            Action::Skip(n) => {
+                let at = self.position().unwrap_or(0) as i64 + n;
+                let last = coll.count(mask).saturating_sub(1) as i64;
+                self.jump_rank(at.clamp(0, last.max(0)) as usize);
+            }
+            Action::JumpRank(k) => self.jump_rank(k),
+            Action::TogglePause => {
+                self.paused = !self.paused;
+                if self.paused {
+                    self.paused_elapsed = self.shown_at.map_or(Duration::ZERO, |t| now.duration_since(t));
+                } else if self.shown_at.is_some() {
+                    self.shown_at = Some(now - self.paused_elapsed.min(self.duration()));
+                    self.paused_elapsed = Duration::ZERO;
+                }
+                self.toast(if self.paused { "Paused" } else { "Playing" });
+            }
+            Action::Zoom(f, anchor) => {
+                let old = self.view.zoom;
+                self.view.zoom = (old * f).clamp(0.2, 64.0);
+                if let (Some(center), Some(anchor)) = (self.stage_center, anchor) {
+                    self.view.pan = super::chrome::zoom_pan(self.view.pan, center, anchor, self.view.zoom / old);
+                }
+                self.plan_needed = true;
+            }
+            Action::ZoomReset => {
+                self.view = View { turns: self.view.turns, ..View { zoom: 1.0, ..View::default() } };
+                self.plan_needed = true;
+            }
+            Action::Pan(d) => self.view.pan += d,
+            Action::Rotate(q) => {
+                self.view.turns = ((i32::from(self.view.turns) + q).rem_euclid(4)) as u8;
+                self.view.pan = egui::Vec2::ZERO;
+            }
+            Action::Copy => {
+                if let Some(id) = self.nav.current {
+                    self.ops.send(Request::Copy { path: coll.path(id), format: coll.format(id) });
+                    self.toast("Copying…");
+                }
+            }
+            Action::Reveal => {
+                if let Some(id) = self.nav.current {
+                    self.ops.send(Request::Reveal(coll.path(id)));
+                }
+            }
+            Action::Delete => self.delete_current(now),
+            Action::Undo => self.undo_delete(),
+            Action::Mute => {}
+            Action::Duration(steps) => {
+                self.session.duration = store::step_duration(self.session.duration, steps);
+                self.session_dirty = true;
+                let label = store::trim_float(self.session.duration);
+                self.toast(format!("{label} s per slide"));
+            }
+            Action::Filter(m) => self.set_filter(m, now),
+            Action::ToggleScrubber => {
+                self.scrubber = !self.scrubber;
+                self.scrub = None;
+            }
+        }
+    }
+
+    fn set_filter(&mut self, mask: u8, now: Instant) {
+        let mask = if mask & ALL_CATEGORIES == 0 { ALL_CATEGORIES } else { mask & ALL_CATEGORIES };
+        if mask == self.nav.mask {
+            return;
+        }
+        self.nav.mask = mask;
+        self.session.filter = mask;
+        self.session_dirty = true;
+        let what = filter_label(mask);
+        let n = self.src.coll.count(mask);
+        if let Some(cur) = self.nav.current
+            && !self.src.coll.matches(cur, mask)
+            && let Some(next) = self.src.coll.neighbour(cur, mask, true, None) {
+                self.nav.jump(next);
+                self.went_to(now);
+            }
+        self.plan_needed = true;
+        if n == 0 {
+            self.toast(format!("{what}: none found{}", if self.src.coll.done { "" } else { " yet" }));
+        } else {
+            self.toast(format!("{what} ({})", store::group(n)));
+        }
+    }
+
+    fn delete_current(&mut self, now: Instant) {
+        let Some(id) = self.nav.current else { return };
+        let path = self.src.coll.path(id);
+        let name = self.src.coll.name(id).to_owned();
+        if !self.src.coll.remove(id) {
+            return;
+        }
+        self.nav.leave_deleted(&self.src.coll);
+        self.cache.remove(id, &mut self.graveyard);
+        if let Some(p) = self.players.remove(&id) {
+            p.bury(&mut self.graveyard);
+        }
+        self.went_to(now);
+        self.last_drawn = None;
+        self.ops.send(Request::Delete { id, path: path.clone() });
+        let hint = if ops::CAN_RESTORE { " — Ctrl+Z to undo" } else { "" };
+        self.toast(format!("Moved {name} to the trash{hint}"));
+        self.undo.push(Deleted { id, path, name });
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+    }
+
+    fn undo_delete(&mut self) {
+        if !ops::CAN_RESTORE {
+            self.toast("Undo is not available here: the file is in the Trash");
+            return;
+        }
+        match self.undo.pop() {
+            Some(d) => {
+                self.toast(format!("Restoring {}…", d.name));
+                self.ops.send(Request::Restore { id: d.id, path: d.path });
+            }
+            None => self.toast("Nothing to undo"),
+        }
+    }
+
+    /// The session as it stands, to save.
+    pub fn checkpoint(&mut self) -> Option<Session> {
+        if !self.session_dirty {
+            return None;
+        }
+        self.session_dirty = false;
+        let mask = self.nav.mask;
+        if let Some(id) = self.nav.current {
+            self.session.last_path = Some(self.src.coll.path(id));
+            self.session.last_index = self.position();
+        }
+        let total = self.src.coll.count(mask);
+        if self.src.coll.done || self.session.total.is_none_or(|t| total > t) {
+            self.session.total = Some(total);
+        }
+        self.session.last_used = store::now();
+        Some(self.session.clone())
+    }
+
+    /// Free every GPU texture (leaving the viewer).
+    pub fn dispose(mut self, gfx: &mut Gfx) {
+        self.cache.clear(&mut self.graveyard);
+        for (_, p) in self.players.drain() {
+            p.bury(&mut self.graveyard);
+        }
+        self.graveyard.clear(gfx);
+    }
+
+    /// Upload what the next frame needs and free what it no longer does.
+    pub fn prepare(&mut self, gfx: &mut Gfx) {
+        self.max_texture = gfx.max_texture_side();
+        self.cache.upload_all(gfx);
+        for p in self.players.values_mut() {
+            p.upload_all(gfx);
+        }
+        self.graveyard.clear(gfx);
+    }
+
+    pub fn category(&self, id: u32) -> Category {
+        self.src.coll.category(id)
+    }
+}
+
+pub fn filter_label(mask: u8) -> &'static str {
+    match mask {
+        1 => "Images",
+        2 => "Videos",
+        4 => "Animations",
+        _ => "Everything",
+    }
+}

@@ -31,6 +31,34 @@ impl Pixels {
         self.data.len()
     }
 
+    /// Multiply colour by alpha, the form the renderer blends.  RGBA that
+    /// turns out fully opaque is reduced to RGB (a quarter less memory).
+    pub fn premultiply(&mut self) {
+        if self.channels != 4 {
+            return;
+        }
+        let mut opaque = true;
+        for px in self.data.as_chunks_mut::<4>().0 {
+            let a = u16::from(px[3]);
+            if a != 255 {
+                opaque = false;
+                for c in &mut px[..3] {
+                    *c = ((u16::from(*c) * a + 127) / 255) as u8;
+                }
+            }
+        }
+        if opaque {
+            let mut w = 0;
+            for r in (0..self.data.len()).step_by(4) {
+                self.data.copy_within(r..r + 3, w);
+                w += 3;
+            }
+            self.data.truncate(w);
+            self.data.shrink_to_fit();
+            self.channels = 3;
+        }
+    }
+
     fn from_dynamic(img: DynamicImage) -> Pixels {
         let (width, height) = (img.width(), img.height());
         let (channels, data) = match img {
@@ -362,6 +390,16 @@ fn decode_avif(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn premultiply_and_drop_opaque_alpha() {
+        let mut p = Pixels { width: 2, height: 1, channels: 4, data: vec![200, 100, 50, 128, 1, 2, 3, 255] };
+        p.premultiply();
+        assert_eq!(p.data, [100, 50, 25, 128, 1, 2, 3, 255]);
+        let mut o = Pixels { width: 2, height: 1, channels: 4, data: vec![1, 2, 3, 255, 4, 5, 6, 255] };
+        o.premultiply();
+        assert_eq!((o.channels, o.data), (3, vec![1, 2, 3, 4, 5, 6]));
+    }
 
     #[test]
     fn fit_keeps_aspect_and_never_upscales() {

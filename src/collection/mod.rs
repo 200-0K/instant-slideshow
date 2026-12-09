@@ -779,6 +779,26 @@ impl Navigator {
         Some(prev)
     }
 
+    /// What `next` would show, without moving (for prefetching).
+    pub fn peek_next(&self, c: &Collection) -> Option<u32> {
+        if let Some(&id) = self.forward.iter().rev().find(|&&id| self.usable(c, id)) {
+            return Some(id);
+        }
+        match self.current {
+            Some(cur) => c.neighbour(cur, self.mask, true, self.hint).filter(|&n| n != cur),
+            None => c.start_item(self.mask).or_else(|| c.at_rank(0, self.mask)),
+        }
+    }
+
+    /// What `prev` would show, without moving.
+    pub fn peek_prev(&self, c: &Collection) -> Option<u32> {
+        if let Some(&id) = self.back.iter().rev().find(|&&id| self.usable(c, id)) {
+            return Some(id);
+        }
+        let cur = self.current?;
+        c.neighbour(cur, self.mask, false, self.hint).filter(|&n| n != cur)
+    }
+
     /// The current item is being deleted: move to what follows it.
     pub fn leave_deleted(&mut self, c: &Collection) -> Option<u32> {
         let cur = self.current?;

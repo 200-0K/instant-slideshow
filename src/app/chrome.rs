@@ -1,0 +1,385 @@
+//! Drawing the viewer: the slide itself, and the chrome that fades in over
+//! it while the mouse moves.
+
+use std::time::Instant;
+
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Mesh, Order, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, Vec2, pos2, vec2,
+};
+
+use crate::media::format::Category;
+use crate::store;
+
+use super::Cmd;
+use super::slides::Img;
+use super::texture::Texture;
+use super::viewer::{Action, HOLD_PREVIOUS, Viewer, filter_label};
+
+pub const BAR_HEIGHT: f32 = 38.0;
+const ACCENT: Color32 = Color32::from_rgb(90, 160, 255);
+
+/// Window state the chrome reflects.
+#[derive(Clone, Copy, Default)]
+pub struct WinState {
+    pub fullscreen: bool,
+}
+
+impl Viewer {
+    pub fn ui(&mut self, ui: &mut egui::Ui, out: &mut Vec<Cmd>, win: WinState) {
+        let now = Instant::now();
+        let rect = ui.max_rect();
+        let ctx = ui.ctx().clone();
+        self.dirty = false;
+        let drawn = self.draw_media(ui, rect, now);
+        if !drawn {
+            self.draw_message(ui, rect, now);
+        }
+        let alpha = self.chrome_alpha(now);
+        if alpha > 0.0 {
+            self.top_bar(&ctx, rect, alpha, out, win);
+            self.progress_line(ui, rect, alpha, now);
+        } else if self.paused {
+            ui.painter().text(
+                rect.right_top() + vec2(-14.0, 12.0),
+                Align2::RIGHT_TOP,
+                "⏸",
+                FontId::proportional(16.0),
+                Color32::from_white_alpha(90),
+            );
+        }
+        if self.scrubber {
+            self.scrubber_panel(&ctx, rect, out);
+        }
+        self.draw_toast(&ctx, rect);
+    }
+
+    /// The texture to show for `id` and the size to lay it out at.
+    fn visual(&self, id: u32) -> Option<(&Texture, (u32, u32))> {
+        if let Some(p) = self.players.get(&id)
+            && let Some(Img::Gpu(t)) = p.frame()
+        {
+            return Some((t, t.size));
+        }
+        if let Some(e) = self.cache.peek(id)
+            && let Some(t) = e.img.texture()
+        {
+            return Some((t, e.full_size));
+        }
+        self.cache.thumbs.get(&id).and_then(Img::texture).map(|t| (t, t.size))
+    }
+
+    /// Draw the current slide (or, briefly, the previous one).  Returns
+    /// false when there is nothing to draw.
+    fn draw_media(&mut self, ui: &mut egui::Ui, rect: Rect, now: Instant) -> bool {
+        let Some(cur) = self.nav.current else { return false };
+        let (id, view) = if self.visual(cur).is_some() {
+            (cur, self.view)
+        } else if now < self.nav_at + HOLD_PREVIOUS && self.last_drawn.is_some_and(|l| self.visual(l).is_some()) {
+            (self.last_drawn.unwrap_or(cur), Default::default())
+        } else {
+            return false;
+        };
+        let Some((tex, size)) = self.visual(id) else { return false };
+        let (tex_id, turns) = (tex.id, view.turns);
+        if id == cur {
+            self.last_drawn = Some(cur);
+            self.cache.touch(cur);
+        }
+        let (w, h) = if turns % 2 == 1 { (size.1 as f32, size.0 as f32) } else { (size.0 as f32, size.1 as f32) };
+        let zoom = if view.zoom > 0.0 { view.zoom } else { 1.0 };
+        let scale = (rect.width() / w).min(rect.height() / h) * zoom;
+        let shown = vec2(w * scale, h * scale);
+        // Keep the picture on screen: it may not be panned past its edges.
+        let limit = ((shown - rect.size()) * 0.5).max(Vec2::ZERO);
+        let pan = view.pan.clamp(-limit, limit);
+        if id == cur {
+            self.view.pan = pan;
+            self.stage_center = Some(rect.center());
+        }
+        let ppp = ui.ctx().pixels_per_point();
+        let center = rect.center() + pan;
+        // Whole device pixels, so an image shown 1:1 stays sharp.
+        let min = ((center - shown * 0.5) * ppp).round() / ppp;
+        let r = Rect::from_min_size(min, shown);
+        let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+        let uvs = [pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)];
+        let mut mesh = Mesh::with_texture(tex_id);
+        for (i, c) in corners.iter().enumerate() {
+            mesh.vertices.push(egui::epaint::Vertex { pos: *c, uv: uvs[(i + 4 - turns as usize) % 4], color: Color32::WHITE });
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        ui.painter().add(mesh);
+        true
+    }
+
+    /// Text in place of a picture: loading, failed, empty, no video support.
+    fn draw_message(&self, ui: &egui::Ui, rect: Rect, now: Instant) {
+        let coll = &self.src.coll;
+        let (title, detail) = match self.nav.current {
+            Some(id) => {
+                let name = coll.name(id).to_owned();
+                if let Some(e) = self.cache.failed.get(&id).or_else(|| self.players.get(&id).and_then(|p| p.error.as_ref())) {
+                    (format!("Cannot show {name}"), e.clone())
+                } else if coll.format(id).is_video() {
+                    (name, "Video playback is not available in this build".to_owned())
+                } else if now >= self.nav_at + HOLD_PREVIOUS {
+                    (name, "Loading…".to_owned())
+                } else {
+                    return;
+                }
+            }
+            None if coll.done && coll.count(self.nav.mask) == 0 && !coll.is_empty() => {
+                (format!("No {} here", filter_label(self.nav.mask).to_lowercase()), "Press 0 to show everything".to_owned())
+            }
+            None if coll.done => (
+                "No images or videos found".to_owned(),
+                coll.stats.failure.clone().unwrap_or_else(|| self.session.source.display().to_string()),
+            ),
+            None => ("Looking for pictures…".to_owned(), self.session.source.display().to_string()),
+        };
+        let p = ui.painter();
+        p.text(rect.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, title, FontId::proportional(20.0), Color32::from_gray(220));
+        p.text(rect.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, detail, FontId::proportional(14.0), Color32::from_gray(140));
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context, rect: Rect, alpha: f32, out: &mut Vec<Cmd>, win: WinState) {
+        let bar = Rect::from_min_size(rect.min, vec2(rect.width(), BAR_HEIGHT));
+        egui::Area::new(Id::unique("top-bar")).fixed_pos(bar.min).order(Order::Foreground).show(ctx, |ui| {
+            ui.set_opacity(alpha);
+            ui.set_min_size(bar.size());
+            ui.painter().rect_filled(bar, CornerRadius::ZERO, Color32::from_black_alpha(170));
+            // The bar's empty space moves the window, like a title bar.
+            let bg = ui.interact(bar, Id::unique("top-bar-drag"), Sense::click_and_drag());
+            if bg.drag_started() {
+                out.push(Cmd::DragWindow);
+            }
+            if bg.double_clicked() {
+                out.push(Cmd::Fullscreen);
+            }
+            let inner = bar.shrink2(vec2(10.0, 0.0));
+            ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                window_buttons(ui, out, win.fullscreen);
+                ui.add_space(8.0);
+                self.menu(ui, out);
+                let filter = self.nav.mask;
+                egui::ComboBox::from_id_salt("filter").width(110.0).selected_text(filter_label(filter)).show_ui(ui, |ui| {
+                    for (mask, key) in [(7u8, "0"), (1, "1"), (2, "2"), (4, "3")] {
+                        let label = format!("{}   {key}", filter_label(mask));
+                        if ui.selectable_label(filter == mask, label).clicked() {
+                            out.push(Cmd::View(Action::Filter(mask)));
+                        }
+                    }
+                });
+                let dur = ui
+                    .add(
+                        egui::Button::new(format!("{} s", store::trim_float(self.session.duration)))
+                            .frame(false)
+                            .min_size(vec2(44.0, 28.0)),
+                    )
+                    .on_hover_text("Seconds per slide: scroll here, or [ and ]");
+                if dur.hovered() {
+                    let dy: f32 = ui.input(|i| {
+                        i.raw.events.iter().map(|e| if let egui::Event::MouseWheel { delta, .. } = e { delta.y } else { 0.0 }).sum()
+                    });
+                    if dy != 0.0 {
+                        out.push(Cmd::View(Action::Duration(if dy > 0.0 { 1 } else { -1 })));
+                    }
+                }
+                let (play, tip) = if self.paused { (Icon::Play, "Play (Space)") } else { (Icon::Pause, "Pause (Space)") };
+                if icon_button(ui, play, tip).clicked() {
+                    out.push(Cmd::View(Action::TogglePause));
+                }
+                ui.add_space(12.0);
+                // What is shown, and where in the collection.
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if let Some(id) = self.nav.current {
+                        ui.add(
+                            egui::Label::new(RichText::new(self.src.coll.name(id)).color(Color32::from_gray(235)).size(14.0)).truncate(),
+                        )
+                        .on_hover_text(self.src.coll.path(id).display().to_string());
+                    }
+                    ui.label(RichText::new(self.counter()).color(Color32::from_gray(150)).size(13.0));
+                });
+            });
+        });
+    }
+
+    fn menu(&self, ui: &mut egui::Ui, out: &mut Vec<Cmd>) {
+        ui.menu_button(RichText::new("☰").size(15.0), |ui| {
+            let mut item = |ui: &mut egui::Ui, label: &str, key: &str, cmd: Cmd| {
+                if ui.add(egui::Button::new(label).shortcut_text(key)).clicked() {
+                    out.push(cmd);
+                    ui.close();
+                }
+            };
+            item(ui, "Open…", "Ctrl+O", Cmd::Picker);
+            item(ui, "Jump to…", "G", Cmd::View(Action::ToggleScrubber));
+            ui.separator();
+            item(ui, "Copy picture", "Ctrl+C", Cmd::View(Action::Copy));
+            item(ui, "Show in folder", "", Cmd::View(Action::Reveal));
+            item(ui, "Rotate", "R", Cmd::View(Action::Rotate(1)));
+            ui.separator();
+            item(ui, "Delete", "Del", Cmd::View(Action::Delete));
+            item(ui, "Undo delete", "Ctrl+Z", Cmd::View(Action::Undo));
+        });
+    }
+
+    /// "1,234 / 56,789", with a note while the scan still runs and how many
+    /// things could not be read.
+    pub fn counter(&self) -> String {
+        let coll = &self.src.coll;
+        let n = coll.count(self.nav.mask);
+        let mut s = match self.position() {
+            Some(p) => format!("{} / {}", store::group(p + 1), store::group(n)),
+            None => store::group(n),
+        };
+        if !coll.done {
+            s.push_str(" …");
+        }
+        let unreadable = coll.stats.unreadable_dirs;
+        if unreadable > 0 {
+            s.push_str(&format!("   {unreadable} folders unreadable"));
+        }
+        if self.failures > 0 {
+            s.push_str(&format!("   {} files failed", self.failures));
+        }
+        s
+    }
+
+    fn progress_line(&self, ui: &egui::Ui, rect: Rect, alpha: f32, now: Instant) {
+        let Some(id) = self.nav.current else { return };
+        let Some(at) = self.shown_at else { return };
+        if self.category(id) == Category::Video {
+            return;
+        }
+        let elapsed = if self.paused { self.paused_elapsed() } else { now.duration_since(at) };
+        let f = (elapsed.as_secs_f32() / self.duration().as_secs_f32().max(0.1)).min(1.0);
+        let y = rect.bottom() - 1.5;
+        let color = ACCENT.gamma_multiply(alpha * 0.8);
+        ui.painter().line_segment([pos2(rect.left(), y), pos2(rect.left() + rect.width() * f, y)], Stroke::new(3.0, color));
+    }
+
+    fn scrubber_panel(&mut self, ctx: &egui::Context, rect: Rect, out: &mut Vec<Cmd>) {
+        let n = self.src.coll.count(self.nav.mask);
+        if n == 0 {
+            return;
+        }
+        let h = 64.0;
+        let panel = Rect::from_min_size(pos2(rect.left(), rect.bottom() - h), vec2(rect.width(), h));
+        egui::Area::new(Id::unique("scrubber")).fixed_pos(panel.min).order(Order::Foreground).show(ctx, |ui| {
+            ui.set_min_size(panel.size());
+            ui.painter().rect_filled(panel, CornerRadius::ZERO, Color32::from_black_alpha(190));
+            let inner = panel.shrink2(vec2(16.0, 8.0));
+            ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)), |ui| {
+                let mut k = self.scrub.or_else(|| self.position()).unwrap_or(0).min(n - 1);
+                let name = self.src.coll.at_rank(k, self.nav.mask).map(|id| self.src.coll.name(id).to_owned()).unwrap_or_default();
+                ui.label(RichText::new(format!("{} / {}   {name}", store::group(k + 1), store::group(n))).color(Color32::from_gray(220)));
+                ui.spacing_mut().slider_width = inner.width();
+                let r = ui.add(egui::Slider::new(&mut k, 0..=n - 1).show_value(false).trailing_fill(true));
+                if r.dragged() {
+                    self.scrub = Some(k);
+                }
+                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                    self.scrub = None;
+                    out.push(Cmd::View(Action::JumpRank(k)));
+                }
+            });
+        });
+    }
+
+    fn draw_toast(&self, ctx: &egui::Context, rect: Rect) {
+        let Some((msg, _)) = &self.toast else { return };
+        let bottom = if self.scrubber { 80.0 } else { 36.0 };
+        egui::Area::new(Id::unique("toast"))
+            .order(Order::Tooltip)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(pos2(rect.center().x, rect.bottom() - bottom))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_black_alpha(200))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(msg).color(Color32::from_gray(235)).size(14.0))
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                    });
+            });
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Close,
+    Fullscreen,
+    Minimize,
+    Pause,
+    Play,
+}
+
+/// A flat button with a drawn icon (crisp at any scale, no font needed).
+pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 28.0), Sense::click());
+    let resp = resp.on_hover_text(tip);
+    let p = ui.painter();
+    if resp.hovered() {
+        let fill = if matches!(icon, Icon::Close) { Color32::from_rgb(196, 43, 28) } else { Color32::from_white_alpha(28) };
+        p.rect_filled(rect, CornerRadius::same(4), fill);
+    }
+    let c = if resp.hovered() { Color32::WHITE } else { Color32::from_gray(215) };
+    let m = rect.center();
+    let s = 5.5;
+    let st = Stroke::new(1.4, c);
+    match icon {
+        Icon::Close => {
+            p.line_segment([m + vec2(-s, -s), m + vec2(s, s)], st);
+            p.line_segment([m + vec2(s, -s), m + vec2(-s, s)], st);
+        }
+        Icon::Minimize => {
+            p.line_segment([m + vec2(-s, 0.5), m + vec2(s, 0.5)], st);
+        }
+        Icon::Fullscreen => {
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let corner = m + vec2(x * s, y * s);
+                p.line_segment([corner, corner - vec2(x * 3.5, 0.0)], st);
+                p.line_segment([corner, corner - vec2(0.0, y * 3.5)], st);
+            }
+        }
+        Icon::Pause => {
+            for x in [-4.0, 1.0] {
+                p.rect_filled(Rect::from_min_size(m + vec2(x, -6.0), vec2(3.0, 12.0)), CornerRadius::same(1), c);
+            }
+        }
+        Icon::Play => {
+            p.add(egui::Shape::convex_polygon(vec![m + vec2(-4.0, -6.5), m + vec2(6.5, 0.0), m + vec2(-4.0, 6.5)], c, Stroke::NONE));
+        }
+    }
+    resp
+}
+
+/// Close, fullscreen and minimise, right to left.
+pub fn window_buttons(ui: &mut egui::Ui, out: &mut Vec<Cmd>, fullscreen: bool) {
+    if icon_button(ui, Icon::Close, "Close").clicked() {
+        out.push(Cmd::Close);
+    }
+    let tip = if fullscreen { "Leave fullscreen (Esc)" } else { "Fullscreen (F11)" };
+    if icon_button(ui, Icon::Fullscreen, tip).clicked() {
+        out.push(Cmd::Fullscreen);
+    }
+    if !fullscreen && icon_button(ui, Icon::Minimize, "Minimise").clicked() {
+        out.push(Cmd::Minimize);
+    }
+}
+
+/// Where an image under the pointer moves when zooming by `factor` about
+/// `anchor`: the point under the pointer stays put.
+pub fn zoom_pan(pan: Vec2, center: Pos2, anchor: Pos2, factor: f32) -> Vec2 {
+    let image_center = center + pan;
+    let moved = anchor - (anchor - image_center) * factor;
+    moved - center
+}

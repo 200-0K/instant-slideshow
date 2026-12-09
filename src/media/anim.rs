@@ -271,36 +271,54 @@ const AHEAD: usize = 6;
 
 /// Start decoding an animation, frames scaled to fit `bound`.  `budget` is
 /// how many bytes of frames may be kept for free looping.
-pub fn start(path: &Path, format: Format, bound: (u32, u32), budget: usize) -> Stream {
+/// `wake`, if given, is called after each message so an idle event loop
+/// notices it.
+pub fn start(path: &Path, format: Format, bound: (u32, u32), budget: usize, wake: Option<Wake>) -> Stream {
     let (tx, rx) = sync_channel(AHEAD);
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let owned = path.to_path_buf();
     thread::Builder::new()
         .name("anim".into())
-        .spawn(move || run(&owned, format, bound, budget, &tx, &flag))
+        .spawn(move || {
+            let wake = wake.unwrap_or_else(|| Arc::new(|| {}));
+            run(&owned, format, bound, budget, &Out { tx, stop: &flag, wake: &*wake });
+        })
         .expect("spawning an animation thread");
     Stream { rx, stop, path: path.to_path_buf() }
 }
 
-/// Blocking send that still notices `stop` (the viewer moved on).
-fn send(tx: &SyncSender<Msg>, stop: &AtomicBool, mut msg: Msg) -> bool {
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return false;
-        }
-        match tx.try_send(msg) {
-            Ok(()) => return true,
-            Err(TrySendError::Disconnected(_)) => return false,
-            Err(TrySendError::Full(m)) => {
-                msg = m;
-                thread::sleep(Duration::from_millis(4));
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+struct Out<'a> {
+    tx: SyncSender<Msg>,
+    stop: &'a AtomicBool,
+    wake: &'a (dyn Fn() + Send + Sync),
+}
+
+impl Out<'_> {
+    /// Blocking send that still notices `stop` (the viewer moved on).
+    fn send(&self, mut msg: Msg) -> bool {
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            match self.tx.try_send(msg) {
+                Ok(()) => {
+                    (self.wake)();
+                    return true;
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(m)) => {
+                    msg = m;
+                    thread::sleep(Duration::from_millis(4));
+                }
             }
         }
     }
 }
 
-fn run(path: &Path, format: Format, bound: (u32, u32), budget: usize, tx: &SyncSender<Msg>, stop: &AtomicBool) {
+fn run(path: &Path, format: Format, bound: (u32, u32), budget: usize, out: &Out) {
     let is_gif = format == Format::Gif;
     let mut streaming = false;
     let mut sent_bytes = 0usize;
@@ -308,7 +326,7 @@ fn run(path: &Path, format: Format, bound: (u32, u32), budget: usize, tx: &SyncS
         let mut frames = match Source::open(path, format) {
             Ok(f) => f,
             Err(e) => {
-                send(tx, stop, Msg::Error(e));
+                out.send(Msg::Error(e));
                 return;
             }
         };
@@ -322,41 +340,42 @@ fn run(path: &Path, format: Format, bound: (u32, u32), budget: usize, tx: &SyncS
                     break;
                 }
                 Err(e) => {
-                    send(tx, stop, Msg::Error(e));
+                    out.send(Msg::Error(e));
                     return;
                 }
             };
-            if stop.load(Ordering::Acquire) {
+            if out.stop.load(Ordering::Acquire) {
                 return;
             }
             let delay_ms = frame_delay_ms(frame.delay_ms, is_gif);
             let px = Pixels { width: frame.width, height: frame.height, channels: 4, data: frame.rgba };
-            let px = match resize(px, Some(bound)) {
+            let mut px = match resize(px, Some(bound)) {
                 Ok(p) => p,
                 Err(e) => {
-                    send(tx, stop, Msg::Error(e.to_string()));
+                    out.send(Msg::Error(e.to_string()));
                     return;
                 }
             };
+            px.premultiply();
             if !streaming {
                 sent_bytes += px.bytes();
                 if sent_bytes > budget {
                     streaming = true;
-                    if !send(tx, stop, Msg::Streaming) {
+                    if !out.send(Msg::Streaming) {
                         return;
                     }
                 }
             }
-            if !send(tx, stop, Msg::Frame(Frame { pixels: px, delay_ms })) {
+            if !out.send(Msg::Frame(Frame { pixels: px, delay_ms })) {
                 return;
             }
             count += 1;
         }
         if count == 0 {
-            send(tx, stop, Msg::Error("no frames".into()));
+            out.send(Msg::Error("no frames".into()));
             return;
         }
-        if !send(tx, stop, Msg::LoopEnd { frames: count }) || !streaming {
+        if !out.send(Msg::LoopEnd { frames: count }) || !streaming {
             return;
         }
     }
@@ -408,7 +427,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.gif");
         write_gif(&p, 3, 10); // 10 ms in a GIF means "unspecified": 100 ms
-        let s = start(&p, Format::Gif, (100, 100), 1 << 20);
+        let s = start(&p, Format::Gif, (100, 100), 1 << 20, None);
         let msgs = collect(&s, usize::MAX);
         let delays: Vec<u32> = msgs.iter().filter_map(|m| if let Msg::Frame(f) = m { Some(f.delay_ms) } else { None }).collect();
         assert_eq!(delays, [100, 100, 100]);
@@ -420,7 +439,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.gif");
         write_gif(&p, 4, 50);
-        let s = start(&p, Format::Gif, (100, 100), 300); // 8x8x4 = 256 bytes a frame
+        let s = start(&p, Format::Gif, (100, 100), 300, None); // 8x8x4 = 256 bytes a frame
         let msgs = collect(&s, 12);
         assert!(msgs.iter().any(|m| matches!(m, Msg::Streaming)));
         let loops = msgs.iter().filter(|m| matches!(m, Msg::LoopEnd { .. })).count();
@@ -432,7 +451,7 @@ mod tests {
     fn animated_webp_through_libwebp() {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/anim3.webp");
         assert!(is_animated(&p, Format::Webp));
-        let s = start(&p, Format::Webp, (100, 100), 1 << 20);
+        let s = start(&p, Format::Webp, (100, 100), 1 << 20, None);
         let msgs = collect(&s, usize::MAX);
         let frames: Vec<&Frame> = msgs.iter().filter_map(|m| if let Msg::Frame(f) = m { Some(f) } else { None }).collect();
         assert_eq!(frames.len(), 3);

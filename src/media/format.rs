@@ -42,7 +42,8 @@ pub enum Category {
 
 pub const ALL_CATEGORIES: u8 = 0b111;
 
-const TABLE: &[(&str, Format)] = &[
+/// Every file extension handled, lower case, and its format.
+pub const EXTENSIONS: &[(&str, Format)] = &[
     ("jpg", Format::Jpeg),
     ("jpeg", Format::Jpeg),
     ("jpe", Format::Jpeg),
@@ -120,7 +121,7 @@ impl Format {
             *dst = src.to_ascii_lowercase();
         }
         let ext = std::str::from_utf8(&buf[..ext.len()]).ok()?;
-        TABLE.iter().find(|(e, _)| *e == ext).map(|&(_, f)| f)
+        EXTENSIONS.iter().find(|(e, _)| *e == ext).map(|&(_, f)| f)
     }
 
     pub fn from_u8(v: u8) -> Format {

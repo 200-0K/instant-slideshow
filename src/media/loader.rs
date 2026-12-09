@@ -13,7 +13,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use super::anim;
@@ -54,7 +54,7 @@ pub struct Done {
     pub elapsed: Duration,
 }
 
-pub type Wake = Arc<dyn Fn() + Send + Sync>;
+pub use super::anim::Wake;
 
 #[derive(Default)]
 struct Queues {
@@ -68,30 +68,27 @@ struct Shared {
     q: Mutex<Queues>,
     work: Condvar,
     anim_budget: usize,
+    wake: Wake,
 }
 
 pub struct Loader {
     shared: Arc<Shared>,
     rx: Receiver<Done>,
-    threads: Vec<JoinHandle<()>>,
 }
 
 impl Loader {
     /// `workers` threads decode stills; one more serves thumbnails.  `wake`
     /// is called after each result so an idle event loop notices it.
     pub fn new(workers: usize, anim_budget: usize, wake: Wake) -> Loader {
-        let shared = Arc::new(Shared { q: Mutex::default(), work: Condvar::new(), anim_budget });
+        let shared = Arc::new(Shared { q: Mutex::default(), work: Condvar::new(), anim_budget, wake: wake.clone() });
         let (tx, rx) = channel();
-        let mut threads = Vec::new();
         for i in 0..=workers.max(1) {
             let (shared, tx, wake) = (shared.clone(), tx.clone(), wake.clone());
             let thumbs = i == 0;
             let name = if thumbs { "thumbs".to_string() } else { format!("decode-{i}") };
-            threads.push(
-                thread::Builder::new().name(name).spawn(move || worker(&shared, &tx, &*wake, thumbs)).expect("spawning a decoder thread"),
-            );
+            thread::Builder::new().name(name).spawn(move || worker(&shared, &tx, &*wake, thumbs)).expect("spawning a decoder thread");
         }
-        Loader { shared, rx, threads }
+        Loader { shared, rx }
     }
 
     /// A sensible pool size: enough to prefetch while the current slide
@@ -131,13 +128,13 @@ impl Loader {
     }
 }
 
+/// Workers are told to stop, not waited for: one may be in the middle of a
+/// slow (or stuck) decode, and leaving a slideshow must never wait on it.
+/// It exits when that decode returns.
 impl Drop for Loader {
     fn drop(&mut self) {
         self.shared.q.lock().unwrap().quit = true;
         self.shared.work.notify_all();
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
     }
 }
 
@@ -158,7 +155,7 @@ fn worker(shared: &Shared, tx: &Sender<Done>, wake: &(dyn Fn() + Send + Sync), t
             }
         };
         let t = Instant::now();
-        let output = run(&job, shared.anim_budget);
+        let output = run(&job, shared);
         shared.q.lock().unwrap().running.remove(&(job.id, job.want));
         if tx.send(Done { id: job.id, want: job.want, output, elapsed: t.elapsed() }).is_err() {
             return;
@@ -167,7 +164,7 @@ fn worker(shared: &Shared, tx: &Sender<Done>, wake: &(dyn Fn() + Send + Sync), t
     }
 }
 
-fn run(job: &Job, anim_budget: usize) -> Output {
+fn run(job: &Job, shared: &Shared) -> Output {
     let bound = match job.want {
         Want::Thumb => return still::jpeg_thumbnail(&job.path).map_or(Output::NoThumb, Output::Thumb),
         Want::Fit(w, h) => Some((w.max(1), h.max(1))),
@@ -176,11 +173,14 @@ fn run(job: &Job, anim_budget: usize) -> Output {
     if matches!(job.format, Format::Gif | Format::Webp | Format::Png) && anim::is_animated(&job.path, job.format) {
         // Animations are always fitted: a zoomed animation is scaled by the GPU.
         let fit = bound.unwrap_or((u32::MAX, u32::MAX));
-        return Output::Anim(anim::start(&job.path, job.format, fit, anim_budget));
+        return Output::Anim(anim::start(&job.path, job.format, fit, shared.anim_budget, Some(shared.wake.clone())));
     }
     // A decoder bug must cost one slide, not the app.
     match std::panic::catch_unwind(|| still::decode(&job.path, job.format, bound)) {
-        Ok(Ok(s)) => Output::Still(s),
+        Ok(Ok(mut s)) => {
+            s.pixels.premultiply();
+            Output::Still(s)
+        }
         Ok(Err(e)) => Output::Failed(e.to_string()),
         Err(_) => Output::Failed("the decoder crashed on this file".into()),
     }

@@ -34,7 +34,7 @@ fn main() {
 /// Time to first frame and to the end of the first loop, at 256 MB budget.
 fn bench_anim(path: &std::path::Path, fmt: Format) {
     let t = Instant::now();
-    let s = anim::start(path, fmt, (1536, 864), 256 << 20);
+    let s = anim::start(path, fmt, (1536, 864), 256 << 20, None);
     let (mut first, mut frames, mut bytes, mut streaming) = (0.0, 0, 0usize, false);
     while let Ok(m) = s.rx.recv() {
         match m {
