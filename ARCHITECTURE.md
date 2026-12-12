@@ -61,7 +61,10 @@ type comes from the extension, and the decoder checks the contents.
 anything changes on its own and sleeps until then, or until input or a
 worker result arrives through the event proxy. The candidates are the slide
 timer, an animation frame, the controls fading and egui's own requests. A
-paused or idle slideshow draws nothing.
+paused or idle slideshow draws nothing. Nothing waits inside the loop
+either: file dialogs run on a thread of their own, owned by the window so
+they stay in front of it, and their answer comes back as a command
+(`App::ask`).
 
 **Decode near display size, on workers.** `loader` keeps a queue that each
 request *replaces*: when the user flicks through a thousand slides, only the

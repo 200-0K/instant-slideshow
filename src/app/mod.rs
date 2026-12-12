@@ -21,7 +21,7 @@ mod viewer;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -55,6 +55,10 @@ pub enum Cmd {
     Picker,
     PickFolder,
     PickFile,
+    /// Open what a file dialog picked.
+    Open(PathBuf),
+    /// No file dialog could be shown.
+    NoDialog,
     Resume(usize),
     Restart(usize),
     Forget(usize),
@@ -180,6 +184,10 @@ pub struct App {
     finger: Option<Finger>,
     /// Deletes that can still be undone, from slideshows left.
     undo: Vec<Deleted>,
+    /// What a dialog open on its own thread answered (see `ask`), and
+    /// whether one is open.
+    answers: (Sender<Option<Cmd>>, Receiver<Option<Cmd>>),
+    asking: bool,
     cursor_hidden: bool,
     resize_cursor: Option<ResizeDirection>,
     deadline: Option<Instant>,
@@ -273,6 +281,8 @@ impl App {
             last_click: None,
             finger: None,
             undo: Vec::new(),
+            answers: channel(),
+            asking: false,
             cursor_hidden: false,
             resize_cursor: None,
             deadline: None,
@@ -428,19 +438,39 @@ impl App {
         self.show(s);
     }
 
-    /// Ask a file dialog for a path.  rfd answers None both for Cancel and
+    /// Show a dialog on a thread of its own, one at a time; its answer
+    /// comes back as a command.  The event loop must not wait in a dialog:
+    /// the window would freeze, and on Windows spin a core whenever it is
+    /// asked to paint meanwhile.
+    fn ask(&mut self, dialog: impl FnOnce() -> Option<Cmd> + Send + 'static) {
+        if self.asking {
+            return;
+        }
+        let (tx, wake) = (self.answers.0.clone(), self.wake.clone());
+        let run = move || {
+            let _ = tx.send(dialog());
+            wake();
+        };
+        self.asking = std::thread::Builder::new().name("dialog".into()).spawn(run).is_ok();
+    }
+
+    /// Ask a file dialog, owned by the window so that it stays in front
+    /// of it, for a path to open.  rfd answers None both for Cancel and
     /// when no dialog could be shown (Linux without xdg-desktop-portal or
     /// zenity); only the second is that quick.
-    fn dialog(&mut self, pick: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
-        let asked = Instant::now();
-        let path = pick();
-        if path.is_none() && cfg!(target_os = "linux") && asked.elapsed() < NO_DIALOG {
-            self.picker.error = Some(
-                "No file dialog is available: install xdg-desktop-portal or zenity, or drop a folder or file onto this window.".into(),
-            );
-            self.redraw();
-        }
-        path
+    fn pick(&mut self, dialog: rfd::FileDialog, pick: fn(rfd::FileDialog) -> Option<PathBuf>) {
+        let dialog = match &self.gfx {
+            Some(g) => dialog.set_parent(&g.window),
+            None => dialog,
+        };
+        self.ask(move || {
+            let asked = Instant::now();
+            match pick(dialog) {
+                Some(path) => Some(Cmd::Open(path)),
+                None if cfg!(target_os = "linux") && asked.elapsed() < NO_DIALOG => Some(Cmd::NoDialog),
+                None => None,
+            }
+        });
     }
 
     /// Remember the video volume and mute for next time.
@@ -636,23 +666,20 @@ impl App {
                 self.leave_viewer();
                 self.redraw();
             }
-            Cmd::PickFolder => {
-                if let Some(p) = self.dialog(|| rfd::FileDialog::new().set_title("Open a folder").pick_folder()) {
-                    self.open_path(p);
-                }
-            }
+            Cmd::PickFolder => self.pick(rfd::FileDialog::new().set_title("Open a folder"), rfd::FileDialog::pick_folder),
             Cmd::PickFile => {
-                let exts = dialog_extensions();
-                let pick = || {
-                    rfd::FileDialog::new()
-                        .set_title("Open a picture, video or list")
-                        .add_filter("Pictures, videos and lists", &exts)
-                        .add_filter("All files", &["*"])
-                        .pick_file()
-                };
-                if let Some(p) = self.dialog(pick) {
-                    self.open_path(p);
-                }
+                let dialog = rfd::FileDialog::new()
+                    .set_title("Open a picture, video or list")
+                    .add_filter("Pictures, videos and lists", &dialog_extensions())
+                    .add_filter("All files", &["*"]);
+                self.pick(dialog, rfd::FileDialog::pick_file);
+            }
+            Cmd::Open(path) => self.open_path(path),
+            Cmd::NoDialog => {
+                self.picker.error = Some(
+                    "No file dialog is available: install xdg-desktop-portal or zenity, or drop a folder or file onto this window.".into(),
+                );
+                self.redraw();
             }
             Cmd::Resume(i) => self.resume(i, false),
             Cmd::Restart(i) => self.resume(i, true),
@@ -1105,6 +1132,12 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        while let Ok(answer) = self.answers.1.try_recv() {
+            self.asking = false;
+            if let Some(c) = answer {
+                self.run(c, event_loop);
+            }
+        }
         // Once the turn's events are in: a maximise moves the window before
         // the system says it is maximised.
         if std::mem::take(&mut self.place_changed) {
