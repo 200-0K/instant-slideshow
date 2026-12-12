@@ -12,8 +12,11 @@
 //!   position → file does; requests that carry a stale version are refused
 //!   (409) instead of acting on whatever file the position names now.
 //! - Formats browsers cannot show (TIFF, PCX, TGA, QOI, JPEG XL, camera raw,
-//!   ...) are converted on the way out.  Videos are served with byte ranges
-//!   so the browser can seek.
+//!   ...) are converted on the way out, a few at a time.  Videos are served
+//!   with byte ranges so the browser can seek.
+//! - Each request runs on a thread of its own, so a client that stops
+//!   reading (a paused video, a phone that left the network) or a decoder
+//!   that panics holds up only that request.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -21,7 +24,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
@@ -39,12 +42,18 @@ use crate::store::{self, Session, Settings, SourceKind, Store};
 pub const DEFAULT_PORT: u16 = 8765;
 const COOKIE: &str = "istk";
 const MAX_BODY: usize = 1 << 20;
-const THREADS: usize = 8;
 const MAX_PLAYLISTS: usize = 8;
 /// A folder playlist is rescanned when opened again after this long.
 const FOLDER_REFRESH: Duration = Duration::from_secs(300);
 /// Converted pictures are scaled down to fit this (a phone needs no more).
 const CONVERT_BOUND: (u32, u32) = (3840, 3840);
+/// At most this many pictures are converted at once: one decode may take up
+/// to a gigabyte, and every phone preloads its neighbours.
+const CONVERSIONS: usize = 2;
+/// The most a byte range is answered with.  The browser asks for the rest as
+/// it plays, so a video it stops reading (paused, or the phone gone) leaves
+/// little unsent, and no response lasts the whole video.
+const MAX_RANGE: u64 = 8 << 20;
 const FONT: &[u8] = include_bytes!("../fonts/Noto_Sans/NotoSans-Regular.ttf");
 const FONT_URL: &str = "/fonts/NotoSans-Regular.ttf";
 const FORBIDDEN: &str = "forbidden - open the full URL printed by the server (it contains your token)";
@@ -86,24 +95,16 @@ pub fn run(store: Store, opts: Options) -> Result<(), String> {
     println!("\nToken: {token} ({origin})\nPress Ctrl+C to stop.");
 
     let shared = Arc::new(Shared { store, token, playlists: Mutex::new(VecDeque::new()) });
-    let server = Arc::new(server);
-    let workers: Vec<_> = (0..THREADS)
-        .map(|i| {
-            let (server, shared) = (server.clone(), shared.clone());
-            std::thread::Builder::new()
-                .name(format!("http-{i}"))
-                .spawn(move || {
-                    while let Ok(req) = server.recv() {
-                        handle(&shared, req);
-                    }
-                })
-                .expect("spawning a server thread")
-        })
-        .collect();
-    for w in workers {
-        let _ = w.join();
+    // tiny_http already runs a thread per connection, so this at most
+    // doubles them.  A panic ends only its own request, which tiny_http then
+    // answers with a 500.
+    loop {
+        let req = server.recv().map_err(|e| format!("The server stopped: {e}"))?;
+        let shared = shared.clone();
+        if let Err(e) = std::thread::Builder::new().name("http".into()).spawn(move || handle(&shared, req)) {
+            log::error!("could not start a thread for a request: {e}");
+        }
     }
-    Ok(())
 }
 
 struct Shared {
@@ -157,8 +158,9 @@ fn route(shared: &Shared, req: &mut Request, path: &str, query: &Args) -> Result
             }
         }
         (Method::Post, p) => {
-            let body = read_body(req)?;
+            // Before the body: a stranger is not read from.
             authorize(shared, req, query)?;
+            let body = read_body(req)?;
             match p {
                 "/api/delete" => delete(shared, &body),
                 "/api/session" => save_position(shared, &body),
@@ -432,7 +434,7 @@ fn with_playlist<T>(
 ) -> Result<T, ApiError> {
     let key = playlist_key(s);
     let slot = {
-        let mut cache = shared.playlists.lock().unwrap();
+        let mut cache = lock(&shared.playlists);
         let entry = match cache.iter().position(|(k, _)| *k == key) {
             Some(pos) => cache.remove(pos).expect("found above"),
             None => (key, Slot::default()),
@@ -444,12 +446,28 @@ fn with_playlist<T>(
         }
         slot
     };
-    let mut p = slot.lock().unwrap();
+    let mut p = lock_slot(&slot);
     if p.as_ref().is_none_or(|p| refresh && p.stale()) {
         *p = None;
         *p = Some(build(s, settings)?);
     }
     f(p.as_mut().expect("built above"))
+}
+
+/// A playlist's slot, locked.  A request that panicked while holding it may
+/// have left the playlist half changed, so it is dropped and built again.
+fn lock_slot(slot: &Slot) -> MutexGuard<'_, Option<Playlist>> {
+    slot.lock().unwrap_or_else(|poisoned| {
+        slot.clear_poison();
+        let mut p = poisoned.into_inner();
+        *p = None;
+        p
+    })
+}
+
+/// Lock a mutex whose data a panic cannot leave half changed.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Slide `i` of the session the request names.
@@ -514,7 +532,8 @@ fn item(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // outside the playlist's lock: a GIF is read to its end.
     let cached = with_playlist(shared, &s, &settings, false, |p| Ok(p.holds.get(&sl.id).copied()))?;
     let hold = cached.unwrap_or_else(|| {
-        let ms = anim::loop_ms(&sl.path, sl.format).unwrap_or(0);
+        // A decoder bug must cost the loop length, not the request.
+        let ms = std::panic::catch_unwind(|| anim::loop_ms(&sl.path, sl.format)).ok().flatten().unwrap_or(0);
         let _ = with_playlist(shared, &s, &settings, false, |p| Ok(p.holds.insert(sl.id, ms)));
         ms
     });
@@ -555,7 +574,7 @@ fn native_type(path: &Path, format: Format) -> Option<&'static str> {
 fn media(shared: &Shared, req: &Request, args: &Args) -> Result<Reply, ApiError> {
     let (_, _, Slide { path, format, .. }) = slide(shared, args, args.str("v"))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut file = File::open(&path).map_err(|_| api(404, format!("file not found: {name}")))?;
+    let file = File::open(&path).map_err(|_| api(404, format!("file not found: {name}")))?;
     let meta = file.metadata().map_err(|e| api(500, e.to_string()))?;
     let len = meta.len();
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
@@ -570,31 +589,34 @@ fn media(shared: &Shared, req: &Request, args: &Args) -> Result<Reply, ApiError>
     if request_header(req, "If-None-Match").as_deref() == Some(etag.as_str()) {
         return Ok(with_headers(empty_reply(304), cache));
     }
-    let Some(ctype) = native_type(&path, format) else {
-        let (body, ctype) = convert(&path, format).map_err(|e| api(500, format!("could not convert {name}: {e}")))?;
-        return Ok(with_headers(bytes_reply(200, body, ctype), cache));
+    let r = match native_type(&path, format) {
+        Some(ctype) => ranged(req, file, len, ctype)?,
+        None => {
+            let (body, ctype) = convert(&path, format).map_err(|e| api(500, format!("could not convert {name}: {e}")))?;
+            bytes_reply(200, body, ctype)
+        }
     };
-    let (status, start, count) = match request_header(req, "Range").and_then(|r| byte_range(&r, len)) {
-        Some(Err(())) => return Ok(empty_reply(416).with_header(header("Content-Range", &format!("bytes */{len}")))),
-        Some(Ok((a, b))) => (206, a, b - a + 1),
-        None => (200, 0, len),
-    };
-    file.seek(SeekFrom::Start(start)).map_err(|e| api(500, e.to_string()))?;
-    let mut r = Response::new(
-        StatusCode(status),
-        vec![header("Content-Type", ctype), header("Accept-Ranges", "bytes")],
-        Box::new(file.take(count)) as Box<dyn Read + Send>,
-        Some(count as usize),
-        None,
-    );
-    if status == 206 {
-        r = r.with_header(header("Content-Range", &format!("bytes {start}-{}/{len}", start + count - 1)));
-    }
     Ok(with_headers(r, cache))
 }
 
-/// One `bytes=a-b` range within `len`: `None` to send everything (no or an
-/// unsupported range), `Err` when it lies outside the file.
+/// `body`, or the part of it the request's `Range` asks for.
+fn ranged(req: &Request, mut body: impl Read + Seek + Send + 'static, len: u64, ctype: &str) -> Result<Reply, ApiError> {
+    let accept = header("Accept-Ranges", "bytes");
+    let (start, end) = match request_header(req, "Range").and_then(|r| byte_range(&r, len)) {
+        None => return Ok(reply(200, body, len as usize, Some(ctype)).with_header(accept)),
+        Some(Err(())) => return Ok(empty_reply(416).with_header(header("Content-Range", &format!("bytes */{len}")))),
+        Some(Ok(range)) => range,
+    };
+    body.seek(SeekFrom::Start(start)).map_err(|e| api(500, e.to_string()))?;
+    let count = end - start + 1;
+    Ok(reply(206, body.take(count), count as usize, Some(ctype))
+        .with_header(accept)
+        .with_header(header("Content-Range", &format!("bytes {start}-{end}/{len}"))))
+}
+
+/// One `bytes=a-b` range within `len`, cut to `MAX_RANGE`: `None` to send
+/// everything (no or an unsupported range), `Err` when it lies outside the
+/// file.
 fn byte_range(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
     let spec = value.trim().strip_prefix("bytes=")?;
     if spec.contains(',') {
@@ -611,13 +633,18 @@ fn byte_range(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
         let end = if b.is_empty() { len.saturating_sub(1) } else { b.parse::<u64>().ok()?.min(len.saturating_sub(1)) };
         (start < len && start <= end).then_some((start, end))
     };
-    Some(r.ok_or(()))
+    Some(r.map(|(a, b)| (a, b.min(a + MAX_RANGE - 1))).ok_or(()))
 }
 
 /// Decode a picture browsers cannot show and encode it as JPEG (or PNG when
 /// it has transparency).
 fn convert(path: &Path, format: Format) -> Result<(Vec<u8>, &'static str), String> {
-    let px = still::decode(path, format, Some(CONVERT_BOUND)).map_err(|e| e.0)?.pixels;
+    let _turn = Turn::take();
+    // A decoder bug must cost one picture, as in the window.
+    let px = std::panic::catch_unwind(|| still::decode(path, format, Some(CONVERT_BOUND)))
+        .map_err(|_| "the decoder crashed on this file".to_owned())?
+        .map_err(|e| e.0)?
+        .pixels;
     let color = match px.channels {
         1 => image::ExtendedColorType::L8,
         3 => image::ExtendedColorType::Rgb8,
@@ -634,6 +661,28 @@ fn convert(path: &Path, format: Format) -> Result<(Vec<u8>, &'static str), Strin
         "image/jpeg"
     };
     Ok((out.into_inner(), ctype))
+}
+
+/// A turn at converting a picture; at most `CONVERSIONS` are out at once.
+struct Turn;
+
+static TURNS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+impl Turn {
+    fn take() -> Turn {
+        let (out, returned) = &TURNS;
+        let mut n = returned.wait_while(lock(out), |n| *n >= CONVERSIONS).unwrap_or_else(PoisonError::into_inner);
+        *n += 1;
+        Turn
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let (out, returned) = &TURNS;
+        *lock(out) -= 1;
+        returned.notify_one();
+    }
 }
 
 fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
@@ -726,9 +775,12 @@ fn with_headers(mut r: Reply, headers: impl IntoIterator<Item = Header>) -> Repl
     r
 }
 
+/// A reply of `len` bytes.  The length is always sent as Content-Length:
+/// tiny_http would send anything over 32 KB chunked, which hides download
+/// sizes and which strict media players may not accept for a range.
 fn reply(status: u16, body: impl Read + Send + 'static, len: usize, ctype: Option<&str>) -> Reply {
     let headers = ctype.map(|c| header("Content-Type", c)).into_iter().collect();
-    Response::new(StatusCode(status), headers, Box::new(body) as Box<dyn Read + Send>, Some(len), None)
+    Response::new(StatusCode(status), headers, Box::new(body) as Box<dyn Read + Send>, Some(len), None).with_chunked_threshold(usize::MAX)
 }
 
 fn empty_reply(status: u16) -> Reply {
@@ -761,6 +813,32 @@ mod tests {
         assert_eq!(byte_range("bytes=1000-", 1000), Some(Err(())));
         assert_eq!(byte_range("bytes=0-1,5-9", 1000), None);
         assert_eq!(byte_range("items=0-1", 1000), None);
+        // Long ranges are cut, open-ended ones too: the player asks again.
+        let big = 3 * MAX_RANGE;
+        assert_eq!(byte_range("bytes=0-", big), Some(Ok((0, MAX_RANGE - 1))));
+        assert_eq!(byte_range("bytes=5-", big), Some(Ok((5, MAX_RANGE + 4))));
+        assert_eq!(byte_range(&format!("bytes=-{big}"), big), Some(Ok((0, MAX_RANGE - 1))));
+    }
+
+    #[test]
+    fn conversions_take_turns() {
+        use std::sync::atomic::AtomicUsize;
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let _turn = Turn::take();
+                    MOST.fetch_max(NOW.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    NOW.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(MOST.load(Ordering::SeqCst) <= CONVERSIONS);
     }
 
     #[test]

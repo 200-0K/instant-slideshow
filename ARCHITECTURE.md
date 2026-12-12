@@ -89,9 +89,11 @@ other's changes.
 
 ## The web view
 
-`serve.rs` is a small blocking HTTP server: `tiny_http` with 8 worker
-threads. It builds each session's playlist with the same collection code as
-the window, so positions mean the same file in both.
+`serve.rs` is a small blocking HTTP server: `tiny_http`, with a thread per
+request, so a client that stops reading (a paused video, a phone that left
+the network) or a decoder that panics holds up only its own request. It
+builds each session's playlist with the same collection code as the window,
+so positions mean the same file in both.
 
 - **Addressing.** Media is addressed as session + position, never by path,
   so a URL cannot name an arbitrary file.
@@ -103,8 +105,10 @@ the window, so positions mean the same file in both.
   `X-Auth-Token` header or the cookie the page sets. Tokens are compared in
   constant time.
 - **Serving files.** Formats browsers show natively are served as they are,
-  with ETag/304 and byte ranges for video seeking. Other formats are decoded
-  and re-encoded as JPEG, or as PNG when they have alpha.
+  with ETag/304 and byte ranges for video seeking. A range is answered with
+  at most 8 MB; the browser asks for the rest as it plays. Other formats are
+  decoded and re-encoded as JPEG, or as PNG when they have alpha, two at a
+  time, as one decode may take up to a gigabyte.
 
 The page is `assets/web_ui.html`, one self-contained file compiled into the
 binary with `include_str!`; the font comes from `fonts/` the same way.
