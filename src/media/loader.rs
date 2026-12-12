@@ -175,7 +175,8 @@ fn run(job: &Job, shared: &Shared) -> Output {
         let fit = bound.unwrap_or((u32::MAX, u32::MAX));
         return Output::Anim(anim::start(&job.path, job.format, fit, shared.anim_budget, Some(shared.wake.clone())));
     }
-    // A decoder bug must cost one slide, not the app.
+    // A decoder bug must cost one slide, not the app.  (Allocations past
+    // the decode budget are refused up front: running out of memory aborts.)
     match std::panic::catch_unwind(|| still::decode(&job.path, job.format, bound)) {
         Ok(Ok(mut s)) => {
             s.pixels.premultiply();

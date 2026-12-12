@@ -64,7 +64,9 @@ request *replaces*: when the user flicks through a thousand slides, only the
 latest wishes are decoded. JPEGs decode at 1/2, 1/4 or 1/8 scale inside the
 DCT when the screen is smaller, and the GPU does the final scaling. The
 embedded EXIF thumbnail has its own lane, so a blurry preview appears within
-milliseconds while the full decode runs.
+milliseconds while the full decode runs. Every decoder refuses an image
+whose claimed size would need more than the decode budget, before
+allocating it: a damaged or hostile file costs one slide, not the app.
 
 **Bounded memory.**
 - Decoded stills go into a least-recently-used cache with a byte budget
@@ -143,7 +145,8 @@ common change has one place to start:
   and collection orders and filters;
 - the scanner against real temporary trees;
 - list parsing (encodings, cleaned and relative lines);
-- decoders (orientation, scaled JPEG, animations and their loop lengths);
+- decoders (orientation in every container, scaled JPEG, size limits,
+  animations and their loop lengths, truncated files);
 - the loader's queue replacement;
 - the store's edits, backup copy and legacy import;
 - the server's range parsing, tokens and ids.
