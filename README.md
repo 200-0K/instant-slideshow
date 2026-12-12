@@ -103,6 +103,10 @@ except with a layout that has no Latin letters (Russian, Greek, Arabic and
 so on): there, press the keys where the letters are on an English keyboard.
 The number keys work without Shift, also on AZERTY.
 
+USB sticks, memory cards and network drives have no Recycle Bin on Windows:
+there, Delete asks before it deletes the file for good, which cannot be
+undone.
+
 Moving the mouse shows the controls; they stay while the pointer is on
 them. They include a button back to the start screen, the seek bar for
 videos, the slide time (click it for a choice, or scroll over it), the order

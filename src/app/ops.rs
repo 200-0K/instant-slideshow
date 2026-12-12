@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
+use crate::collection::path_key;
 use crate::media::format::Format;
 use crate::media::loader::Wake;
 use crate::media::still;
@@ -29,7 +30,16 @@ pub enum Request {
 }
 
 pub enum Reply {
-    Deleted,
+    Deleted {
+        path: PathBuf,
+    },
+    /// The trash refused the file, which can still be deleted for good;
+    /// `why` it refused.
+    Refused {
+        id: u32,
+        path: PathBuf,
+        why: &'static str,
+    },
     DeleteFailed {
         id: u32,
         path: PathBuf,
@@ -90,8 +100,11 @@ pub const CAN_RESTORE: bool = cfg!(any(target_os = "windows", all(unix, not(targ
 fn handle(req: Request, clipboard: &mut Option<arboard::Clipboard>) -> Reply {
     match req {
         Request::Delete { id, path } => match trash::delete(&path) {
-            Ok(()) => Reply::Deleted,
-            Err(e) => Reply::DeleteFailed { id, path, error: e.to_string() },
+            Ok(()) => Reply::Deleted { path },
+            Err(e) => match refusal(&e) {
+                Some(why) => Reply::Refused { id, path, why },
+                None => Reply::DeleteFailed { id, path, error: e.to_string() },
+            },
         },
         Request::Restore { id, path } => match restore(&path) {
             Ok(()) => Reply::Restored { id, path },
@@ -108,13 +121,48 @@ fn handle(req: Request, clipboard: &mut Option<arboard::Clipboard>) -> Reply {
     }
 }
 
+/// Why the Recycle Bin refused a file that can still be deleted for good:
+/// Windows' reasons (its copy engine's codes) for drives without one, USB
+/// sticks, memory cards and network shares, and for files too big for it.
+fn refusal(e: &trash::Error) -> Option<&'static str> {
+    let trash::Error::Os { code, .. } = e else { return None };
+    match *code as u32 {
+        0x8027_0036 | 0x8027_003A => Some("this drive has no Recycle Bin"),
+        0x8027_0037 => Some("it is too big for the Recycle Bin"),
+        0x8027_0038 => Some("its path is too long for the Recycle Bin"),
+        _ => None,
+    }
+}
+
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "android"))))]
 fn restore(path: &Path) -> Result<(), String> {
     let items = trash::os_limited::list().map_err(|e| e.to_string())?;
+    let keys = trash_keys(path);
     // The most recent deletion of that path is the one to bring back.
-    let item =
-        items.into_iter().filter(|i| i.original_path() == path).max_by_key(|i| i.time_deleted).ok_or("it is no longer in the trash")?;
+    let item = items
+        .into_iter()
+        .filter(|i| keys.contains(&path_key(&i.original_path().to_string_lossy())))
+        .max_by_key(|i| i.time_deleted)
+        .ok_or("it is no longer in the trash")?;
     trash::os_limited::restore_all([item]).map_err(|e| e.to_string())
+}
+
+/// The keys the trash may know `path` by: as the slideshow spells it, and
+/// as the trash recorded it, through its folder's real path (links and
+/// junctions resolved; on Windows, in the case on disk).
+fn trash_keys(path: &Path) -> Vec<String> {
+    let real = path.parent().and_then(|p| std::fs::canonicalize(p).ok()).zip(path.file_name()).map(|(p, n)| plain(&p).join(n));
+    std::iter::once(path).chain(real.as_deref()).map(|p| path_key(&p.to_string_lossy())).collect()
+}
+
+/// A path without Windows' verbatim prefix, which `canonicalize` adds and
+/// the Recycle Bin does not use: `\\?\C:\x` is `C:\x`.
+fn plain(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    match s.strip_prefix(r"\\?\UNC\") {
+        Some(share) => PathBuf::from(format!(r"\\{share}")),
+        None => s.strip_prefix(r"\\?\").map_or_else(|| path.to_path_buf(), PathBuf::from),
+    }
 }
 
 #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "android")))))]
@@ -141,4 +189,39 @@ fn copy(path: &Path, format: Format, clipboard: &mut Option<arboard::Clipboard>)
     };
     cb.set_image(arboard::ImageData { width: p.width as usize, height: p.height as usize, bytes: rgba }).map_err(|e| e.to_string())?;
     Ok(format!("Copied ({}×{})", p.width, p.height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_recycle_bin_refusing_a_drive_is_told_apart() {
+        let os = |code: u32| trash::Error::Os { code: code as i32, description: String::new() };
+        assert_eq!(refusal(&os(0x8027_0036)), Some("this drive has no Recycle Bin"));
+        assert_eq!(refusal(&os(0x8027_0037)), Some("it is too big for the Recycle Bin"));
+        // In use, or access denied: deleting for good would not help.
+        assert_eq!(refusal(&os(0x8027_0027)), None);
+        assert_eq!(refusal(&os(0x8027_0021)), None);
+        assert_eq!(refusal(&trash::Error::Unknown { description: String::new() }), None);
+    }
+
+    #[test]
+    fn verbatim_paths_are_spelled_plainly() {
+        assert_eq!(plain(Path::new(r"\\?\D:\Photos")), Path::new(r"D:\Photos"));
+        assert_eq!(plain(Path::new(r"\\?\UNC\nas\share\Photos")), Path::new(r"\\nas\share\Photos"));
+        assert_eq!(plain(Path::new("/home/me/Photos")), Path::new("/home/me/Photos"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_reached_through_a_link_is_known_by_its_real_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("Real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        let keys = trash_keys(&dir.path().join("link").join("a.jpg"));
+        assert!(keys.contains(&path_key(&real.join("a.jpg").to_string_lossy())));
+        assert!(keys.contains(&path_key(&dir.path().join("link/a.jpg").to_string_lossy())));
+    }
 }

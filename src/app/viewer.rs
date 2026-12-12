@@ -1,7 +1,7 @@
 //! The slideshow: what is shown, what is decoded next, and what the keys do.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::collection::{Navigator, Sort};
@@ -64,6 +64,14 @@ pub struct Deleted {
     pub id: Option<u32>,
     pub path: PathBuf,
     pub name: String,
+}
+
+/// A delete the Recycle Bin refused (see `Viewer::refused`).
+pub struct Refusal {
+    pub id: u32,
+    pub path: PathBuf,
+    /// Why, to tell the user.
+    pub why: &'static str,
 }
 
 /// Deletes that can be undone, at most.
@@ -132,6 +140,9 @@ pub struct Viewer {
     /// Deleted files that Ctrl+Z restores, oldest first.  The app keeps them
     /// from one slideshow to the next.
     pub undo: Vec<Deleted>,
+    /// Deletes the Recycle Bin refused, oldest first.  The app asks whether
+    /// to delete the first for good; it stays here until `settle`d.
+    pub refused: Vec<Refusal>,
     pub toast: Option<(String, Instant)>,
     pub dirty: bool,
     pub session_dirty: bool,
@@ -181,6 +192,7 @@ impl Viewer {
             scrubber: false,
             scrub: None,
             undo: Vec::new(),
+            refused: Vec::new(),
             toast: None,
             dirty: true,
             session_dirty: false,
@@ -655,7 +667,15 @@ impl Viewer {
 
     fn on_reply(&mut self, reply: Reply) {
         match reply {
-            Reply::Deleted => {}
+            Reply::Deleted { path } => {
+                let hint = if ops::CAN_RESTORE { " — Ctrl+Z to undo" } else { "" };
+                self.toast(format!("Moved {} to the trash{hint}", file_name(&path)));
+            }
+            Reply::Refused { id, path, why } => {
+                // Not in the trash, so not for undo.
+                self.undo.retain(|d| d.path != path);
+                self.refused.push(Refusal { id, path, why });
+            }
             Reply::DeleteFailed { id, path, error } => {
                 self.src.coll.restore(id);
                 self.undo.retain(|d| d.id != Some(id));
@@ -670,8 +690,7 @@ impl Viewer {
                     self.nav.jump(id);
                     self.went_to(Instant::now());
                 }
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.toast(format!("Restored {name}"));
+                self.toast(format!("Restored {}", file_name(&path)));
             }
             Reply::RestoreFailed { path, error } => self.toast(format!("Could not restore {}: {error}", path.display())),
             Reply::Info(msg) => {
@@ -843,12 +862,28 @@ impl Viewer {
         self.went_to(now);
         self.last_drawn = None;
         self.ops.send(Request::Delete { id, path: path.clone() });
-        let hint = if ops::CAN_RESTORE { " — Ctrl+Z to undo" } else { "" };
-        self.toast(format!("Moved {name} to the trash{hint}"));
         self.undo.push(Deleted { id: Some(id), path, name });
         if self.undo.len() > MAX_UNDO {
             self.undo.remove(0);
         }
+    }
+
+    /// The user's answer about a file the Recycle Bin refused: `erased` is
+    /// None if they kept it, else how deleting it for good went.
+    pub fn settle(&mut self, path: &Path, erased: Option<Result<(), String>>) {
+        let Some(at) = self.refused.iter().position(|r| r.path == path) else { return };
+        let id = self.refused.remove(at).id;
+        let name = file_name(path);
+        if let Some(Ok(())) = erased {
+            self.toast(format!("Deleted {name}"));
+            return;
+        }
+        self.src.coll.restore(id);
+        self.plan_needed = true;
+        self.toast(match erased {
+            Some(Err(e)) => format!("Could not delete {name}: {e}"),
+            _ => format!("Kept {name}"),
+        });
     }
 
     fn undo_delete(&mut self) {
@@ -924,4 +959,9 @@ impl Viewer {
 /// The screen as a picture turned `turns` quarter turns sees it.
 fn turned(bound: (u32, u32), turns: u8) -> (u32, u32) {
     if turns % 2 == 1 { (bound.1, bound.0) } else { bound }
+}
+
+/// The file's name, for messages.
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }

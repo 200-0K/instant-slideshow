@@ -59,6 +59,12 @@ pub enum Cmd {
     Open(PathBuf),
     /// No file dialog could be shown.
     NoDialog,
+    /// What the user said about a file the Recycle Bin refused: see
+    /// `Viewer::settle`.
+    Settle {
+        path: PathBuf,
+        erased: Option<Result<(), String>>,
+    },
     Resume(usize),
     Restart(usize),
     Forget(usize),
@@ -473,6 +479,28 @@ impl App {
         });
     }
 
+    /// Ask whether to delete for good a file the Recycle Bin refused, and
+    /// do so if the user says yes.
+    fn confirm_erase(&mut self, path: PathBuf, why: &str) {
+        let mut dialog = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("Delete permanently?")
+            .set_description(format!(
+                "{} cannot go to the Recycle Bin: {}.\n\nDelete it permanently? This cannot be undone.",
+                viewer::file_name(&path),
+                why
+            ))
+            .set_buttons(rfd::MessageButtons::YesNo);
+        if let Some(g) = &self.gfx {
+            dialog = dialog.set_parent(&g.window);
+        }
+        self.ask(move || {
+            let yes = dialog.show() == rfd::MessageDialogResult::Yes;
+            let erased = yes.then(|| std::fs::remove_file(&path).map_err(|e| e.to_string()));
+            Some(Cmd::Settle { path, erased })
+        });
+    }
+
     /// Remember the video volume and mute for next time.
     fn save_audio(&mut self, (volume, muted): (f64, bool)) {
         self.state.settings.volume = volume;
@@ -679,6 +707,12 @@ impl App {
                 self.picker.error = Some(
                     "No file dialog is available: install xdg-desktop-portal or zenity, or drop a folder or file onto this window.".into(),
                 );
+                self.redraw();
+            }
+            Cmd::Settle { path, erased } => {
+                if let Screen::Viewer(v) = &mut self.screen {
+                    v.settle(&path, erased);
+                }
                 self.redraw();
             }
             Cmd::Resume(i) => self.resume(i, false),
@@ -1193,6 +1227,13 @@ impl ApplicationHandler<UserEvent> for App {
                 self.save_place();
             }
             wake = Some(self.refreshed_at + RECENTS_REFRESH);
+        }
+        // After the replies the pump brought in; one question at a time.
+        if !self.asking
+            && let Screen::Viewer(v) = &self.screen
+            && let Some(r) = v.refused.first()
+        {
+            self.confirm_erase(r.path.clone(), r.why);
         }
         if due {
             self.redraw();
