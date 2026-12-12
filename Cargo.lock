@@ -1947,8 +1947,10 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "trash",
+ "windows",
  "winit",
  "xxhash-rust",
+ "zbus",
 ]
 
 [[package]]

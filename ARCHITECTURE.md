@@ -23,6 +23,7 @@ src/
     mpv.rs           libmpv bindings, loaded at run time
   app/               the desktop window (winit + glutin + glow + egui)
     mod.rs           event loop: sleeps until input, a result or a deadline
+    awake.rs         keeps the display on while a slideshow plays
     gfx.rs           window, GL context, egui integration
     viewer.rs        the slideshow: navigation, prefetch, timer, actions
     slides.rs        byte-budgeted cache of decoded stills; animation players

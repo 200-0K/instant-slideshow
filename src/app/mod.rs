@@ -6,6 +6,7 @@
 //! slide timer, an animation frame, the chrome fading).  An idle slideshow
 //! draws nothing and uses no CPU.
 
+mod awake;
 pub mod bench;
 pub mod chrome;
 mod gfx;
@@ -154,6 +155,9 @@ pub struct App {
     /// it moved or changed size since that was worked out.
     place: Option<WindowPlace>,
     place_changed: bool,
+    minimized: bool,
+    /// Keeps the display on while a slideshow plays.
+    awake: awake::Awake,
     screen: Screen,
     picker: Picker,
     modifiers: ModifiersState,
@@ -252,6 +256,8 @@ impl App {
             gfx: None,
             place: None,
             place_changed: false,
+            minimized: false,
+            awake: awake::Awake::default(),
             screen: Screen::Picker,
             picker: Picker::default(),
             modifiers: ModifiersState::empty(),
@@ -474,9 +480,11 @@ impl App {
         event_loop.exit();
     }
 
-    /// Note where the window is now (see `place::observe`).
+    /// Note where the window is now (see `place::observe`), and whether it
+    /// is minimised.
     fn track_place(&mut self) {
         if let Some(g) = &self.gfx {
+            self.minimized = g.window.is_minimized() == Some(true);
             self.place = place::observe(self.place, &g.window);
         }
     }
@@ -1062,7 +1070,8 @@ impl ApplicationHandler<UserEvent> for App {
                     v.set_bound(bound);
                 }
             }
-            WindowEvent::Resized(_) => self.place_changed = true,
+            // Minimising may say only this (X11).
+            WindowEvent::Resized(_) | WindowEvent::Occluded(_) => self.place_changed = true,
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::DroppedFile(p) => self.open_path(p),
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
@@ -1163,6 +1172,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.run(Cmd::View(a), event_loop);
             }
         }
+        self.awake.set(matches!(&self.screen, Screen::Viewer(v) if !v.paused) && !self.minimized);
         self.deadline = deadline;
         // A deadline already passed wakes the loop at once, and `due` draws.
         event_loop.set_control_flow(match deadline.into_iter().chain(wake).min() {

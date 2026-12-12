@@ -17,7 +17,8 @@ files or a million. It is written in Rust and draws with OpenGL.
 - **Playback rules.** Each slide shows for its slide time. An animation or a
   video always plays to its end first, then loops until the slide time is up.
   A video file with only sound plays with its name on screen. Slides change
-  instantly, with no transition.
+  instantly, with no transition. While a slideshow plays, the screen stays
+  on (on Linux, through the desktop's screen saver).
 - **Sources.** A folder (with or without subfolders), a list of files
   (`.txt`, `.m3u`, `.m3u8`: one path or `file://` URI per line, `#` lines
   skipped), or one file (its folder plays, starting there).
