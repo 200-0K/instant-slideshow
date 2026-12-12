@@ -7,18 +7,21 @@ use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Mesh, Order, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, Vec2, pos2, vec2,
 };
 
-use crate::media::format::Category;
-use crate::store;
+use crate::collection::Sort;
+use crate::media::format::{Category, filter_label};
+use crate::store::{self, SourceKind};
 
 use super::Cmd;
 use super::slides::Img;
 use super::texture::Texture;
-use super::viewer::{Action, Viewer, filter_label};
+use super::viewer::{Action, Viewer};
 
 pub const BAR_HEIGHT: f32 = 38.0;
 const VIDEO_BAR_HEIGHT: f32 = 44.0;
 const SCRUBBER_HEIGHT: f32 = 64.0;
 const ACCENT: Color32 = Color32::from_rgb(90, 160, 255);
+/// A top bar narrower than this leaves the order and filter to the menu.
+const COMPACT_BAR: f32 = 640.0;
 
 /// Window state the chrome reflects.
 #[derive(Clone, Copy, Default)]
@@ -170,6 +173,14 @@ impl Viewer {
             None if coll.done && coll.count(self.nav.mask) == 0 && !coll.is_empty() => {
                 (format!("No {} here", filter_label(self.nav.mask).to_lowercase()), "Press 0 to show everything".to_owned())
             }
+            None if coll.done
+                && coll.is_empty()
+                && !self.session.recursive
+                && self.session.kind == SourceKind::Folder
+                && coll.stats.failure.is_none() =>
+            {
+                ("No images or videos found".to_owned(), "Subfolders are left out: see Include subfolders in the menu".to_owned())
+            }
             None if coll.done => (
                 "No images or videos found".to_owned(),
                 coll.stats.failure.clone().unwrap_or_else(|| self.session.source.display().to_string()),
@@ -196,49 +207,94 @@ impl Viewer {
                 out.push(Cmd::Fullscreen);
             }
             let inner = bar.shrink2(vec2(10.0, 0.0));
-            ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)), |ui| {
+            // In a narrow window the order and filter move into the menu.
+            let compact = inner.width() < COMPACT_BAR;
+            ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                window_buttons(ui, out, win.fullscreen);
-                ui.add_space(8.0);
-                self.menu(ui, out);
-                let filter = self.nav.mask;
-                egui::ComboBox::from_id_salt("filter").width(110.0).selected_text(filter_label(filter)).show_ui(ui, |ui| {
-                    for (mask, key) in [(7u8, "0"), (1, "1"), (2, "2"), (4, "3")] {
-                        let label = format!("{}   {key}", filter_label(mask));
-                        if ui.selectable_label(filter == mask, label).clicked() {
-                            out.push(Cmd::View(Action::Filter(mask)));
-                        }
-                    }
-                });
-                self.duration_control(ui, out);
-                let (play, tip) = if self.paused { (Icon::Play, "Play (Space)") } else { (Icon::Pause, "Pause (Space)") };
-                if icon_button(ui, play, tip).clicked() {
-                    out.push(Cmd::View(Action::TogglePause));
+                if icon_button(ui, Icon::Home, "Start screen (Esc)").clicked() {
+                    out.push(Cmd::Picker);
                 }
-                ui.add_space(12.0);
-                // What is shown, and where in the collection.  In a narrow
-                // window the name is shortened first, then left out, and
-                // then the counter.
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let counter = egui::WidgetText::from(RichText::new(self.counter()).color(Color32::from_gray(150)).size(13.0))
-                        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
-                    let room = ui.available_width() - counter.size().x - ui.spacing().item_spacing.x;
-                    if let Some(id) = self.nav.current
-                        && room > 40.0
-                    {
-                        ui.scope(|ui| {
-                            ui.set_max_width(room);
-                            let name = RichText::new(self.src.coll.name(id)).color(Color32::from_gray(235)).size(14.0);
-                            ui.add(egui::Label::new(name).truncate()).on_hover_text(self.src.coll.path(id).display().to_string());
-                        });
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    window_buttons(ui, out, win.fullscreen);
+                    ui.add_space(8.0);
+                    self.menu(ui, out, compact);
+                    if !compact {
+                        egui::ComboBox::from_id_salt("filter")
+                            .width(110.0)
+                            .selected_text(filter_label(self.nav.mask))
+                            .show_ui(ui, |ui| self.filter_choices(ui, out))
+                            .response
+                            .on_hover_text("What to show");
+                        egui::ComboBox::from_id_salt("order")
+                            .width(110.0)
+                            .selected_text(self.session.order())
+                            .show_ui(ui, |ui| self.order_choices(ui, out))
+                            .response
+                            .on_hover_text("Order: a change keeps the picture on screen");
                     }
-                    if counter.size().x <= ui.available_width() {
-                        ui.label(counter);
+                    self.duration_control(ui, out);
+                    let (play, tip) = if self.paused { (Icon::Play, "Play (Space)") } else { (Icon::Pause, "Pause (Space)") };
+                    if icon_button(ui, play, tip).clicked() {
+                        out.push(Cmd::View(Action::TogglePause));
                     }
+                    ui.add_space(12.0);
+                    self.title(ui);
                 });
             });
         });
+    }
+
+    /// What is shown, and where in the collection.  In a narrow window the
+    /// name is shortened first, then left out, and then the counter.
+    fn title(&self, ui: &mut egui::Ui) {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let counter = egui::WidgetText::from(RichText::new(self.counter()).color(Color32::from_gray(150)).size(13.0)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
+            );
+            let room = ui.available_width() - counter.size().x - ui.spacing().item_spacing.x;
+            if let Some(id) = self.nav.current
+                && room > 40.0
+            {
+                ui.scope(|ui| {
+                    ui.set_max_width(room);
+                    let name = RichText::new(self.src.coll.name(id)).color(Color32::from_gray(235)).size(14.0);
+                    ui.add(egui::Label::new(name).truncate()).on_hover_text(self.src.coll.path(id).display().to_string());
+                });
+            }
+            if counter.size().x <= ui.available_width() {
+                ui.label(counter);
+            }
+        });
+    }
+
+    /// The filters, with their keys.
+    fn filter_choices(&self, ui: &mut egui::Ui, out: &mut Vec<Cmd>) {
+        for (mask, key) in [(7u8, "0"), (1, "1"), (2, "2"), (4, "3")] {
+            let label = format!("{}   {key}", filter_label(mask));
+            if ui.selectable_label(self.nav.mask == mask, label).clicked() {
+                out.push(Cmd::View(Action::Filter(mask)));
+                ui.close();
+            }
+        }
+    }
+
+    /// The orders.  Another one plays the slideshow in it from the picture
+    /// on screen.
+    fn order_choices(&self, ui: &mut egui::Ui, out: &mut Vec<Cmd>) {
+        let list = self.session.kind == SourceKind::List;
+        for sort in Sort::ALL {
+            if ui.selectable_label(self.session.sort == sort, sort.label(list)).clicked() {
+                if sort != self.session.sort {
+                    out.push(Cmd::Reorder(sort));
+                }
+                ui.close();
+            }
+        }
     }
 
     /// Seconds per slide: click for a choice, scroll for a step at a time.
@@ -277,24 +333,32 @@ impl Viewer {
         });
     }
 
-    fn menu(&self, ui: &mut egui::Ui, out: &mut Vec<Cmd>) {
+    /// The ☰ menu; `compact` adds the order and filter, which a narrow
+    /// top bar leaves out.
+    fn menu(&self, ui: &mut egui::Ui, out: &mut Vec<Cmd>, compact: bool) {
         let r = icon_button(ui, Icon::Menu, "Menu");
         egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            let mut item = |ui: &mut egui::Ui, label: &str, key: &str, cmd: Cmd| {
-                if ui.add(egui::Button::new(label).shortcut_text(key)).clicked() {
-                    out.push(cmd);
+            menu_item(ui, out, "Start screen", "Esc", Cmd::Picker);
+            menu_item(ui, out, "Jump to…", "G", Cmd::View(Action::ToggleScrubber));
+            ui.separator();
+            if compact {
+                ui.menu_button("Order", |ui| self.order_choices(ui, out));
+                ui.menu_button("Show", |ui| self.filter_choices(ui, out));
+            }
+            if self.session.kind == SourceKind::Folder {
+                let mut on = self.session.recursive;
+                if ui.checkbox(&mut on, "Include subfolders").changed() {
+                    out.push(Cmd::Subfolders(on));
                     ui.close();
                 }
-            };
-            item(ui, "Open…", "Ctrl+O", Cmd::Picker);
-            item(ui, "Jump to…", "G", Cmd::View(Action::ToggleScrubber));
+            }
             ui.separator();
-            item(ui, "Copy picture", "Ctrl+C", Cmd::View(Action::Copy));
-            item(ui, "Show in folder", "", Cmd::View(Action::Reveal));
-            item(ui, "Rotate", "R", Cmd::View(Action::Rotate(1)));
+            menu_item(ui, out, "Copy picture", "Ctrl+C", Cmd::View(Action::Copy));
+            menu_item(ui, out, "Show in folder", "", Cmd::View(Action::Reveal));
+            menu_item(ui, out, "Rotate", "R", Cmd::View(Action::Rotate(1)));
             ui.separator();
-            item(ui, "Delete", "Del", Cmd::View(Action::Delete));
-            item(ui, "Undo delete", "Ctrl+Z", Cmd::View(Action::Undo));
+            menu_item(ui, out, "Delete", "Del", Cmd::View(Action::Delete));
+            menu_item(ui, out, "Undo delete", "Ctrl+Z", Cmd::View(Action::Undo));
         });
     }
 
@@ -451,9 +515,17 @@ impl Viewer {
     }
 }
 
+fn menu_item(ui: &mut egui::Ui, out: &mut Vec<Cmd>, label: &str, key: &str, cmd: Cmd) {
+    if ui.add(egui::Button::new(label).shortcut_text(key)).clicked() {
+        out.push(cmd);
+        ui.close();
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Icon {
     Close,
+    Home,
     Menu,
     Fullscreen,
     Minimize,
@@ -480,6 +552,11 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> egui::Response {
         Icon::Close => {
             p.line_segment([m + vec2(-s, -s), m + vec2(s, s)], st);
             p.line_segment([m + vec2(s, -s), m + vec2(-s, s)], st);
+        }
+        Icon::Home => {
+            p.line(vec![m + vec2(-7.0, -0.5), m + vec2(0.0, -7.0), m + vec2(7.0, -0.5)], st);
+            p.line(vec![m + vec2(-5.0, -2.0), m + vec2(-5.0, 6.5), m + vec2(5.0, 6.5), m + vec2(5.0, -2.0)], st);
+            p.line(vec![m + vec2(-1.5, 6.5), m + vec2(-1.5, 2.5), m + vec2(1.5, 2.5), m + vec2(1.5, 6.5)], st);
         }
         Icon::Menu => {
             for y in [-4.0, 0.0, 4.0] {

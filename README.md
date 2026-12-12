@@ -24,7 +24,8 @@ files or a million. It is written in Rust and draws with OpenGL.
 - **Orders.** Random (reproducible), Name (natural, like Explorer), Date,
   and Native (disk order, or the list's own order).
 - **Sessions.** Every folder or list, in each order, remembers where you
-  stopped, and the start screen lists them.
+  stopped, and the start screen lists them. Changing the order in a
+  slideshow keeps the picture on screen.
 - **Bounded memory.** Decoded slides live in a fixed-size cache; long
   animations stream instead of filling memory.
 - **Web view.** `--serve` lets a phone or tablet on the same network browse
@@ -53,14 +54,19 @@ instant-slideshow D:\Photos             # play a folder (and its subfolders)
 instant-slideshow list.txt -d 5 -s name # a list file, 5 s per slide, by name
 instant-slideshow photo.jpg             # that photo's folder, starting there
 instant-slideshow --last                # continue the most recent slideshow
+instant-slideshow --last -s name        # the same, by name, from the same picture
 ```
+
+A folder or file you open plays in the order, slide time and choice of
+subfolders set on the start screen, unless options say otherwise; a recent
+slideshow continued from the start screen keeps its own.
 
 | Option | Meaning |
 | --- | --- |
 | `-d, --duration SECONDS` | Seconds per slide (0.1 to 3600). |
 | `-s, --sort ORDER` | `random`, `name`, `date` or `native`. |
-| `--no-recursive` | Only the folder itself, not its subfolders. |
-| `--last` | Continue the most recent slideshow. |
+| `--no-recursive`, `--recursive` | Only the folder itself, or its subfolders too. |
+| `--last` | Continue the most recent slideshow (in another order with `-s`). |
 | `--import FILE` | Import sessions from the old version's `recents.json`. |
 | `--serve` | Start the web view instead of the window (see below). |
 
@@ -83,13 +89,15 @@ You can also drop a folder or file onto the window.
 | `M` | Mute video |
 | Delete, Ctrl+Z | Move to the Recycle Bin or Trash; undo |
 | Ctrl+C | Copy the picture (a video's path) |
-| `F`, F11, double-click, Esc | Fullscreen, and leave it |
+| `F`, F11, double-click | Fullscreen, and leave it |
+| Esc | Close the scrubber or a menu, leave fullscreen, or go back to the start screen |
 | Ctrl+O | Start screen |
 | Ctrl+Q, Ctrl+W | Quit |
 
 Moving the mouse shows the controls; they stay while the pointer is on
-them. They include the seek bar for videos, the slide time (click it for a
-choice, or scroll over it), and buttons for the actions above.
+them. They include a button back to the start screen, the seek bar for
+videos, the slide time (click it for a choice, or scroll over it), the order
+and what to show, and a menu with the actions above and Include subfolders.
 
 On a touch screen, tap the left or right third of the picture, or swipe, to
 go back or on. Tap the middle to show the controls, and again to pause.

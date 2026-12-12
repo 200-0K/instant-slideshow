@@ -128,8 +128,29 @@ impl Session {
         self.last_index = None;
     }
 
+    /// Play a folder with or without its subfolders.  The position stays
+    /// only if its file is still in the slideshow, and the count is
+    /// unknown until the scan counts again.
+    pub fn set_recursive(&mut self, on: bool) {
+        if on == self.recursive || self.kind != SourceKind::Folder {
+            return;
+        }
+        self.recursive = on;
+        let in_top = |p: &PathBuf| p.parent().is_some_and(|d| path_key(&d.to_string_lossy()) == path_key(&self.source.to_string_lossy()));
+        if !on && !self.last_path.as_ref().is_some_and(in_top) {
+            self.last_path = None;
+        }
+        self.last_index = None;
+        self.total = None;
+    }
+
     pub fn name(&self) -> String {
         self.source.file_name().map_or_else(|| self.source.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
+    }
+
+    /// The order's name: "Random", "Name", "List order"...
+    pub fn order(&self) -> &'static str {
+        self.sort.label(self.kind == SourceKind::List)
     }
 
     /// One-line summary: "stopped at 42/1500 (3%) • 30s • Random • 5m ago".
@@ -144,7 +165,7 @@ impl Session {
             _ => parts.push("not started".to_owned()),
         }
         parts.push(format!("{}s", trim_float(self.duration)));
-        parts.push(self.sort.label(self.kind == SourceKind::List).to_owned());
+        parts.push(self.order().to_owned());
         let ago = format_ago(self.last_used, now());
         if !ago.is_empty() {
             parts.push(ago);
@@ -559,6 +580,27 @@ mod tests {
         st.upsert(Session::new("/a/".into(), SourceKind::Folder, Sort::Name, 7.0, true));
         assert_eq!(st.recents.len(), 2);
         assert_eq!(st.find(Path::new("/a"), Sort::Name).unwrap().duration, 7.0);
+    }
+
+    #[test]
+    fn leaving_out_subfolders_keeps_only_a_position_still_in() {
+        let mut s = Session::new("/a".into(), SourceKind::Folder, Sort::Name, 30.0, true);
+        let stopped = |s: &mut Session, path: &str| {
+            s.last_path = Some(path.into());
+            s.last_index = Some(4);
+            s.total = Some(9);
+        };
+        stopped(&mut s, "/a/x.jpg");
+        s.set_recursive(false);
+        assert_eq!((s.recursive, s.last_path.as_deref(), s.last_index, s.total), (false, Some(Path::new("/a/x.jpg")), None, None));
+        s.set_recursive(true);
+        stopped(&mut s, "/a/sub/y.jpg");
+        s.set_recursive(false);
+        assert_eq!(s.last_path, None);
+        // No change, nothing forgotten.
+        stopped(&mut s, "/a/sub/y.jpg");
+        s.set_recursive(false);
+        assert_eq!(s.last_index, Some(4));
     }
 
     #[test]

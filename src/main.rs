@@ -24,12 +24,15 @@ struct Cli {
     /// Order: random, name, date or native (disk or list order).
     #[arg(short, long, value_parser = app::parse_sort)]
     sort: Option<Sort>,
-    /// Continue the most recent slideshow.
+    /// Continue the most recent slideshow (in another order with -s).
     #[arg(long, conflicts_with = "path")]
     last: bool,
     /// Only the folder itself, not its subfolders.
     #[arg(long)]
     no_recursive: bool,
+    /// The folder and its subfolders (what the start screen sets otherwise).
+    #[arg(long, conflicts_with = "no_recursive")]
+    recursive: bool,
     /// Import sessions from the old version's recents.json.
     #[arg(long, value_name = "FILE")]
     import: Option<PathBuf>,
@@ -102,7 +105,7 @@ fn main() {
     let launch = if let Some(path) = &cli.path {
         match source::classify(path) {
             Ok(target) => {
-                let mut s = source::session_for(&target, &state, cli.sort);
+                let mut s = source::open_session(&target, &state, cli.sort);
                 apply_cli(&cli, &mut s);
                 Launch::Show(s)
             }
@@ -113,8 +116,12 @@ fn main() {
         }
     } else if cli.last {
         match state.recents.first() {
-            Some(s) => {
-                let mut s = s.clone();
+            Some(last) => {
+                // In another order, from the picture it stopped at.
+                let mut s = match cli.sort {
+                    Some(sort) if sort != last.sort => source::reorder(last, last.last_path.clone(), &state, sort),
+                    _ => last.clone(),
+                };
                 apply_cli(&cli, &mut s);
                 Launch::Show(s)
             }
@@ -144,8 +151,8 @@ fn apply_cli(cli: &Cli, s: &mut store::Session) {
     if let Some(d) = cli.duration {
         s.duration = store::clamp_duration(d);
     }
-    if cli.no_recursive {
-        s.recursive = false;
+    if cli.no_recursive || cli.recursive {
+        s.set_recursive(cli.recursive);
     }
 }
 

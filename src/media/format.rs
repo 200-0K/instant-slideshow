@@ -42,6 +42,16 @@ pub enum Category {
 
 pub const ALL_CATEGORIES: u8 = 0b111;
 
+/// What a filter mask shows, as the filter menu names it.
+pub fn filter_label(mask: u8) -> &'static str {
+    match mask {
+        1 => "Images",
+        2 => "Videos",
+        4 => "Animations",
+        _ => "Everything",
+    }
+}
+
 /// Every file extension handled, lower case, and its format.
 pub const EXTENSIONS: &[(&str, Format)] = &[
     ("jpg", Format::Jpeg),

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::collection::{Navigator, Sort};
-use crate::media::format::{ALL_CATEGORIES, Category, Format};
+use crate::media::format::{ALL_CATEGORIES, Category, Format, filter_label};
 use crate::media::loader::{self, Job, Loader, Output, Wake, Want};
 use crate::media::still::fit;
 use crate::store::{self, Session, Settings};
@@ -919,13 +919,4 @@ impl Viewer {
 /// The screen as a picture turned `turns` quarter turns sees it.
 fn turned(bound: (u32, u32), turns: u8) -> (u32, u32) {
     if turns % 2 == 1 { (bound.1, bound.0) } else { bound }
-}
-
-pub fn filter_label(mask: u8) -> &'static str {
-    match mask {
-        1 => "Images",
-        2 => "Videos",
-        4 => "Animations",
-        _ => "Everything",
-    }
 }

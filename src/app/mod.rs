@@ -59,6 +59,10 @@ pub enum Cmd {
     /// Save the start screen's settings: what changed since these, the
     /// settings as last saved.
     SaveSettings(Settings),
+    /// Play the slideshow on screen in this order, from the same picture.
+    Reorder(Sort),
+    /// Play the folder on screen with or without its subfolders.
+    Subfolders(bool),
 }
 
 /// How the app was asked to start.
@@ -290,11 +294,13 @@ impl App {
         self.redraw();
     }
 
+    /// Open a folder or file the user picked or dropped, as the start
+    /// screen's settings say.
     fn open_path(&mut self, path: PathBuf) {
         match source::classify(&path) {
             Ok(t) => {
-                let s = source::session_for(&t, &self.state, None);
                 self.reload_recents();
+                let s = source::open_session(&t, &self.state, None);
                 self.show(s);
             }
             Err(e) => {
@@ -361,6 +367,29 @@ impl App {
         if restart {
             s.restart();
         }
+        self.show(s);
+    }
+
+    /// Play the slideshow on screen in another order, from the picture on
+    /// screen.
+    fn reorder(&mut self, sort: Sort) {
+        self.reload_recents();
+        let Screen::Viewer(v) = &self.screen else { return };
+        if v.session.sort == sort {
+            return;
+        }
+        let at = v.current().map(|id| v.src.coll.path(id));
+        let s = source::reorder(&v.session, at, &self.state, sort);
+        self.show(s);
+    }
+
+    /// Play the folder on screen again with or without its subfolders,
+    /// from the picture on screen if it is still in.
+    fn subfolders(&mut self, on: bool) {
+        let Screen::Viewer(v) = &self.screen else { return };
+        let mut s = v.session.clone();
+        s.last_path = v.current().map(|id| v.src.coll.path(id));
+        s.set_recursive(on);
         self.show(s);
     }
 
@@ -565,6 +594,8 @@ impl App {
                 let now = self.state.settings.clone();
                 self.saver.save(move |st| st.settings.apply_changes(&base, &now));
             }
+            Cmd::Reorder(sort) => self.reorder(sort),
+            Cmd::Subfolders(on) => self.subfolders(on),
         }
     }
 
@@ -572,12 +603,14 @@ impl App {
         log::debug!("key {key:?} {:?} repeat={repeat}", self.modifiers);
         let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
         let shift = self.modifiers.shift_key();
-        let scrubber = matches!(&self.screen, Screen::Viewer(v) if v.scrubber);
         let cmd = match key {
             Key::Named(NamedKey::F11) => Some(Cmd::Fullscreen),
-            // Esc closes the scrubber before anything else.
-            Key::Named(NamedKey::Escape) if scrubber => Some(Cmd::View(Action::ToggleScrubber)),
-            Key::Named(NamedKey::Escape) => Some(Cmd::LeaveFullscreen),
+            Key::Named(NamedKey::Escape) => {
+                if !repeat && let Some(c) = self.escape() {
+                    self.run(c, event_loop);
+                }
+                return;
+            }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("o") => Some(Cmd::Picker),
             Key::Character(c) if ctrl && (c.eq_ignore_ascii_case("q") || c.eq_ignore_ascii_case("w")) => Some(Cmd::Close),
             _ => None,
@@ -630,6 +663,26 @@ impl App {
         };
         if let Some(a) = action {
             self.run(Cmd::View(a), event_loop);
+        }
+    }
+
+    /// What Esc does: it steps back one level.  An open menu closes first
+    /// (egui does that), then the scrubber, then fullscreen, and then the
+    /// slideshow, back to the start screen.
+    fn escape(&self) -> Option<Cmd> {
+        let g = self.gfx.as_ref()?;
+        let viewer = match &self.screen {
+            Screen::Viewer(v) => Some(v),
+            Screen::Picker => None,
+        };
+        if egui::Popup::is_any_open(&g.egui) {
+            None
+        } else if viewer.is_some_and(|v| v.scrubber) {
+            Some(Cmd::View(Action::ToggleScrubber))
+        } else if g.window.fullscreen().is_some() {
+            Some(Cmd::LeaveFullscreen)
+        } else {
+            viewer.map(|_| Cmd::Picker)
         }
     }
 
