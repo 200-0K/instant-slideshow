@@ -182,6 +182,9 @@ const CHECKPOINT: Duration = Duration::from_secs(15);
 /// The start screen reads the saved sessions this often, to show what the
 /// web view changed.
 const RECENTS_REFRESH: Duration = Duration::from_secs(5);
+/// A file dialog that returns sooner was never shown: no user cancels one
+/// this fast.
+const NO_DIALOG: Duration = Duration::from_millis(300);
 /// Scrolling that pauses this long starts a new gesture.
 const WHEEL_GESTURE: Duration = Duration::from_millis(300);
 /// Most slides one scroll event moves.
@@ -329,6 +332,8 @@ impl App {
             if let Some(gfx) = &mut self.gfx {
                 v.dispose(gfx);
             }
+            // The slideshow just left is now at the top of the list.
+            self.picker.scroll_to_top = true;
             self.refresh_recents();
         }
     }
@@ -359,11 +364,17 @@ impl App {
         self.recents_gen += 1;
     }
 
-    /// Continue (or start over) a recent slideshow as the store has it now.
+    /// Continue (or start over) a recent slideshow as the store has it now,
+    /// unless its folder or list is gone: then say so and stay here.
     fn resume(&mut self, i: usize, restart: bool) {
         let Some(row) = self.state.recents.get(i).cloned() else { return };
         self.reload_recents();
         let mut s = self.state.find(&row.source, row.sort).cloned().unwrap_or(row);
+        if let Some(why) = source::unavailable(&s.source) {
+            self.picker.error = Some(why);
+            self.redraw();
+            return;
+        }
         if restart {
             s.restart();
         }
@@ -391,6 +402,21 @@ impl App {
         s.last_path = v.current().map(|id| v.src.coll.path(id));
         s.set_recursive(on);
         self.show(s);
+    }
+
+    /// Ask a file dialog for a path.  rfd answers None both for Cancel and
+    /// when no dialog could be shown (Linux without xdg-desktop-portal or
+    /// zenity); only the second is that quick.
+    fn dialog(&mut self, pick: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+        let asked = Instant::now();
+        let path = pick();
+        if path.is_none() && cfg!(target_os = "linux") && asked.elapsed() < NO_DIALOG {
+            self.picker.error = Some(
+                "No file dialog is available: install xdg-desktop-portal or zenity, or drop a folder or file onto this window.".into(),
+            );
+            self.redraw();
+        }
+        path
     }
 
     /// Remember the video volume and mute for next time.
@@ -566,17 +592,20 @@ impl App {
                 self.redraw();
             }
             Cmd::PickFolder => {
-                if let Some(p) = rfd::FileDialog::new().set_title("Open a folder").pick_folder() {
+                if let Some(p) = self.dialog(|| rfd::FileDialog::new().set_title("Open a folder").pick_folder()) {
                     self.open_path(p);
                 }
             }
             Cmd::PickFile => {
-                let exts: Vec<&str> = crate::media::format::EXTENSIONS.iter().map(|(e, _)| *e).chain(["txt", "m3u", "m3u8"]).collect();
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_title("Open a picture, video or list")
-                    .add_filter("Pictures, videos and lists", &exts)
-                    .pick_file()
-                {
+                let exts = dialog_extensions();
+                let pick = || {
+                    rfd::FileDialog::new()
+                        .set_title("Open a picture, video or list")
+                        .add_filter("Pictures, videos and lists", &exts)
+                        .add_filter("All files", &["*"])
+                        .pick_file()
+                };
+                if let Some(p) = self.dialog(pick) {
                     self.open_path(p);
                 }
             }
@@ -622,7 +651,11 @@ impl App {
             return;
         }
         let Screen::Viewer(_) = self.screen else {
+            // Enter continues the most recent slideshow, unless a button has
+            // the keyboard (Tab), which egui presses instead.
+            let focus = self.gfx.as_ref().is_some_and(|g| g.egui.memory(|m| m.focused().is_some()));
             if let Key::Named(NamedKey::Enter) = key
+                && !focus
                 && !self.state.recents.is_empty()
             {
                 self.run(Cmd::Resume(0), event_loop);
@@ -936,7 +969,13 @@ impl ApplicationHandler<UserEvent> for App {
         // Read before egui sees the event: a click that closes a menu does
         // only that.
         let popup = self.gfx.as_ref().is_some_and(|g| egui::Popup::is_any_open(&g.egui));
-        let consumed = self.gfx.as_mut().is_some_and(|g| g.on_event(&event));
+        let response = self.gfx.as_mut().map(|g| g.on_event(&event)).unwrap_or_default();
+        let consumed = response.consumed;
+        // egui needs a frame for this input (a scroll, a key) even where
+        // nothing else draws one, as on the start screen.
+        if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
+            self.redraw();
+        }
         match event {
             WindowEvent::CloseRequested => {
                 log::info!("window closed");
@@ -949,9 +988,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if focused && matches!(self.screen, Screen::Picker) {
                     self.refresh_recents();
                 }
-                self.redraw();
             }
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.redraw(),
             WindowEvent::Moved(_) => {
                 let bound = self.bound();
                 if let Some(v) = self.viewer() {
@@ -966,17 +1003,13 @@ impl ApplicationHandler<UserEvent> for App {
                 self.on_key(&event.logical_key, event.repeat, event_loop);
             }
             WindowEvent::CursorMoved { position, .. } => self.on_mouse_moved(position),
-            WindowEvent::CursorLeft { .. } => {
-                self.cursor = None;
-                self.redraw();
-            }
+            WindowEvent::CursorLeft { .. } => self.cursor = None,
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
                 let activation = pressed && self.activation_click();
                 if !pressed || !(consumed || popup || activation) {
                     self.on_click(button, pressed, event_loop);
                 }
-                self.redraw();
             }
             WindowEvent::Touch(t) => self.on_touch(t, consumed, event_loop),
             WindowEvent::MouseWheel { delta, .. } if !consumed => self.on_wheel(delta, event_loop),
@@ -1073,7 +1106,31 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+/// The extensions the Open file dialog lists.  Linux dialogs match them
+/// case by case, so there each letter takes both cases ("*.[jJ][pP][gG]"),
+/// or IMG_0001.JPG would be hidden; Windows matches them either way.
+fn dialog_extensions() -> Vec<String> {
+    let exts = crate::media::format::EXTENSIONS.iter().map(|(e, _)| *e).chain(["txt", "m3u", "m3u8"]);
+    if cfg!(target_os = "linux") { exts.map(any_case).collect() } else { exts.map(str::to_owned).collect() }
+}
+
+/// "jpg" as a glob that matches it in any case: "[jJ][pP][gG]".
+fn any_case(ext: &str) -> String {
+    ext.chars()
+        .map(|c| if c.is_ascii_alphabetic() { format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()) } else { c.to_string() })
+        .collect()
+}
+
 /// Parse a sort order name from the command line.
 pub fn parse_sort(s: &str) -> Result<Sort, String> {
     Sort::parse(s).ok_or_else(|| format!("unknown order {s:?} (random, name, date, native)"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dialog_globs_take_both_cases() {
+        assert_eq!(super::any_case("jpg"), "[jJ][pP][gG]");
+        assert_eq!(super::any_case("m3u8"), "[mM]3[uU]8");
+    }
 }

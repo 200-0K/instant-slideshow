@@ -43,6 +43,9 @@ Download a build from the project's Releases page:
   - Fedora: `dnf install mpv-libs`
   - Arch: `pacman -S mpv`
 
+  The Open buttons use the desktop's file dialog, through xdg-desktop-portal
+  or zenity; without either, drop a folder or file onto the window.
+
 Without libmpv everything else still works; video slides show a short
 message instead.
 

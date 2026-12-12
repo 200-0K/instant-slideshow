@@ -524,7 +524,10 @@ fn menu_item(ui: &mut egui::Ui, out: &mut Vec<Cmd>, label: &str, key: &str, cmd:
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    /// The window's close button.
     Close,
+    /// The same cross, for taking something off a list.
+    Remove,
     Home,
     Menu,
     Fullscreen,
@@ -533,23 +536,35 @@ pub enum Icon {
     Play,
     Sound,
     Muted,
+    Folder,
+    List,
+    Picture,
 }
 
 /// A flat button with a drawn icon (crisp at any scale, no font needed).
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 28.0), Sense::click());
     let resp = resp.on_hover_text(tip);
-    let p = ui.painter();
     if resp.hovered() {
         let fill = if matches!(icon, Icon::Close) { Color32::from_rgb(196, 43, 28) } else { Color32::from_white_alpha(28) };
-        p.rect_filled(rect, CornerRadius::same(4), fill);
+        ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
     }
     let c = if resp.hovered() { Color32::WHITE } else { Color32::from_gray(215) };
-    let m = rect.center();
+    paint_icon(ui.painter(), icon, rect.center(), c);
+    resp
+}
+
+/// An icon to go before a button's or a label's text.
+pub fn icon_atom(icon: Icon) -> egui::Atom<'static> {
+    egui::Atom::paint(vec2(18.0, 18.0), move |ui, args| paint_icon(ui.painter(), icon, args.rect.center(), args.fallback_text_color))
+}
+
+/// Draw `icon` centred on `m`.
+pub fn paint_icon(p: &egui::Painter, icon: Icon, m: Pos2, c: Color32) {
     let s = 5.5;
     let st = Stroke::new(1.4, c);
     match icon {
-        Icon::Close => {
+        Icon::Close | Icon::Remove => {
             p.line_segment([m + vec2(-s, -s), m + vec2(s, s)], st);
             p.line_segment([m + vec2(s, -s), m + vec2(-s, s)], st);
         }
@@ -593,8 +608,32 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> egui::Response {
         Icon::Play => {
             p.add(egui::Shape::convex_polygon(vec![m + vec2(-4.0, -6.5), m + vec2(6.5, 0.0), m + vec2(-4.0, 6.5)], c, Stroke::NONE));
         }
+        Icon::Folder => {
+            let outline = [(-7.0, -5.0), (-2.5, -5.0), (-1.0, -3.0), (7.0, -3.0), (7.0, 5.5), (-7.0, 5.5)];
+            p.add(egui::Shape::closed_line(outline.iter().map(|&(x, y)| m + vec2(x, y)).collect(), st));
+        }
+        Icon::List => {
+            p.rect_stroke(
+                Rect::from_min_max(m + vec2(-5.5, -7.0), m + vec2(5.5, 7.0)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Middle,
+            );
+            for y in [-3.0, 0.0, 3.0] {
+                p.line_segment([m + vec2(-3.0, y), m + vec2(3.0, y)], st);
+            }
+        }
+        Icon::Picture => {
+            p.rect_stroke(
+                Rect::from_min_max(m + vec2(-7.0, -5.5), m + vec2(7.0, 5.5)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Middle,
+            );
+            p.line(vec![m + vec2(-5.0, 3.5), m + vec2(-1.5, -0.5), m + vec2(1.5, 2.5), m + vec2(3.0, 1.0), m + vec2(5.0, 3.5)], st);
+            p.circle_filled(m + vec2(3.0, -2.5), 1.3, c);
+        }
     }
-    resp
 }
 
 /// Close, fullscreen and minimise, right to left.

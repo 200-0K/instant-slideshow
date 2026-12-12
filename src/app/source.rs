@@ -1,7 +1,8 @@
 //! Opening what the user picked: a folder, a list file, or one media file
 //! (whose folder becomes the slideshow, starting at that file).
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use crate::collection::listfile::{self, ListRead};
 use crate::collection::scan::{self, Inbox, Scan, ScanOptions};
@@ -9,6 +10,10 @@ use crate::collection::{Collection, Sort};
 use crate::media::format::Format;
 use crate::media::loader::Wake;
 use crate::store::{Session, Settings, SourceKind, State};
+
+/// How long opening a remembered session waits to learn whether its
+/// folder or list is there.
+const AVAILABLE_WAIT: Duration = Duration::from_millis(1500);
 
 /// A folder or list to play, and the file to start at, if any.
 pub struct Target {
@@ -19,7 +24,7 @@ pub struct Target {
 
 /// Work out what `path` is.
 pub fn classify(path: &Path) -> Result<Target, String> {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = lexical(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
     let meta = std::fs::metadata(&path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     if meta.is_dir() {
         return Ok(Target { source: path, kind: SourceKind::Folder, start_file: None });
@@ -33,6 +38,44 @@ pub fn classify(path: &Path) -> Result<Target, String> {
     }
     let folder = path.parent().ok_or("the file has no folder")?.to_path_buf();
     Ok(Target { source: folder, kind: SourceKind::Folder, start_file: Some(path) })
+}
+
+/// `path` with "." and ".." worked out from the text, as `absolute` does
+/// on Windows but not elsewhere: "Trip/.." is the session of the folder
+/// above Trip.  Symbolic links stay, so a folder opened through one keeps
+/// its sessions.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Why `path` cannot be opened, if it cannot: a folder or list deleted,
+/// moved or on a drive that is not connected.  A network drive that does
+/// not answer at once gets the benefit of the doubt (the scan reports what
+/// it finds), so the window never waits on it for long.
+pub fn unavailable(path: &Path) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = path.to_path_buf();
+    let check = move || {
+        let _ = tx.send(std::fs::metadata(&p).map(|_| ()));
+    };
+    std::thread::Builder::new().name("check".into()).spawn(check).ok()?;
+    match rx.recv_timeout(AVAILABLE_WAIT) {
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Some(format!("{} is not available: it was moved or deleted, or its drive is not connected.", path.display()))
+        }
+        Ok(Err(e)) => Some(format!("Cannot open {}: {e}", path.display())),
+        _ => None,
+    }
 }
 
 /// The session to play `target` with in `sort`: the remembered one for
@@ -110,6 +153,13 @@ pub fn open(session: &Session, settings: &Settings, wake: Wake) -> Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dots_in_paths_are_worked_out() {
+        assert_eq!(lexical(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
+        assert_eq!(lexical(Path::new("/a/..")), PathBuf::from("/"));
+        assert_eq!(lexical(Path::new("/..")), PathBuf::from("/"));
+    }
 
     fn folder(sort: Sort, duration: f64, recursive: bool) -> Session {
         Session::new("/pics".into(), SourceKind::Folder, sort, duration, recursive)

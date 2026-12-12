@@ -176,7 +176,9 @@ common change has one place to start:
 - list parsing (encodings, cleaned and relative lines);
 - decoders (orientation, scaled JPEG, animations and their loop lengths);
 - the loader's queue replacement;
-- the store's edits, backup copy and legacy import;
+- the store's edits, backup copy and legacy import, checkpoint merges and
+  settings changes, and session summaries;
+- opening, reordering and the start screen's defaults (`app/source.rs`);
 - the server's range parsing, tokens and ids.
 
 The window and the web page are checked by driving the real program. See

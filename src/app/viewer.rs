@@ -871,13 +871,18 @@ impl Viewer {
             return None;
         }
         self.session_dirty = false;
-        let mask = self.nav.mask;
+        // A source that could not be read (a drive unplugged) keeps what
+        // was known about it.
+        let coll = &self.src.coll;
+        if coll.done && coll.is_empty() && coll.stats.failure.is_some() {
+            return None;
+        }
         if let Some(id) = self.nav.current {
-            self.session.last_path = Some(self.src.coll.path(id));
+            self.session.last_path = Some(coll.path(id));
             self.session.last_index = self.position();
         }
-        let total = self.src.coll.count(mask);
-        if self.src.coll.done || self.session.total.is_none_or(|t| total > t) {
+        let total = coll.count(self.nav.mask);
+        if coll.done || self.session.total.is_none_or(|t| total > t) {
             self.session.total = Some(total);
         }
         self.session.last_used = store::now();

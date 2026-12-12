@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::collection::{Sort, path_key};
-use crate::media::format::ALL_CATEGORIES;
+use crate::media::format::{ALL_CATEGORIES, filter_label};
 
 pub const DEFAULT_DURATION: f64 = 30.0;
 pub const MIN_DURATION: f64 = 0.1;
@@ -153,19 +153,35 @@ impl Session {
         self.sort.label(self.kind == SourceKind::List)
     }
 
-    /// One-line summary: "stopped at 42/1500 (3%) • 30s • Random • 5m ago".
+    /// One-line summary, the order first, since it tells two sessions of
+    /// one folder apart: "Random • stopped at 42/1,500 (3%) • 30s • 5m ago".
     pub fn summary(&self) -> String {
+        format!("{} • {}", self.order(), self.details())
+    }
+
+    /// The summary without the order: where it stopped and how it plays.
+    pub fn details(&self) -> String {
         let mut parts = Vec::new();
         match (self.last_index, self.total) {
             (Some(i), Some(t)) if self.last_path.is_some() && t > 0 => {
-                let pct = ((i as f64 / t as f64) * 100.0).round();
-                parts.push(format!("stopped at {}/{} ({pct}%)", group(i + 1), group(t)));
+                // The slide it stopped at, counted from 1 (the total may
+                // have shrunk since).
+                let at = (i + 1).min(t);
+                let pct = (at as f64 / t as f64 * 100.0).round();
+                parts.push(format!("stopped at {}/{} ({pct}%)", group(at), group(t)));
             }
             (_, Some(t)) => parts.push(format!("{} items", group(t))),
             _ => parts.push("not started".to_owned()),
         }
         parts.push(format!("{}s", trim_float(self.duration)));
-        parts.push(self.order().to_owned());
+        // The count above is of what the filter shows.
+        let mask = self.mask();
+        if mask != ALL_CATEGORIES && mask.is_power_of_two() {
+            parts.push(format!("{} only", filter_label(mask)));
+        }
+        if self.kind == SourceKind::Folder && !self.recursive {
+            parts.push("no subfolders".to_owned());
+        }
         let ago = format_ago(self.last_used, now());
         if !ago.is_empty() {
             parts.push(ago);
@@ -583,6 +599,65 @@ mod tests {
     }
 
     #[test]
+    fn checkpoints_keep_what_changed_elsewhere() {
+        let mut st = State::default();
+        let mut opened = Session::new("/a".into(), SourceKind::Folder, Sort::Random, 30.0, true);
+        opened.last_path = Some("/a/1.jpg".into());
+        st.upsert(opened.clone());
+        // The web view starts it over and sets its own slide time.
+        let web = &mut st.recents[0];
+        web.restart();
+        web.duration = 5.0;
+        let mut desktop = opened.clone();
+        desktop.last_path = Some("/a/9.jpg".into());
+        desktop.filter = 2;
+        st.merge(&opened, desktop.clone());
+        let s = &st.recents[0];
+        assert_eq!((s.last_path.as_ref(), s.duration, s.filter), (None, 5.0, 2));
+        assert_ne!(s.seed, opened.seed);
+        // Same seed: the position moves, the web's slide time stays.
+        let mut base = st.recents[0].clone();
+        base.duration = 30.0;
+        let mut moved = base.clone();
+        moved.last_path = Some("/a/3.jpg".into());
+        st.merge(&base, moved);
+        assert_eq!((st.recents[0].last_path.as_deref(), st.recents[0].duration), (Some(Path::new("/a/3.jpg")), 5.0));
+        // Removed elsewhere: stays removed.
+        st.remove(Path::new("/a"), Sort::Random);
+        st.merge(&opened, desktop);
+        assert!(st.recents.is_empty());
+    }
+
+    #[test]
+    fn settings_changes_leave_the_rest_alone() {
+        let base = Settings::default();
+        let mut now = base.clone();
+        now.sort = Sort::Name;
+        now.duration = 5.0;
+        let mut file = base.clone();
+        file.cache_mb = 999;
+        file.duration = 7.0;
+        file.apply_changes(&base, &now);
+        assert_eq!((file.sort, file.duration, file.cache_mb, file.recursive), (Sort::Name, 5.0, 999, true));
+    }
+
+    #[test]
+    fn summary_counts_from_one_and_says_what_is_left_out() {
+        let mut s = Session::new("/a".into(), SourceKind::Folder, Sort::Name, 30.0, false);
+        s.last_used = 0;
+        s.last_path = Some("/a/8.jpg".into());
+        s.last_index = Some(7);
+        s.total = Some(8);
+        s.filter = 2;
+        assert_eq!(s.summary(), "Name • stopped at 8/8 (100%) • 30s • Videos only • no subfolders");
+        s.last_index = Some(3);
+        s.total = Some(2);
+        s.filter = ALL_CATEGORIES;
+        s.recursive = true;
+        assert_eq!(s.details(), "stopped at 2/2 (100%) • 30s");
+    }
+
+    #[test]
     fn leaving_out_subfolders_keeps_only_a_position_still_in() {
         let mut s = Session::new("/a".into(), SourceKind::Folder, Sort::Name, 30.0, true);
         let stopped = |s: &mut Session, path: &str| {
@@ -637,49 +712,6 @@ mod tests {
         assert_eq!(trim_float(0.5), "0.5");
         assert_eq!(format_ago(100, 130), "just now");
         assert_eq!(format_ago(100, 100 + 7200), "2h ago");
-    }
-
-    #[test]
-    fn checkpoints_keep_what_changed_elsewhere() {
-        let mut st = State::default();
-        let mut opened = Session::new("/a".into(), SourceKind::Folder, Sort::Random, 30.0, true);
-        opened.last_path = Some("/a/1.jpg".into());
-        st.upsert(opened.clone());
-        // The web view starts it over and sets its own slide time.
-        let web = &mut st.recents[0];
-        web.restart();
-        web.duration = 5.0;
-        let mut desktop = opened.clone();
-        desktop.last_path = Some("/a/9.jpg".into());
-        desktop.filter = 2;
-        st.merge(&opened, desktop.clone());
-        let s = &st.recents[0];
-        assert_eq!((s.last_path.as_ref(), s.duration, s.filter), (None, 5.0, 2));
-        assert_ne!(s.seed, opened.seed);
-        // Same seed: the position moves, the web's slide time stays.
-        let mut base = st.recents[0].clone();
-        base.duration = 30.0;
-        let mut moved = base.clone();
-        moved.last_path = Some("/a/3.jpg".into());
-        st.merge(&base, moved);
-        assert_eq!((st.recents[0].last_path.as_deref(), st.recents[0].duration), (Some(Path::new("/a/3.jpg")), 5.0));
-        // Removed elsewhere: stays removed.
-        st.remove(Path::new("/a"), Sort::Random);
-        st.merge(&opened, desktop);
-        assert!(st.recents.is_empty());
-    }
-
-    #[test]
-    fn settings_changes_leave_the_rest_alone() {
-        let base = Settings::default();
-        let mut now = base.clone();
-        now.sort = Sort::Name;
-        now.duration = 5.0;
-        let mut file = base.clone();
-        file.cache_mb = 999;
-        file.duration = 7.0;
-        file.apply_changes(&base, &now);
-        assert_eq!((file.sort, file.duration, file.cache_mb, file.recursive), (Sort::Name, 5.0, 999, true));
     }
 
     #[test]

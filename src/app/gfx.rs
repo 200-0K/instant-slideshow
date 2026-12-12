@@ -99,15 +99,16 @@ impl Gfx {
         self.painter.max_texture_side() as u32
     }
 
-    /// Feed a window event to egui.  Returns whether egui used it (a click
-    /// on a button, typing in a field) and the app should ignore it.
-    pub fn on_event(&mut self, event: &WindowEvent) -> bool {
+    /// Feed a window event to egui.  Says whether egui used it (a click on
+    /// a button, typing in a field) and the app should ignore it, and
+    /// whether egui needs a frame to show its effect.
+    pub fn on_event(&mut self, event: &WindowEvent) -> egui_winit::EventResponse {
         if let WindowEvent::Resized(size) = event
             && let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
         {
             self.surface.resize(&self.context, w, h);
         }
-        self.input.on_window_event(&self.window, event).consumed
+        self.input.on_window_event(&self.window, event)
     }
 
     /// After a window drag or resize the system swallows the button's
