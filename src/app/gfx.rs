@@ -19,18 +19,20 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
+/// Fields drop in this order: the GL objects go before the window they
+/// were made for, which is last.
 pub struct Gfx {
-    pub window: Window,
+    input: egui_winit::State,
+    pub egui: egui::Context,
+    pub painter: egui_glow::Painter,
+    pub gl: Arc<glow::Context>,
+    context: PossiblyCurrentContext,
+    surface: Surface<WindowSurface>,
     /// For looking up GL functions (libmpv needs them).
     pub display: glutin::display::Display,
-    surface: Surface<WindowSurface>,
-    context: PossiblyCurrentContext,
-    pub gl: Arc<glow::Context>,
     /// Drawing in software (no GPU driver): video then takes the simple path.
     pub software: bool,
-    pub painter: egui_glow::Painter,
-    pub egui: egui::Context,
-    input: egui_winit::State,
+    pub window: Window,
 }
 
 /// What one frame of UI asked for.
@@ -92,7 +94,7 @@ impl Gfx {
             None,
             Some(painter.max_texture_side()),
         );
-        Ok(Gfx { window, display, surface, context, gl, software, painter, egui, input })
+        Ok(Gfx { input, egui, painter, gl, context, surface, display, software, window })
     }
 
     pub fn max_texture_side(&self) -> u32 {
