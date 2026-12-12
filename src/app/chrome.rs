@@ -198,9 +198,10 @@ impl Viewer {
             ui.set_opacity(alpha);
             ui.set_min_size(bar.size());
             ui.painter().rect_filled(bar, CornerRadius::ZERO, Color32::from_black_alpha(170));
-            // The bar's empty space moves the window, like a title bar.
+            // The bar's empty space moves the window, like a title bar, but
+            // not a fullscreen one: Windows would slide it off its monitor.
             let bg = ui.interact(bar, Id::unique("top-bar-drag"), Sense::click_and_drag());
-            if bg.drag_started() {
+            if bg.drag_started() && !win.fullscreen {
                 out.push(Cmd::DragWindow);
             }
             if bg.double_clicked() {

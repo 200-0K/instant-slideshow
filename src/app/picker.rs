@@ -24,10 +24,11 @@ impl Picker {
     pub fn ui(&mut self, ui: &mut egui::Ui, state: &mut State, out: &mut Vec<Cmd>, fullscreen: bool) {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_gray(18));
-        // A title bar to move the window by, with the window buttons.
+        // A title bar to move the window by (unless fullscreen), with the
+        // window buttons.
         let bar = egui::Rect::from_min_size(rect.min, vec2(rect.width(), BAR_HEIGHT));
         let bg = ui.interact(bar, egui::Id::unique("picker-drag"), Sense::click_and_drag());
-        if bg.drag_started() {
+        if bg.drag_started() && !fullscreen {
             out.push(Cmd::DragWindow);
         }
         if bg.double_clicked() {

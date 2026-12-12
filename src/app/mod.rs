@@ -582,7 +582,8 @@ impl App {
                 self.quit(event_loop);
             }
             Cmd::DragWindow => {
-                if let Some(g) = &mut self.gfx {
+                // A fullscreen window stays where it is.
+                if let Some(g) = self.gfx.as_mut().filter(|g| g.window.fullscreen().is_none()) {
                     let _ = g.window.drag_window();
                     g.release_pointer();
                 }
