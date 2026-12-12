@@ -56,6 +56,18 @@ impl Viewer {
             self.scrubber_panel(&ctx, rect, out);
         }
         self.draw_toast(&ctx, rect);
+        // The controls stay while the pointer is on them or a menu is open.
+        if ctx.is_pointer_over_egui() || ctx.egui_is_using_pointer() || egui::Popup::is_any_open(&ctx) {
+            self.activity = now;
+        }
+        // No control keeps the keyboard: the viewer's keys always work, and
+        // Space or Enter never press a button that Tab or an arrow key
+        // focused.
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
     }
 
     /// The texture to show for `id` and the size to lay it out at.
@@ -197,21 +209,7 @@ impl Viewer {
                         }
                     }
                 });
-                let dur = ui
-                    .add(
-                        egui::Button::new(format!("{} s", store::trim_float(self.session.duration)))
-                            .frame(false)
-                            .min_size(vec2(44.0, 28.0)),
-                    )
-                    .on_hover_text("Seconds per slide: scroll here, or [ and ]");
-                if dur.hovered() {
-                    let dy: f32 = ui.input(|i| {
-                        i.raw.events.iter().map(|e| if let egui::Event::MouseWheel { delta, .. } = e { delta.y } else { 0.0 }).sum()
-                    });
-                    if dy != 0.0 {
-                        out.push(Cmd::View(Action::Duration(if dy > 0.0 { 1 } else { -1 })));
-                    }
-                }
+                self.duration_control(ui, out);
                 let (play, tip) = if self.paused { (Icon::Play, "Play (Space)") } else { (Icon::Pause, "Pause (Space)") };
                 if icon_button(ui, play, tip).clicked() {
                     out.push(Cmd::View(Action::TogglePause));
@@ -228,6 +226,42 @@ impl Viewer {
                     }
                     ui.label(RichText::new(self.counter()).color(Color32::from_gray(150)).size(13.0));
                 });
+            });
+        });
+    }
+
+    /// Seconds per slide: click for a choice, scroll for a step at a time.
+    fn duration_control(&mut self, ui: &mut egui::Ui, out: &mut Vec<Cmd>) {
+        let button = egui::Button::new(format!("{} s", store::trim_float(self.session.duration))).frame(false).min_size(vec2(44.0, 28.0));
+        let r = ui.add(button).on_hover_text("Seconds per slide: click to choose, scroll here, or [ and ]");
+        if r.hovered() {
+            // A wheel notch is a step; a touchpad's smaller amounts add up.
+            self.duration_wheel += ui.input(|i| {
+                let scroll = |e: &egui::Event| match e {
+                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => delta.y / 50.0,
+                    egui::Event::MouseWheel { delta, .. } => delta.y,
+                    _ => 0.0,
+                };
+                i.raw.events.iter().map(scroll).sum::<f32>()
+            });
+            let steps = self.duration_wheel.trunc();
+            if steps != 0.0 {
+                self.duration_wheel -= steps;
+                out.push(Cmd::View(Action::Duration(steps as i32)));
+            }
+        } else {
+            self.duration_wheel = 0.0;
+        }
+        egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(150.0);
+            ui.horizontal_wrapped(|ui| {
+                for s in [1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0] {
+                    let label = format!("{} s", store::trim_float(s));
+                    if ui.selectable_label(self.session.duration == s, label).clicked() {
+                        out.push(Cmd::View(Action::SetDuration(s)));
+                        ui.close();
+                    }
+                }
             });
         });
     }

@@ -77,18 +77,22 @@ You can also drop a folder or file onto the window.
 | Page Up / Page Down | 100 slides back / forward |
 | `[` / `]` | Shorter / longer slide time |
 | `G` | Scrubber: jump anywhere in the slideshow |
-| `1` `2` `3` / `0` | Only images / animations / videos; `0` shows all |
+| `1` `2` `3` / `0` | Only images / videos / animations; `0` shows all |
 | `+` `-`, Ctrl+wheel, Ctrl+0 | Zoom in, zoom out, reset (drag to pan) |
 | `R` / Shift+`R` | Rotate the view |
 | `M` | Mute video |
 | Delete, Ctrl+Z | Move to the Recycle Bin or Trash; undo |
 | Ctrl+C | Copy the picture (a video's path) |
-| `F`, F11, Esc | Fullscreen, and leave it |
+| `F`, F11, double-click, Esc | Fullscreen, and leave it |
 | Ctrl+O | Start screen |
 | Ctrl+Q, Ctrl+W | Quit |
 
-Moving the mouse shows the controls. They include the seek bar for
-videos, the slide time, and buttons for the actions above.
+Moving the mouse shows the controls; they stay while the pointer is on
+them. They include the seek bar for videos, the slide time (click it for a
+choice, or scroll over it), and buttons for the actions above.
+
+On a touch screen, tap the left or right third of the picture, or swipe, to
+go back or on. Tap the middle to show the controls, and again to pause.
 
 ### Web view (phones and tablets)
 

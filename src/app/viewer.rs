@@ -35,7 +35,10 @@ pub enum Action {
     Delete,
     Undo,
     Mute,
+    /// Steps up or down the slide-time ladder (`store::step_duration`).
     Duration(i32),
+    /// Seconds per slide.
+    SetDuration(f64),
     Filter(u8),
     ToggleScrubber,
     Reveal,
@@ -104,6 +107,8 @@ pub struct Viewer {
     /// (zooming about the pointer needs it).
     pub stage_center: Option<egui::Pos2>,
     pub activity: Instant,
+    /// Scrolling over the slide-time control not yet turned into steps.
+    pub duration_wheel: f32,
     pub scrubber: bool,
     /// Rank under the scrubber while it is dragged.
     pub scrub: Option<usize>,
@@ -151,6 +156,7 @@ impl Viewer {
             view: View { zoom: 1.0, ..View::default() },
             stage_center: None,
             activity: now,
+            duration_wheel: 0.0,
             scrubber: false,
             scrub: None,
             undo: Vec::new(),
@@ -722,18 +728,20 @@ impl Viewer {
                     v.seek(t, exact);
                 }
             }
-            Action::Duration(steps) => {
-                self.session.duration = store::step_duration(self.session.duration, steps);
-                self.session_dirty = true;
-                let label = store::trim_float(self.session.duration);
-                self.toast(format!("{label} s per slide"));
-            }
+            Action::Duration(steps) => self.set_duration(store::step_duration(self.session.duration, steps)),
+            Action::SetDuration(seconds) => self.set_duration(store::clamp_duration(seconds)),
             Action::Filter(m) => self.set_filter(m, now),
             Action::ToggleScrubber => {
                 self.scrubber = !self.scrubber;
                 self.scrub = None;
             }
         }
+    }
+
+    fn set_duration(&mut self, seconds: f64) {
+        self.session.duration = seconds;
+        self.session_dirty = true;
+        self.toast(format!("{} s per slide", store::trim_float(seconds)));
     }
 
     fn set_filter(&mut self, mask: u8, now: Instant) {

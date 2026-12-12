@@ -29,11 +29,24 @@ pub fn clamp_duration(seconds: f64) -> f64 {
     if seconds.is_nan() { DEFAULT_DURATION } else { seconds.clamp(MIN_DURATION, MAX_DURATION) }
 }
 
-/// Move a duration by whole seconds, as the +/- controls do.  Steps stop at
-/// 1 s but never raise a shorter duration set on the command line.
+/// The durations the step controls move between: fine steps for short
+/// slides, coarse ones for long.
+const DURATION_STOPS: [f64; 27] = [
+    0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 300.0,
+    600.0, 900.0, 1800.0, 3600.0,
+];
+
+/// Move a duration `steps` stops up (or down) `DURATION_STOPS`, as the
+/// step controls do.  A shorter duration than the first stop (set on the
+/// command line) is not raised by a step down.
 pub fn step_duration(seconds: f64, steps: i32) -> f64 {
-    let floor = seconds.min(1.0);
-    (seconds + f64::from(steps)).clamp(floor, MAX_DURATION)
+    let mut d = seconds;
+    for _ in 0..steps.unsigned_abs() {
+        let next =
+            if steps > 0 { DURATION_STOPS.iter().find(|&&s| s > d + 1e-9) } else { DURATION_STOPS.iter().rev().find(|&&s| s < d - 1e-9) };
+        d = next.copied().unwrap_or(d);
+    }
+    d
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,9 +546,24 @@ mod tests {
         assert_eq!(group(999), "999");
         assert_eq!(trim_float(30.0), "30");
         assert_eq!(trim_float(0.5), "0.5");
-        assert_eq!(step_duration(0.5, -1), 0.5);
-        assert_eq!(step_duration(5.0, -10), 1.0);
         assert_eq!(format_ago(100, 130), "just now");
         assert_eq!(format_ago(100, 100 + 7200), "2h ago");
+    }
+
+    #[test]
+    fn duration_steps_grow_with_the_duration() {
+        assert_eq!(step_duration(5.0, 1), 6.0);
+        assert_eq!(step_duration(5.0, -1), 4.0);
+        assert_eq!(step_duration(30.0, 1), 45.0);
+        assert_eq!(step_duration(1.0, -1), 0.5);
+        // Off the ladder: to the nearest stop that way.
+        assert_eq!(step_duration(7.3, 1), 8.0);
+        assert_eq!(step_duration(7.3, -1), 7.0);
+        assert_eq!(step_duration(5.0, 3), 8.0);
+        // The ends hold, and a shorter time from the command line stays.
+        assert_eq!(step_duration(5.0, -20), 0.5);
+        assert_eq!(step_duration(3600.0, 1), 3600.0);
+        assert_eq!(step_duration(0.2, -1), 0.2);
+        assert_eq!(step_duration(0.2, 1), 0.5);
     }
 }

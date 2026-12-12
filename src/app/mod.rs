@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, Touch, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, WindowAttributes, WindowId};
@@ -140,7 +140,18 @@ pub struct App {
     cursor: Option<PhysicalPosition<f64>>,
     /// Left button held on the picture while zoomed: panning from here.
     panning: Option<PhysicalPosition<f64>>,
+    /// Scrolling not yet turned into slides, in wheel notches, and when it
+    /// last came: a touchpad splits a notch into many small events.
     wheel: f64,
+    wheel_at: Instant,
+    /// The window has the keyboard focus, and since when: the click that
+    /// brings it to the front does only that.
+    focused: bool,
+    focused_at: Option<Instant>,
+    /// The last left click on the picture.
+    last_click: Option<Click>,
+    /// The finger on the picture, while one is.
+    finger: Option<Finger>,
     cursor_hidden: bool,
     resize_cursor: Option<ResizeDirection>,
     deadline: Option<Instant>,
@@ -151,8 +162,41 @@ pub struct App {
 }
 
 const CHECKPOINT: Duration = Duration::from_secs(15);
+/// Scrolling that pauses this long starts a new gesture.
+const WHEEL_GESTURE: Duration = Duration::from_millis(300);
+/// Most slides one scroll event moves.
+const WHEEL_MAX_STEPS: u32 = 5;
+/// A press this soon after the window got the focus is the click that
+/// brought it to the front.
+const ACTIVATION: Duration = Duration::from_millis(250);
+/// Two left clicks this close in time and place are a double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_SLOP: f32 = 6.0;
+/// A touch that moves less than this (points), this briefly, is a tap.
+const TAP_SLOP: f32 = 10.0;
+const TAP_TIME: Duration = Duration::from_millis(400);
+/// A sideways touch movement this long (points) is a swipe.
+const SWIPE: f32 = 60.0;
+
 /// Width of the invisible frame that resizes the borderless window.
 const RESIZE_BORDER: f64 = 6.0;
+
+/// A left click on the picture: when, where, and which slide was showing.
+struct Click {
+    at: Instant,
+    pos: PhysicalPosition<f64>,
+    from: Option<u32>,
+}
+
+/// A finger on the picture: where and when it touched down, where it is
+/// now, and whether the chrome showed then.
+struct Finger {
+    id: u64,
+    start: PhysicalPosition<f64>,
+    last: PhysicalPosition<f64>,
+    at: Instant,
+    chrome: bool,
+}
 
 impl App {
     pub fn new(event_loop: &EventLoop<UserEvent>, store: Option<Store>, state: State, opts: Options, started: Instant) -> App {
@@ -181,6 +225,11 @@ impl App {
             cursor: None,
             panning: None,
             wheel: 0.0,
+            wheel_at: Instant::now(),
+            focused: true,
+            focused_at: None,
+            last_click: None,
+            finger: None,
             cursor_hidden: false,
             resize_cursor: None,
             deadline: None,
@@ -564,6 +613,18 @@ impl App {
         egui::pos2(p.x as f32 / ppp, p.y as f32 / ppp)
     }
 
+    /// Whether a press is the click that brought the window to the front.
+    fn activation_click(&mut self) -> bool {
+        let just_focused = self.focused_at.take().is_some_and(|t| t.elapsed() < ACTIVATION);
+        !self.focused || just_focused
+    }
+
+    /// The viewer's keys work whatever egui thinks: it has no text fields,
+    /// and Tab or an arrow key in a menu would otherwise take the keyboard.
+    fn keys_are_ours(&self) -> bool {
+        matches!(self.screen, Screen::Viewer(_)) && !self.gfx.as_ref().is_some_and(|g| g.egui.text_edit_focused())
+    }
+
     fn viewer(&mut self) -> Option<&mut Viewer> {
         match &mut self.screen {
             Screen::Viewer(v) => Some(v),
@@ -604,7 +665,17 @@ impl App {
             return;
         }
         let Screen::Viewer(v) = &self.screen else { return };
-        let zoomed = v.view.zoom > 1.0;
+        let (zoomed, cur) = (v.view.zoom > 1.0, v.nav.current);
+        if button == MouseButton::Left
+            && let Some(first) = self.double_click(cur)
+        {
+            // Fullscreen, and back to the slide the first click left.
+            self.run(Cmd::Fullscreen, event_loop);
+            if first.from != cur {
+                self.run(Cmd::View(Action::Next), event_loop);
+            }
+            return;
+        }
         let action = match button {
             MouseButton::Left if zoomed => {
                 self.panning = self.cursor;
@@ -620,31 +691,103 @@ impl App {
         }
     }
 
+    /// The click before, if this left press on slide `cur` makes a double
+    /// click with it.
+    fn double_click(&mut self, cur: Option<u32>) -> Option<Click> {
+        let (at, pos) = (Instant::now(), self.cursor?);
+        let first = self
+            .last_click
+            .take()
+            .filter(|c| at.duration_since(c.at) < DOUBLE_CLICK && (self.points(pos) - self.points(c.pos)).length() < DOUBLE_CLICK_SLOP);
+        if first.is_none() {
+            self.last_click = Some(Click { at, pos, from: cur });
+        }
+        first
+    }
+
     fn on_wheel(&mut self, delta: MouseScrollDelta, event_loop: &ActiveEventLoop) {
-        let steps = match delta {
+        let Screen::Viewer(_) = self.screen else { return };
+        // In notches; touchpads scroll in pixels, a notch per 60 of them.
+        let notches = match delta {
             MouseScrollDelta::LineDelta(_, y) => f64::from(y),
-            MouseScrollDelta::PixelDelta(p) => {
-                // Touchpads scroll in pixels: a step per 60 of them.
-                self.wheel += p.y;
-                let s = (self.wheel / 60.0).trunc();
-                self.wheel -= s * 60.0;
-                s
-            }
+            MouseScrollDelta::PixelDelta(p) => p.y / 60.0,
         };
-        if steps == 0.0 {
+        if self.modifiers.control_key() {
+            let anchor = self.cursor.map(|c| self.points(c));
+            self.run(Cmd::View(Action::Zoom(1.15f32.powf(notches as f32), anchor)), event_loop);
             return;
         }
-        let anchor = self.cursor.map(|c| self.points(c));
-        let ctrl = self.modifiers.control_key();
-        let Screen::Viewer(_) = self.screen else { return };
-        let action = if ctrl {
-            Action::Zoom(1.15f32.powf(steps as f32), anchor)
-        } else if steps > 0.0 {
-            Action::Prev
+        // A slide per notch, however finely it comes.  What is left over
+        // belongs to this gesture only.
+        let now = Instant::now();
+        if now.duration_since(self.wheel_at) > WHEEL_GESTURE || notches * self.wheel < 0.0 {
+            self.wheel = 0.0;
+        }
+        self.wheel_at = now;
+        self.wheel += notches;
+        let steps = self.wheel.trunc();
+        self.wheel -= steps;
+        let action = if steps > 0.0 { Action::Prev } else { Action::Next };
+        for _ in 0..(steps.abs() as u32).min(WHEEL_MAX_STEPS) {
+            self.run(Cmd::View(action), event_loop);
+        }
+    }
+
+    /// Touch on the picture: a tap on the left or right third, or a swipe,
+    /// steps back or on; a tap in the middle shows the controls, or pauses
+    /// while they show.  While zoomed in, a finger pans instead of swiping.
+    fn on_touch(&mut self, t: Touch, consumed: bool, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let Screen::Viewer(v) = &self.screen else { return };
+        let (zoomed, chrome) = (v.view.zoom > 1.0, v.chrome_alpha(now) > 0.0);
+        match t.phase {
+            TouchPhase::Started if self.finger.is_none() && !consumed => {
+                self.finger = Some(Finger { id: t.id, start: t.location, last: t.location, at: now, chrome });
+            }
+            // A second finger makes it neither a tap nor a swipe.
+            TouchPhase::Started | TouchPhase::Cancelled => self.finger = None,
+            TouchPhase::Moved => {
+                let Some(f) = self.finger.as_mut().filter(|f| f.id == t.id) else { return };
+                let last = std::mem::replace(&mut f.last, t.location);
+                if zoomed {
+                    let d = self.points(t.location) - self.points(last);
+                    self.run(Cmd::View(Action::Pan(d)), event_loop);
+                }
+            }
+            TouchPhase::Ended => {
+                let Some(f) = self.finger.take_if(|f| f.id == t.id) else { return };
+                if let Some(a) = self.touch_action(&f, t.location, zoomed) {
+                    self.run(Cmd::View(a), event_loop);
+                }
+            }
+        }
+    }
+
+    /// What a finger lifted at `end` asks for.  A tap in the middle while
+    /// the controls are hidden shows them.
+    fn touch_action(&mut self, f: &Finger, end: PhysicalPosition<f64>, zoomed: bool) -> Option<Action> {
+        let width = f64::from(self.gfx.as_ref()?.window.inner_size().width);
+        let (start, end, width) = (self.points(f.start), self.points(end), self.points(PhysicalPosition::new(width, 0.0)).x);
+        let d = end - start;
+        if !zoomed && d.x.abs() > SWIPE && d.x.abs() > d.y.abs() {
+            return Some(if d.x < 0.0 { Action::Next } else { Action::Prev });
+        }
+        if d.length() >= TAP_SLOP || f.at.elapsed() >= TAP_TIME {
+            return None;
+        }
+        if end.x < width / 3.0 {
+            Some(Action::Prev)
+        } else if end.x > width * 2.0 / 3.0 {
+            Some(Action::Next)
+        } else if f.chrome {
+            Some(Action::TogglePause)
         } else {
-            Action::Next
-        };
-        self.run(Cmd::View(action), event_loop);
+            if let Some(v) = self.viewer() {
+                v.activity = Instant::now();
+            }
+            self.redraw();
+            None
+        }
     }
 }
 
@@ -688,6 +831,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             return;
         }
+        // Read before egui sees the event: a click that closes a menu does
+        // only that.
+        let popup = self.gfx.as_ref().is_some_and(|g| egui::Popup::is_any_open(&g.egui));
         let consumed = self.gfx.as_mut().is_some_and(|g| g.on_event(&event));
         match event {
             WindowEvent::CloseRequested => {
@@ -695,11 +841,15 @@ impl ApplicationHandler<UserEvent> for App {
                 self.quit(event_loop);
             }
             WindowEvent::RedrawRequested => self.draw(event_loop),
-            WindowEvent::Focused(true) if matches!(self.screen, Screen::Picker) => {
-                self.refresh_recents();
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                self.focused_at = focused.then(Instant::now);
+                if focused && matches!(self.screen, Screen::Picker) {
+                    self.refresh_recents();
+                }
                 self.redraw();
             }
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(_) => self.redraw(),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.redraw(),
             WindowEvent::Moved(_) => {
                 let bound = self.bound();
                 if let Some(v) = self.viewer() {
@@ -708,7 +858,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::DroppedFile(p) => self.open_path(p),
-            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed && !consumed => {
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
+                if event.state == ElementState::Pressed && (!consumed || self.keys_are_ours()) =>
+            {
                 self.on_key(&event.logical_key, event.repeat, event_loop);
             }
             WindowEvent::CursorMoved { position, .. } => self.on_mouse_moved(position),
@@ -717,11 +869,14 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if !consumed || state == ElementState::Released {
-                    self.on_click(button, state == ElementState::Pressed, event_loop);
+                let pressed = state == ElementState::Pressed;
+                let activation = pressed && self.activation_click();
+                if !pressed || !(consumed || popup || activation) {
+                    self.on_click(button, pressed, event_loop);
                 }
                 self.redraw();
             }
+            WindowEvent::Touch(t) => self.on_touch(t, consumed, event_loop),
             WindowEvent::MouseWheel { delta, .. } if !consumed => self.on_wheel(delta, event_loop),
             _ => {}
         }
