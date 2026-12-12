@@ -95,8 +95,9 @@ videos, the slide time, and buttons for the actions above.
 instant-slideshow --serve [--port 8765] [--host 0.0.0.0] [--token SECRET]
 ```
 
-The server prints a link such as `http://192.168.1.20:8765/?k=…`. Open it on
-any device on the same network, then pick a slideshow:
+The server prints a link such as `http://192.168.1.20:8765/?k=…`; a computer
+on several networks (a VPN, say) gets one per network, named after its
+adapter. Open the one on your phone's network, then pick a slideshow:
 
 - Tap the left or right third of the screen, or swipe, to go back or
   forward; tap the middle to pause.

@@ -21,13 +21,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use if_addrs::IfAddr;
 use image::ImageEncoder;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -86,11 +87,17 @@ pub fn run(store: Store, opts: Options) -> Result<(), String> {
     };
     let server = Server::http((opts.host.as_str(), opts.port))
         .map_err(|e| format!("Could not listen on {}:{}: {e} (is another copy already serving?)", opts.host, opts.port))?;
-    let host = if opts.host == "0.0.0.0" || opts.host == "::" { lan_address() } else { opts.host.clone() };
+    let links = links(&opts.host, opts.port, &token);
     println!("Instant Slideshow - web view");
     println!("Sessions from: {}\n", store.path().display());
-    println!("Open on your phone (same network):");
-    println!("  http://{host}:{}/?k={token}", opts.port);
+    if links.len() > 1 {
+        println!("Open on your phone, with the address of the network it is on:");
+    } else {
+        println!("Open on your phone (same network):");
+    }
+    for link in links {
+        println!("  {link}");
+    }
     println!("\nToken: {token} ({origin})\nPress Ctrl+C to stop.");
 
     let shared = Arc::new(Shared { store, token, playlists: Mutex::new(VecDeque::new()) });
@@ -300,14 +307,54 @@ fn write_private(file: &Path, token: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The address other devices can reach this one on (best effort).
-fn lan_address() -> String {
-    // Connecting a UDP socket sends nothing; it picks the outgoing interface.
-    let ip = UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("8.8.8.8:80").and_then(|()| s.local_addr())).map(|a| a.ip());
-    match ip {
-        Ok(ip @ IpAddr::V4(v4)) if !v4.is_loopback() => ip.to_string(),
-        _ => "<this-computer's-address>".into(),
+/// The links to print: one per address other devices may reach this one on,
+/// each with its network's name when there are several.
+fn links(host: &str, port: u16, token: &str) -> Vec<String> {
+    let link = |host: &str| format!("http://{host}:{port}/?k={token}");
+    if host != "0.0.0.0" && host != "::" {
+        return vec![link(host)];
     }
+    let hosts = by_reach(lan_hosts(), default_route());
+    match hosts.as_slice() {
+        [] => vec![link("<this-computer's-address>")],
+        [(ip, _)] => vec![link(&ip.to_string())],
+        _ => {
+            let width = hosts.iter().map(|(ip, _)| link(&ip.to_string()).len()).max().unwrap_or(0);
+            hosts.iter().map(|(ip, name)| format!("{:width$}   ({name})", link(&ip.to_string()))).collect()
+        }
+    }
+}
+
+/// This computer's IPv4 addresses on networks that are up, with the names
+/// of their adapters.
+fn lan_hosts() -> Vec<(Ipv4Addr, String)> {
+    let all = if_addrs::get_if_addrs().unwrap_or_default();
+    all.into_iter()
+        .filter_map(|i| match i.addr {
+            // Point-to-point links are VPN tunnels and the like, which a
+            // phone on the same Wi-Fi cannot reach.
+            IfAddr::V4(ref a) if i.is_oper_up() && !i.is_p2p() && !a.ip.is_loopback() && !a.ip.is_link_local() => Some((a.ip, i.name)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The address of the network the default route uses.  Connecting a UDP
+/// socket sends nothing; it only picks the interface.
+fn default_route() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
+}
+
+/// The likeliest to work first: the default route's network (usually the
+/// Wi-Fi or Ethernet, unless a VPN holds it), then private networks.
+fn by_reach(mut hosts: Vec<(Ipv4Addr, String)>, default: Option<Ipv4Addr>) -> Vec<(Ipv4Addr, String)> {
+    hosts.sort_by_key(|(ip, _)| (Some(*ip) != default, !ip.is_private()));
+    hosts
 }
 
 // --- Sessions and playlists ---------------------------------------------------
@@ -872,6 +919,15 @@ mod tests {
         assert!(foreign(Some("null"), host, None));
         assert!(foreign(None, host, Some("same-site")));
         assert!(foreign(None, host, Some("cross-site")));
+    }
+
+    #[test]
+    fn likeliest_address_first() {
+        let host = |s: &str, name: &str| (s.parse::<Ipv4Addr>().unwrap(), name.to_owned());
+        let found = vec![host("8.8.4.4", "public"), host("10.8.0.2", "vpn"), host("192.168.1.20", "wifi")];
+        let names = |v: Vec<(Ipv4Addr, String)>| v.into_iter().map(|(_, n)| n).collect::<Vec<_>>();
+        assert_eq!(names(by_reach(found.clone(), Some("192.168.1.20".parse().unwrap()))), ["wifi", "vpn", "public"]);
+        assert_eq!(names(by_reach(found, None)), ["vpn", "wifi", "public"]);
     }
 
     #[test]
