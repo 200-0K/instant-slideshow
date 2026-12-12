@@ -572,11 +572,12 @@ impl Viewer {
         self.keep = keep;
     }
 
-    /// What decode the current slide still needs at the current zoom, if
-    /// what is cached is not sharp enough.
+    /// What decode the current slide still needs at the current zoom and
+    /// turn, if what is cached is not sharp enough.
     fn wanted(&self, id: u32) -> Option<Want> {
         let zoom = self.view.zoom.max(1.0);
-        let target = ((self.bound.0 as f32 * zoom) as u32, (self.bound.1 as f32 * zoom) as u32);
+        let bound = turned(self.bound, self.view.turns);
+        let target = ((bound.0 as f32 * zoom) as u32, (bound.1 as f32 * zoom) as u32);
         if let Some(e) = self.cache.peek(id) {
             let need = fit(e.full_size, target, false);
             let have = e.img.size();
@@ -588,7 +589,7 @@ impl Viewer {
         Some(if zoom > 1.01 {
             if target.0 >= max || target.1 >= max { Want::Fit(max, max) } else { Want::Full }
         } else {
-            Want::Fit(self.bound.0, self.bound.1)
+            Want::Fit(bound.0, bound.1)
         })
     }
 
@@ -725,6 +726,8 @@ impl Viewer {
             Action::Rotate(q) => {
                 self.view.turns = ((i32::from(self.view.turns) + q).rem_euclid(4)) as u8;
                 self.view.pan = egui::Vec2::ZERO;
+                // Turned, the picture may be shown larger: decode it so.
+                self.plan_needed = true;
             }
             Action::Copy => {
                 if let Some(id) = self.nav.current {
@@ -894,6 +897,11 @@ impl Viewer {
     pub fn category(&self, id: u32) -> Category {
         self.src.coll.category(id)
     }
+}
+
+/// The screen as a picture turned `turns` quarter turns sees it.
+fn turned(bound: (u32, u32), turns: u8) -> (u32, u32) {
+    if turns % 2 == 1 { (bound.1, bound.0) } else { bound }
 }
 
 pub fn filter_label(mask: u8) -> &'static str {
