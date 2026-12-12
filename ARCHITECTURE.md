@@ -145,7 +145,7 @@ common change has one place to start:
 - natural ordering, the ordered index under random inserts and removals,
   and collection orders and filters;
 - the scanner against real temporary trees;
-- list parsing (encodings, cleaned and relative lines);
+- list parsing (encodings and code pages, cleaned and relative lines);
 - decoders (orientation in every container, scaled JPEG, size limits,
   animations and their loop lengths, truncated files);
 - the loader's queue replacement;
