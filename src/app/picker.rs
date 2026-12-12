@@ -3,7 +3,7 @@
 use egui::{Align, Color32, CornerRadius, Layout, RichText, Sense, vec2};
 
 use crate::collection::Sort;
-use crate::store::{self, Session, SourceKind, State};
+use crate::store::{self, Session, Settings, SourceKind, State};
 
 use super::Cmd;
 use super::chrome::BAR_HEIGHT;
@@ -11,6 +11,9 @@ use super::chrome::BAR_HEIGHT;
 #[derive(Default)]
 pub struct Picker {
     pub error: Option<String>,
+    /// The settings as last saved, while a change waits to be saved (the
+    /// slide time, until its drag ends).
+    unsaved: Option<Settings>,
 }
 
 impl Picker {
@@ -85,6 +88,7 @@ impl Picker {
     fn defaults(&mut self, ui: &mut egui::Ui, state: &mut State, out: &mut Vec<Cmd>) {
         let st = &mut state.settings;
         let before = st.clone();
+        let mut dragging = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new("New slideshows:").color(Color32::from_gray(150)));
             egui::ComboBox::from_id_salt("default-sort").selected_text(st.sort.label(false)).show_ui(ui, |ui| {
@@ -92,17 +96,23 @@ impl Picker {
                     ui.selectable_value(&mut st.sort, s, s.label(false));
                 }
             });
-            ui.add(
-                egui::DragValue::new(&mut st.duration)
-                    .range(store::MIN_DURATION..=store::MAX_DURATION)
-                    .speed(0.2)
-                    .custom_formatter(|v, _| format!("{} s", store::trim_float(v))),
-            )
-            .on_hover_text("Seconds per slide");
+            let time = ui
+                .add(
+                    egui::DragValue::new(&mut st.duration)
+                        .range(store::MIN_DURATION..=store::MAX_DURATION)
+                        .speed(0.2)
+                        .custom_formatter(|v, _| format!("{} s", store::trim_float(v))),
+                )
+                .on_hover_text("Seconds per slide");
+            dragging = time.dragged();
             ui.checkbox(&mut st.recursive, "Include subfolders");
         });
+        // One save when a drag ends, not one per frame of it.
         if *st != before {
-            out.push(Cmd::SaveSettings);
+            self.unsaved.get_or_insert(before);
+        }
+        if !dragging && let Some(base) = self.unsaved.take() {
+            out.push(Cmd::SaveSettings(base));
         }
     }
 }

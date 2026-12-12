@@ -91,6 +91,9 @@ const DRAIN_BUDGET: Duration = Duration::from_millis(4);
 
 pub struct Viewer {
     pub session: Session,
+    /// The session as last saved: a checkpoint writes only what changed
+    /// since (see `State::merge`).
+    saved: Session,
     pub src: Source,
     pub nav: Navigator,
     /// The resume file is gone: start at its old position instead.
@@ -188,6 +191,7 @@ impl Viewer {
             audio_changed: false,
             seek_drag: None,
             wake: wake.clone(),
+            saved: session.clone(),
             session,
             src,
         }
@@ -861,8 +865,8 @@ impl Viewer {
         }
     }
 
-    /// The session as it stands, to save.
-    pub fn checkpoint(&mut self) -> Option<Session> {
+    /// The session as last saved and as it stands, to save if it changed.
+    pub fn checkpoint(&mut self) -> Option<(Session, Session)> {
         if !self.session_dirty {
             return None;
         }
@@ -877,7 +881,8 @@ impl Viewer {
             self.session.total = Some(total);
         }
         self.session.last_used = store::now();
-        Some(self.session.clone())
+        let base = std::mem::replace(&mut self.saved, self.session.clone());
+        Some((base, self.session.clone()))
     }
 
     /// Free every GPU texture (leaving the viewer).

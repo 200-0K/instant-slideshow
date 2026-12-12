@@ -33,7 +33,7 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, WindowAttributes, W
 
 use crate::collection::Sort;
 use crate::media::loader::Wake;
-use crate::store::{Session, State, Store, WindowPlace};
+use crate::store::{Session, Settings, State, Store, WindowPlace};
 
 use bench::Bench;
 use chrome::WinState;
@@ -56,7 +56,9 @@ pub enum Cmd {
     Resume(usize),
     Restart(usize),
     Forget(usize),
-    SaveSettings,
+    /// Save the start screen's settings: what changed since these, the
+    /// settings as last saved.
+    SaveSettings(Settings),
 }
 
 /// How the app was asked to start.
@@ -118,6 +120,10 @@ impl Saver {
     }
 }
 
+/// The saved sessions as the store has them, with the `recents_gen` they
+/// were asked for in.
+type FreshRecents = Arc<Mutex<Option<(u64, Vec<Session>)>>>;
+
 enum Screen {
     Picker,
     Viewer(Box<Viewer>),
@@ -129,10 +135,15 @@ pub struct App {
     wake: Wake,
     woken: Arc<AtomicBool>,
     state: State,
+    store: Option<Store>,
     saver: Saver,
-    /// The saved sessions as the store has them now (`--serve` may have
-    /// moved one on), for the start screen.
-    fresh_recents: Arc<Mutex<Option<Vec<Session>>>>,
+    /// A fresh reading of the saved sessions for the start screen:
+    /// `--serve` may have moved one on.
+    fresh_recents: FreshRecents,
+    /// Counts this window's own changes to the list: a reading asked for
+    /// before one is out of date.
+    recents_gen: u64,
+    refreshed_at: Instant,
     gfx: Option<Gfx>,
     screen: Screen,
     picker: Picker,
@@ -164,6 +175,9 @@ pub struct App {
 }
 
 const CHECKPOINT: Duration = Duration::from_secs(15);
+/// The start screen reads the saved sessions this often, to show what the
+/// web view changed.
+const RECENTS_REFRESH: Duration = Duration::from_secs(5);
 /// Scrolling that pauses this long starts a new gesture.
 const WHEEL_GESTURE: Duration = Duration::from_millis(300);
 /// Most slides one scroll event moves.
@@ -218,8 +232,11 @@ impl App {
             wake,
             woken,
             state,
-            saver: Saver::new(store),
+            saver: Saver::new(store.clone()),
+            store,
             fresh_recents: Arc::default(),
+            recents_gen: 0,
+            refreshed_at: Instant::now(),
             gfx: None,
             screen: Screen::Picker,
             picker: Picker::default(),
@@ -277,6 +294,7 @@ impl App {
         match source::classify(&path) {
             Ok(t) => {
                 let s = source::session_for(&t, &self.state, None);
+                self.reload_recents();
                 self.show(s);
             }
             Err(e) => {
@@ -310,12 +328,40 @@ impl App {
     }
 
     /// Read the saved sessions again, after the saves still pending.
-    fn refresh_recents(&self) {
-        let (slot, wake) = (self.fresh_recents.clone(), self.wake.clone());
+    fn refresh_recents(&mut self) {
+        let (slot, wake, generation) = (self.fresh_recents.clone(), self.wake.clone(), self.recents_gen);
+        self.refreshed_at = Instant::now();
         self.saver.save(move |st| {
-            *slot.lock().unwrap() = Some(st.recents.clone());
+            *slot.lock().unwrap() = Some((generation, st.recents.clone()));
             wake();
         });
+    }
+
+    /// Read the saved sessions now, before acting on one: the web view may
+    /// have moved one on, started it over or removed it since this window
+    /// read them.  A session of ours that is newer stays: its save may not
+    /// have reached the file yet.
+    fn reload_recents(&mut self) {
+        let Some(store) = &self.store else { return };
+        let mut recents = store.load().recents;
+        for s in &mut recents {
+            if let Some(ours) = self.state.find(&s.source, s.sort).filter(|o| o.last_used > s.last_used) {
+                *s = ours.clone();
+            }
+        }
+        self.state.recents = recents;
+        self.recents_gen += 1;
+    }
+
+    /// Continue (or start over) a recent slideshow as the store has it now.
+    fn resume(&mut self, i: usize, restart: bool) {
+        let Some(row) = self.state.recents.get(i).cloned() else { return };
+        self.reload_recents();
+        let mut s = self.state.find(&row.source, row.sort).cloned().unwrap_or(row);
+        if restart {
+            s.restart();
+        }
+        self.show(s);
     }
 
     /// Remember the video volume and mute for next time.
@@ -329,11 +375,16 @@ impl App {
     }
 
     fn checkpoint(&mut self, v: &mut Viewer) {
-        if let Some(s) = v.checkpoint() {
-            self.state.upsert(s.clone());
-            self.saver.save(move |st| st.upsert(s));
+        if let Some((base, s)) = v.checkpoint() {
+            self.save_progress(base, s);
         }
         self.last_save = Instant::now();
+    }
+
+    /// Save a slideshow's progress over what is saved (see `State::merge`).
+    fn save_progress(&mut self, base: Session, s: Session) {
+        self.state.merge(&base, s.clone());
+        self.saver.save(move |st| st.merge(&base, s));
     }
 
     fn redraw(&self) {
@@ -500,32 +551,19 @@ impl App {
                     self.open_path(p);
                 }
             }
-            Cmd::Resume(i) => {
-                if let Some(s) = self.state.recents.get(i).cloned() {
-                    self.show(s);
-                }
-            }
-            Cmd::Restart(i) => {
-                if let Some(mut s) = self.state.recents.get(i).cloned() {
-                    s.restart();
-                    self.show(s);
-                }
-            }
+            Cmd::Resume(i) => self.resume(i, false),
+            Cmd::Restart(i) => self.resume(i, true),
             Cmd::Forget(i) => {
                 if i < self.state.recents.len() {
                     let s = self.state.recents.remove(i);
+                    self.recents_gen += 1;
                     self.saver.save(move |st| st.remove(&s.source, s.sort));
                 }
                 self.redraw();
             }
-            Cmd::SaveSettings => {
-                let settings = self.state.settings.clone();
-                self.saver.save(move |st| {
-                    let (window, screen) = (st.settings.window, st.settings.screen);
-                    st.settings = settings;
-                    st.settings.window = window;
-                    st.settings.screen = screen;
-                });
+            Cmd::SaveSettings(base) => {
+                let now = self.state.settings.clone();
+                self.saver.save(move |st| st.settings.apply_changes(&base, &now));
             }
         }
     }
@@ -894,7 +932,8 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(recents) = self.fresh_recents.lock().unwrap().take()
+        if let Some((generation, recents)) = self.fresh_recents.lock().unwrap().take()
+            && generation == self.recents_gen
             && matches!(self.screen, Screen::Picker)
             && recents != self.state.recents
         {
@@ -906,9 +945,10 @@ impl ApplicationHandler<UserEvent> for App {
         // after the pump below, which brings it up to date (an animation's
         // next frame, say).
         let due = self.deadline.is_some_and(|d| d <= now);
-        // When something on screen next changes, and when to wake up anyway.
+        // When something on screen next changes, and when to wake up anyway:
+        // to save the slideshow's place, or to read the saved sessions.
         let mut deadline = self.egui_repaint;
-        let mut wake = None;
+        let mut wake;
         let mut save = None;
         let mut audio = None;
         if let Screen::Viewer(v) = &mut self.screen {
@@ -935,13 +975,17 @@ impl ApplicationHandler<UserEvent> for App {
                 self.last_save = now;
             }
             wake = Some(self.last_save + CHECKPOINT);
+        } else {
+            if now.duration_since(self.refreshed_at) >= RECENTS_REFRESH {
+                self.refresh_recents();
+            }
+            wake = Some(self.refreshed_at + RECENTS_REFRESH);
         }
         if due {
             self.redraw();
         }
-        if let Some(s) = save {
-            self.state.upsert(s.clone());
-            self.saver.save(move |st| st.upsert(s));
+        if let Some((base, s)) = save {
+            self.save_progress(base, s);
         }
         if let Some(a) = audio {
             self.save_audio(a);

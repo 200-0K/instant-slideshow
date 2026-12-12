@@ -249,6 +249,28 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// Write over these settings (as the file has them) the ones that
+    /// differ between `base` and `now`, and only those: the file may hold
+    /// newer values of the rest, from a hand edit or the other process.
+    pub fn apply_changes(&mut self, base: &Settings, now: &Settings) {
+        use serde_json::{Value, to_value};
+        let (Ok(Value::Object(base)), Ok(Value::Object(now)), Ok(Value::Object(mut merged))) =
+            (to_value(base), to_value(now), to_value(&*self))
+        else {
+            return;
+        };
+        for (key, value) in now {
+            if base.get(&key) != Some(&value) {
+                merged.insert(key, value);
+            }
+        }
+        if let Ok(s) = serde_json::from_value(Value::Object(merged)) {
+            *self = s;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -275,6 +297,31 @@ impl State {
                 self.recents.iter().find(|s| path_key(&s.source.to_string_lossy()) == key)
             }
         }
+    }
+
+    /// Save a slideshow's progress into the listed session, as the most
+    /// recent, writing only what changed since `base` (the session as last
+    /// saved): what the web view changed meanwhile stays.  A session
+    /// removed elsewhere stays removed, and one started over elsewhere (a
+    /// new seed) keeps its fresh start.
+    pub fn merge(&mut self, base: &Session, s: Session) {
+        let Some(at) = self.recents.iter().position(|x| x.same_as(&s.source, s.sort)) else { return };
+        let mut x = self.recents.remove(at);
+        if x.seed == s.seed && (s.last_path != base.last_path || s.last_index != base.last_index) {
+            x.last_path = s.last_path;
+            x.last_index = s.last_index;
+        }
+        if s.total != base.total {
+            x.total = s.total;
+        }
+        if s.duration != base.duration {
+            x.duration = s.duration;
+        }
+        if s.filter != base.filter {
+            x.filter = s.filter;
+        }
+        x.last_used = now();
+        self.recents.insert(0, x);
     }
 
     /// Record a session (new or updated) as the most recent.
@@ -548,6 +595,49 @@ mod tests {
         assert_eq!(trim_float(0.5), "0.5");
         assert_eq!(format_ago(100, 130), "just now");
         assert_eq!(format_ago(100, 100 + 7200), "2h ago");
+    }
+
+    #[test]
+    fn checkpoints_keep_what_changed_elsewhere() {
+        let mut st = State::default();
+        let mut opened = Session::new("/a".into(), SourceKind::Folder, Sort::Random, 30.0, true);
+        opened.last_path = Some("/a/1.jpg".into());
+        st.upsert(opened.clone());
+        // The web view starts it over and sets its own slide time.
+        let web = &mut st.recents[0];
+        web.restart();
+        web.duration = 5.0;
+        let mut desktop = opened.clone();
+        desktop.last_path = Some("/a/9.jpg".into());
+        desktop.filter = 2;
+        st.merge(&opened, desktop.clone());
+        let s = &st.recents[0];
+        assert_eq!((s.last_path.as_ref(), s.duration, s.filter), (None, 5.0, 2));
+        assert_ne!(s.seed, opened.seed);
+        // Same seed: the position moves, the web's slide time stays.
+        let mut base = st.recents[0].clone();
+        base.duration = 30.0;
+        let mut moved = base.clone();
+        moved.last_path = Some("/a/3.jpg".into());
+        st.merge(&base, moved);
+        assert_eq!((st.recents[0].last_path.as_deref(), st.recents[0].duration), (Some(Path::new("/a/3.jpg")), 5.0));
+        // Removed elsewhere: stays removed.
+        st.remove(Path::new("/a"), Sort::Random);
+        st.merge(&opened, desktop);
+        assert!(st.recents.is_empty());
+    }
+
+    #[test]
+    fn settings_changes_leave_the_rest_alone() {
+        let base = Settings::default();
+        let mut now = base.clone();
+        now.sort = Sort::Name;
+        now.duration = 5.0;
+        let mut file = base.clone();
+        file.cache_mb = 999;
+        file.duration = 7.0;
+        file.apply_changes(&base, &now);
+        assert_eq!((file.sort, file.duration, file.cache_mb, file.recursive), (Sort::Name, 5.0, 999, true));
     }
 
     #[test]

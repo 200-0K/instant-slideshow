@@ -105,7 +105,19 @@ frames there at random.
 **One settings file, many writers.** The window and the web server may run
 at the same time. Every change goes through `Store::edit`, a locked
 read-modify-write with an atomic save and a `.bak` copy, so neither drops the
-other's changes.
+other's changes. The window also writes only what it changed:
+
+- A slideshow's checkpoint is merged (`State::merge`) against the session as
+  the window last saved it. Only the fields that changed since then are
+  written, and the position only if the file still has the same random
+  order, so a restart or a new slide time from a phone survives. A session
+  removed elsewhere stays removed.
+- The start screen's settings are saved as the fields that changed
+  (`Settings::apply_changes`), so a hand edit of another key survives, and a
+  dragged slide time is saved once, when the drag ends.
+- Before it opens or continues a slideshow, the window reads the file
+  again, and the start screen rereads it every 5 seconds, so it never acts
+  on a position the phone has moved on.
 
 ## The web view
 
