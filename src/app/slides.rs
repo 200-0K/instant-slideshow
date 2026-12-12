@@ -300,6 +300,29 @@ impl AnimPlayer {
         changed
     }
 
+    /// After a pause: show the current frame for its whole time from `now`.
+    pub fn resume(&mut self, now: Instant) {
+        if let (Some(at), Some(f)) = (&mut self.next_at, self.frames.get(self.pos)) {
+            *at = now + f.delay;
+        }
+    }
+
+    /// Back to the first frame, to play from the start as when first shown.
+    /// Returns false for a streamed animation that has moved on: its first
+    /// frames are gone, so it has to be decoded again.
+    pub fn rewind(&mut self) -> bool {
+        if self.next_at.is_none() {
+            return true; // not started
+        }
+        if self.streaming {
+            return false;
+        }
+        self.pos = 0;
+        self.next_at = None;
+        self.loops = 0;
+        true
+    }
+
     pub fn next_frame_at(&self) -> Option<Instant> {
         if self.frames.is_empty() || (self.complete && !self.streaming && self.frames.len() == 1) {
             return None;
@@ -321,5 +344,46 @@ impl AnimPlayer {
         for f in self.frames {
             f.img.bury(g);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::format::Format;
+    use std::path::Path;
+
+    /// A player holding the whole three-frame test animation.
+    fn player() -> AnimPlayer {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/anim3.webp");
+        let mut p = AnimPlayer::new(anim::start(&fixture, Format::Webp, (64, 64), 1 << 20, None));
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while !p.complete && Instant::now() < give_up {
+            p.receive(None, true, &mut Graveyard::default());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(p.complete && p.frames.len() == 3);
+        p
+    }
+
+    #[test]
+    fn animation_resumes_on_its_frame_and_rewinds_to_the_first() {
+        let mut p = player();
+        let g = &mut Graveyard::default();
+        let t = Instant::now();
+        assert!(p.tick(t, g)); // starts on the first frame
+        let first = p.frames[0].delay;
+        assert!(p.tick(t + first, g));
+        assert_eq!(p.pos, 1);
+        // Paused for a minute: the second frame still gets its whole time.
+        let later = t + Duration::from_secs(60);
+        p.resume(later);
+        let second = p.frames[1].delay;
+        assert!(!p.tick(later + second / 2, g));
+        assert!(p.tick(later + second, g));
+        assert_eq!(p.pos, 2);
+        // Shown again, it plays from the start.
+        assert!(p.rewind());
+        assert_eq!((p.pos, p.loops, p.next_frame_at()), (0, 0, None));
     }
 }

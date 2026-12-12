@@ -251,7 +251,7 @@ impl Viewer {
             if p.receive(gfx.as_deref_mut(), active, &mut self.graveyard) && active {
                 self.dirty = true;
             }
-            if active && p.tick(now, &mut self.graveyard) {
+            if active && !self.paused && p.tick(now, &mut self.graveyard) {
                 self.dirty = true;
             }
         }
@@ -291,6 +291,7 @@ impl Viewer {
             at(t);
         }
         if let Some(p) = self.nav.current.and_then(|id| self.players.get(&id))
+            && !self.paused
             && let Some(t) = p.next_frame_at()
         {
             at(t);
@@ -368,6 +369,12 @@ impl Viewer {
         // downloading): try it again when it comes round.
         if self.failed_files.get(&id).is_some_and(|t| now.duration_since(*t) > RETRY_FAILED) {
             self.cache.failed.remove(&id);
+        }
+        // An animation plays from its start each time it is shown.
+        if self.players.get_mut(&id).is_some_and(|p| !p.rewind())
+            && let Some(p) = self.players.remove(&id)
+        {
+            p.bury(&mut self.graveyard);
         }
     }
 
@@ -694,6 +701,11 @@ impl Viewer {
                 let paused = self.paused;
                 if let Some(v) = self.current_video_mut() {
                     v.set_pause(paused);
+                }
+                if let Some(p) = self.nav.current.and_then(|id| self.players.get_mut(&id))
+                    && !paused
+                {
+                    p.resume(now);
                 }
                 self.toast(if self.paused { "Paused" } else { "Playing" });
             }
