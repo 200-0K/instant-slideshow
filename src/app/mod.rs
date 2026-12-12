@@ -534,8 +534,11 @@ impl App {
         log::debug!("key {key:?} {:?} repeat={repeat}", self.modifiers);
         let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
         let shift = self.modifiers.shift_key();
+        let scrubber = matches!(&self.screen, Screen::Viewer(v) if v.scrubber);
         let cmd = match key {
             Key::Named(NamedKey::F11) => Some(Cmd::Fullscreen),
+            // Esc closes the scrubber before anything else.
+            Key::Named(NamedKey::Escape) if scrubber => Some(Cmd::View(Action::ToggleScrubber)),
             Key::Named(NamedKey::Escape) => Some(Cmd::LeaveFullscreen),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("o") => Some(Cmd::Picker),
             Key::Character(c) if ctrl && (c.eq_ignore_ascii_case("q") || c.eq_ignore_ascii_case("w")) => Some(Cmd::Close),

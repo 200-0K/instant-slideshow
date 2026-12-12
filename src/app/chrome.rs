@@ -16,6 +16,8 @@ use super::texture::Texture;
 use super::viewer::{Action, Viewer, filter_label};
 
 pub const BAR_HEIGHT: f32 = 38.0;
+const VIDEO_BAR_HEIGHT: f32 = 44.0;
+const SCRUBBER_HEIGHT: f32 = 64.0;
 const ACCENT: Color32 = Color32::from_rgb(90, 160, 255);
 
 /// Window state the chrome reflects.
@@ -328,7 +330,7 @@ impl Viewer {
         let Some(v) = self.current_video() else { return };
         let (duration, paused) = (v.duration.max(0.0), self.paused);
         let (volume, muted) = self.audio();
-        let h = 44.0;
+        let h = VIDEO_BAR_HEIGHT;
         let bar = Rect::from_min_size(pos2(rect.left(), rect.bottom() - h), vec2(rect.width(), h));
         let mut t = self.seek_drag.unwrap_or(v.position).clamp(0.0, duration.max(0.0));
         egui::Area::new(Id::unique("video-bar")).fixed_pos(bar.min).order(Order::Foreground).show(ctx, |ui| {
@@ -365,13 +367,15 @@ impl Viewer {
         });
     }
 
+    /// "Jump to…": a slider over the whole slideshow, above the video bar
+    /// on a video slide.  It closes after a jump.
     fn scrubber_panel(&mut self, ctx: &egui::Context, rect: Rect, out: &mut Vec<Cmd>) {
         let n = self.src.coll.count(self.nav.mask);
         if n == 0 {
             return;
         }
-        let h = 64.0;
-        let panel = Rect::from_min_size(pos2(rect.left(), rect.bottom() - h), vec2(rect.width(), h));
+        let bottom = rect.bottom() - if self.current_video().is_some() { VIDEO_BAR_HEIGHT } else { 0.0 };
+        let panel = Rect::from_min_size(pos2(rect.left(), bottom - SCRUBBER_HEIGHT), vec2(rect.width(), SCRUBBER_HEIGHT));
         egui::Area::new(Id::unique("scrubber")).fixed_pos(panel.min).order(Order::Foreground).show(ctx, |ui| {
             ui.set_min_size(panel.size());
             ui.painter().rect_filled(panel, CornerRadius::ZERO, Color32::from_black_alpha(190));
@@ -379,7 +383,17 @@ impl Viewer {
             ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)), |ui| {
                 let mut k = self.scrub.or_else(|| self.position()).unwrap_or(0).min(n - 1);
                 let name = self.src.coll.at_rank(k, self.nav.mask).map(|id| self.src.coll.name(id).to_owned()).unwrap_or_default();
-                ui.label(RichText::new(format!("{} / {}   {name}", store::group(k + 1), store::group(n))).color(Color32::from_gray(220)));
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, Icon::Close, "Close (G or Esc)").clicked() {
+                            out.push(Cmd::View(Action::ToggleScrubber));
+                        }
+                        let label = format!("{} / {}   {name}", store::group(k + 1), store::group(n));
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(label).color(Color32::from_gray(220))).truncate());
+                        });
+                    });
+                });
                 ui.spacing_mut().slider_width = inner.width();
                 let r = ui.add(egui::Slider::new(&mut k, 0..=n - 1).show_value(false).trailing_fill(true));
                 if r.dragged() {
@@ -391,6 +405,7 @@ impl Viewer {
                 if r.drag_stopped() || (r.changed() && !r.dragged()) || tapped(&r).is_some() {
                     self.scrub = None;
                     out.push(Cmd::View(Action::JumpRank(k)));
+                    out.push(Cmd::View(Action::ToggleScrubber));
                 }
             });
         });
@@ -398,7 +413,14 @@ impl Viewer {
 
     fn draw_toast(&self, ctx: &egui::Context, rect: Rect) {
         let Some((msg, _)) = &self.toast else { return };
-        let bottom = if self.scrubber { 80.0 } else { 36.0 };
+        // Above the video bar and the scrubber, where they may show.
+        let mut bottom = 36.0;
+        if self.current_video().is_some() {
+            bottom += VIDEO_BAR_HEIGHT;
+        }
+        if self.scrubber {
+            bottom += SCRUBBER_HEIGHT;
+        }
         egui::Area::new(Id::unique("toast"))
             .order(Order::Tooltip)
             .pivot(Align2::CENTER_BOTTOM)

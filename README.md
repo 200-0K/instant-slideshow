@@ -76,7 +76,7 @@ You can also drop a folder or file onto the window.
 | Home / End | First / last slide |
 | Page Up / Page Down | 100 slides back / forward |
 | `[` / `]` | Shorter / longer slide time |
-| `G` | Scrubber: jump anywhere in the slideshow |
+| `G` | Scrubber: jump anywhere in the slideshow; `G` or Esc closes it |
 | `1` `2` `3` / `0` | Only images / videos / animations; `0` shows all |
 | `+` `-`, Ctrl+wheel, Ctrl+0 | Zoom in, zoom out, reset (drag to pan) |
 | `R` / Shift+`R` | Rotate the view |
