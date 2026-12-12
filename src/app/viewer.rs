@@ -529,23 +529,23 @@ impl Viewer {
     }
 
     /// What decode the current slide still needs at the current zoom, if
-    /// what is cached is not sharp enough.
+    /// what is cached is not sharp enough.  Never more than a texture holds.
     fn wanted(&self, id: u32) -> Option<Want> {
         let zoom = self.view.zoom.max(1.0);
-        let target = ((self.bound.0 as f32 * zoom) as u32, (self.bound.1 as f32 * zoom) as u32);
+        let max = self.max_texture;
+        let target = (((self.bound.0 as f32 * zoom) as u32).min(max), ((self.bound.1 as f32 * zoom) as u32).min(max));
+        // Vector art is rendered at the size shown; pixels are never upscaled.
+        let vector = self.src.coll.format(id) == Format::Svg;
         if let Some(e) = self.cache.peek(id) {
-            let need = fit(e.full_size, target, false);
+            let need = fit(e.full_size, target, vector);
             let have = e.img.size();
             if have.0 + 2 >= need.0 && have.1 + 2 >= need.1 {
                 return None;
             }
         }
-        let max = self.max_texture;
-        Some(if zoom > 1.01 {
-            if target.0 >= max || target.1 >= max { Want::Fit(max, max) } else { Want::Full }
-        } else {
-            Want::Fit(self.bound.0, self.bound.1)
-        })
+        // Zoomed pixels are decoded as large as a texture allows, once,
+        // rather than again at every zoom step.
+        Some(if zoom > 1.01 && !vector { Want::Fit(max, max) } else { Want::Fit(target.0, target.1) })
     }
 
     fn on_decoded(&mut self, done: loader::Done, gfx: Option<&mut Gfx>) {

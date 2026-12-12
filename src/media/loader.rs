@@ -24,10 +24,9 @@ use super::still::{self, Pixels, Still};
 pub enum Want {
     /// The embedded EXIF thumbnail (JPEG only), for an instant preview.
     Thumb,
-    /// Fit within this many pixels (never upscaled).
+    /// Fit within this many pixels (only vector art is upscaled).  Zooming
+    /// asks for more, but never more than a texture can hold.
     Fit(u32, u32),
-    /// Every pixel, for zooming in.
-    Full,
 }
 
 #[derive(Clone, Debug)]
@@ -167,17 +166,14 @@ fn worker(shared: &Shared, tx: &Sender<Done>, wake: &(dyn Fn() + Send + Sync), t
 fn run(job: &Job, shared: &Shared) -> Output {
     let bound = match job.want {
         Want::Thumb => return still::jpeg_thumbnail(&job.path).map_or(Output::NoThumb, Output::Thumb),
-        Want::Fit(w, h) => Some((w.max(1), h.max(1))),
-        Want::Full => None,
+        Want::Fit(w, h) => (w.max(1), h.max(1)),
     };
     if anim::is_animated(&job.path, job.format) {
-        // Animations are always fitted: a zoomed animation is scaled by the GPU.
-        let fit = bound.unwrap_or((u32::MAX, u32::MAX));
-        return Output::Anim(anim::start(&job.path, job.format, fit, shared.anim_budget, Some(shared.wake.clone())));
+        return Output::Anim(anim::start(&job.path, job.format, bound, shared.anim_budget, Some(shared.wake.clone())));
     }
     // A decoder bug must cost one slide, not the app.  (Allocations past
     // the decode budget are refused up front: running out of memory aborts.)
-    match std::panic::catch_unwind(|| still::decode(&job.path, job.format, bound)) {
+    match std::panic::catch_unwind(|| still::decode(&job.path, job.format, Some(bound))) {
         Ok(Ok(mut s)) => {
             s.pixels.premultiply();
             Output::Still(s)
@@ -262,9 +258,10 @@ mod tests {
         let big = dir.path().join("big.png");
         png(&big, 3000, 3000);
         let (l, _) = loader();
-        let many = (0..50).map(|i| Job { id: i, path: big.clone(), format: Format::Png, want: Want::Full });
+        let want = Want::Fit(4000, 4000);
+        let many = (0..50).map(|i| Job { id: i, path: big.clone(), format: Format::Png, want });
         l.request(many);
-        l.request([Job { id: 99, path: bad.clone(), format: Format::Png, want: Want::Full }]);
+        l.request([Job { id: 99, path: bad.clone(), format: Format::Png, want }]);
         let mut ids = Vec::new();
         while let Some(d) = l.wait(Duration::from_secs(5)) {
             if d.id == 99 {

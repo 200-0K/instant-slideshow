@@ -3,8 +3,8 @@
 //! Images are decoded *near* display size rather than at full resolution
 //! and scaled by the GPU: a 24 MP photo is 96 MB as RGBA but 4 MB at 1080p.
 //! JPEG goes further and decodes at 1/2, 1/4 or 1/8 scale inside the DCT,
-//! roughly halving decode time for large photos.  Full resolution is only
-//! decoded when the user zooms past the fit size.
+//! roughly halving decode time for large photos.  Full resolution (as much
+//! as a texture holds) is only decoded when the user zooms past the fit size.
 //!
 //! Every decoder turns its image upright the same way: fit the pixels as
 //! stored, then apply the orientation (EXIF, or the container's own).
