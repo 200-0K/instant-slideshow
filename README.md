@@ -144,10 +144,13 @@ cargo clippy --all-targets     # lints
 On Linux the binary links only against libc. X11 or Wayland, OpenGL and
 libmpv are loaded at run time, so one build runs on any desktop.
 
-To package a release, push a tag such as `v2.0.0`. GitHub Actions then
-tests on Windows and Linux, builds the Windows zip (with libmpv from
+Every push runs the tests on Windows and Linux in GitHub Actions and builds
+the Windows zip (with libmpv from
 [mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake)) and
-the Linux tarball, and attaches both to a release. See
+the Linux tarball. To try a commit, open its run on the Actions tab and
+download the zip from the **Artifacts** section at the bottom of the run's
+page. To publish a release, push a tag such as `v2.0.0`: once the tests pass,
+both packages are attached to a GitHub release. See
 `.github/workflows/ci.yml`.
 
 ## More
