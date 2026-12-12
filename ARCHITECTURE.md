@@ -18,6 +18,7 @@ src/
     format.rs        type by extension (scanning never opens files)
     still.rs         still decoders, decoded near screen size
     exif.rs          orientation + embedded JPEG thumbnail
+    heif.rs          AVIF rotation and mirroring (irot / imir)
     anim.rs          GIF / WebP / APNG frame streams, loop length
     loader.rs        decode worker pool with a replace-on-request queue
     mpv.rs           libmpv bindings, loaded at run time

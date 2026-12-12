@@ -5,6 +5,9 @@
 //! JPEG goes further and decodes at 1/2, 1/4 or 1/8 scale inside the DCT,
 //! roughly halving decode time for large photos.  Full resolution is only
 //! decoded when the user zooms past the fit size.
+//!
+//! Every decoder turns its image upright the same way: fit the pixels as
+//! stored, then apply the orientation (EXIF, or the container's own).
 
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -13,8 +16,8 @@ use std::sync::OnceLock;
 use fast_image_resize as fr;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
-use super::exif;
 use super::format::Format;
+use super::{exif, heif};
 
 /// Decoded pixels, rows packed: 1 (gray), 3 (RGB) or 4 (RGBA, straight
 /// alpha) bytes per pixel.  Fewer channels mean less memory and faster
@@ -143,13 +146,13 @@ pub fn decode(path: &Path, format: Format, bound: Option<(u32, u32)>) -> Result<
         Format::Jxl => {
             let file = std::fs::File::open(path).map_err(err)?;
             let dec = jxl_oxide::integration::JxlDecoder::new(BufReader::new(file)).map_err(err)?;
-            from_decoder(dec, bound)
+            // Already upright: jxl-oxide applies the codestream's orientation,
+            // which the format makes authoritative.  The Exif copy that
+            // `orientation()` would apply again is only kept for rebuilding
+            // the original JPEG.
+            from_decoder(dec, bound, 1)
         }
-        Format::Raw => {
-            let img = rawler::analyze::extract_preview_pixels(path, &rawler::decoders::RawDecodeParams::default()).map_err(err)?;
-            let full = (img.width(), img.height());
-            Ok(Still { pixels: resize(Pixels::from_dynamic(img), bound)?, full_size: full })
-        }
+        Format::Raw => decode_raw(path, bound),
         Format::Video => Err(DecodeError("not an image".into())),
         _ => {
             register_extra_formats();
@@ -166,16 +169,26 @@ fn register_extra_formats() {
 
 fn generic_from_reader<R: std::io::BufRead + std::io::Seek>(mut reader: ImageReader<R>, bound: Option<(u32, u32)>) -> Result<Still> {
     reader.limits(limits());
-    let dec = reader.into_decoder().map_err(err)?;
-    from_decoder(dec, bound)
+    let mut dec = reader.into_decoder().map_err(err)?;
+    let orientation = dec.orientation().map_or(1, |o| u16::from(o.to_exif()));
+    from_decoder(dec, bound, orientation)
 }
 
-fn from_decoder(mut dec: impl ImageDecoder, bound: Option<(u32, u32)>) -> Result<Still> {
-    let orientation = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(dec).map_err(err)?;
-    img.apply_orientation(orientation);
-    let full = (img.width(), img.height());
-    Ok(Still { pixels: resize(Pixels::from_dynamic(img), bound)?, full_size: full })
+/// Decode the whole image, then fit it and apply the EXIF `orientation`.
+fn from_decoder(dec: impl ImageDecoder, bound: Option<(u32, u32)>, orientation: u16) -> Result<Still> {
+    let stored = dec.dimensions();
+    let img = DynamicImage::from_decoder(dec).map_err(err)?;
+    upright(Pixels::from_dynamic(img), stored, bound, &[orientation])
+}
+
+/// Fit pixels into `bound`, then turn them upright by applying the EXIF
+/// orientations `steps` in order.  `stored` is the full size as stored,
+/// which `px` may already be smaller than (a scaled JPEG decode).
+fn upright(px: Pixels, stored: (u32, u32), bound: Option<(u32, u32)>, steps: &[u16]) -> Result<Still> {
+    let turned = steps.iter().filter(|o| (5..=8).contains(*o)).count() % 2 == 1;
+    let swap = |(w, h): (u32, u32)| if turned { (h, w) } else { (w, h) };
+    let px = resize(px, bound.map(swap))?;
+    Ok(Still { pixels: steps.iter().fold(px, |p, &o| orient(p, o)), full_size: swap(stored) })
 }
 
 /// Downscale to fit `bound` (never up: the GPU does that for free).
@@ -212,23 +225,19 @@ fn decode_jpeg(data: &[u8], bound: Option<(u32, u32)>) -> Result<Still> {
         jpeg_decoder::PixelFormat::RGB24 => 3,
         other => return Err(DecodeError(format!("unsupported JPEG pixel format {other:?}"))),
     };
-    let swaps = meta.orientation >= 5;
     let stored = (u32::from(info.width), u32::from(info.height));
-    let upright = if swaps { (stored.1, stored.0) } else { stored };
     let (w, h) = match bound {
         Some(bound) => {
             // The target in stored (pre-rotation) pixels.
-            let (tw, th) = fit(upright, bound, false);
-            let (tw, th) = if swaps { (th, tw) } else { (tw, th) };
+            let swaps = (5..=8).contains(&meta.orientation);
+            let (tw, th) = fit(stored, if swaps { (bound.1, bound.0) } else { bound }, false);
             let (sw, sh) = dec.scale(u16::try_from(tw).unwrap_or(u16::MAX), u16::try_from(th).unwrap_or(u16::MAX)).map_err(err)?;
             (u32::from(sw), u32::from(sh))
         }
         None => stored,
     };
     let data = dec.decode().map_err(err)?;
-    let px = Pixels { width: w, height: h, channels, data };
-    let px = resize(px, bound.map(|b| if swaps { (b.1, b.0) } else { b }))?;
-    Ok(Still { pixels: orient(px, meta.orientation), full_size: upright })
+    upright(Pixels { width: w, height: h, channels, data }, stored, bound, &[meta.orientation])
 }
 
 /// The embedded EXIF preview of a JPEG, read from the first bytes of the
@@ -352,6 +361,23 @@ fn decode_svg(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
     Ok(Still { pixels: Pixels { width: w, height: h, channels: 4, data }, full_size: full })
 }
 
+/// Camera raw, through the preview JPEG it embeds (or, without one, the
+/// developed sensor data).  Neither is upright: the orientation is in the
+/// raw file's own tags.
+fn decode_raw(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
+    let params = rawler::decoders::RawDecodeParams::default();
+    let src = rawler::rawsource::RawSource::new(path).map_err(err)?;
+    let dec = rawler::get_decoder(&src).map_err(err)?;
+    let img = match dec.preview_image(&src, &params).map_err(err)? {
+        Some(img) => img,
+        None => rawler::analyze::extract_full_pixels(path, &params).map_err(err)?,
+    };
+    let orientation = dec.raw_metadata(&src, &params).ok().and_then(|m| m.exif.orientation).unwrap_or(1);
+    let px = Pixels::from_dynamic(img);
+    let stored = (px.width, px.height);
+    upright(px, stored, bound, &[orientation])
+}
+
 fn decode_avif(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
     let data = std::fs::read(path).map_err(err)?;
     let img = avif_decode::Decoder::from_avif(&data).map_err(err)?.to_image().map_err(err)?;
@@ -383,8 +409,10 @@ fn decode_avif(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
             Pixels { width: w, height: h, channels: 1, data: i.pixels().map(|p| (p.value() >> 8) as u8).collect() }
         }
     };
-    let full = (px.width, px.height);
-    Ok(Still { pixels: resize(px, bound)?, full_size: full })
+    let stored = (px.width, px.height);
+    // The decoder ignores the container's rotation and mirroring, which is
+    // where converters put a phone photo's orientation.
+    upright(px, stored, bound, &heif::transforms(&data))
 }
 
 #[cfg(test)]
@@ -439,5 +467,36 @@ mod tests {
         assert_eq!((small.pixels.width, small.pixels.height), (8, 16));
         // Left edge of the stored image (dark) is now the top.
         assert!(small.pixels.data[0] < small.pixels.data[small.pixels.data.len() - 3]);
+    }
+
+    /// Whether the pixel at (x, y) is the fixtures' red corner marker.
+    fn red(p: &Pixels, x: u32, y: u32) -> bool {
+        let i = ((y * p.width + x) * u32::from(p.channels)) as usize;
+        p.data[i] > 200 && p.data[i + 1] < 60
+    }
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    }
+
+    #[test]
+    fn jpeg_xl_is_not_turned_twice() {
+        // A 40x20 JPEG with orientation 6 (marker top left), transcoded
+        // losslessly: the codestream and an Exif copy both say 6.
+        let s = decode(&fixture("orient6.jxl"), Format::Jxl, Some((100, 100))).unwrap();
+        let p = &s.pixels;
+        assert_eq!(((p.width, p.height), s.full_size), ((20, 40), (20, 40)));
+        assert!(red(p, p.width - 2, 1), "the marker is top right");
+    }
+
+    #[test]
+    fn avif_rotation_and_mirror_are_applied() {
+        // Stored 40x20 with the marker top left, plus irot 3 then imir 0:
+        // EXIF orientation 7, which puts the marker bottom right.
+        let s = decode(&fixture("orient7.avif"), Format::Avif, Some((10, 10))).unwrap();
+        assert_eq!(((s.pixels.width, s.pixels.height), s.full_size), ((5, 10), (20, 40)));
+        let s = decode(&fixture("orient7.avif"), Format::Avif, None).unwrap();
+        let p = &s.pixels;
+        assert!(red(p, p.width - 2, p.height - 2) && !red(p, 1, 1));
     }
 }
