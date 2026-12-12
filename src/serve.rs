@@ -23,6 +23,7 @@ use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,6 +34,7 @@ use image::ImageEncoder;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
+use crate::app::ops;
 use crate::collection::{Collection, Sort};
 use crate::media::anim;
 use crate::media::format::Format;
@@ -43,6 +45,8 @@ pub const DEFAULT_PORT: u16 = 8765;
 const COOKIE: &str = "istk";
 const MAX_BODY: usize = 1 << 20;
 const MAX_PLAYLISTS: usize = 8;
+/// How many of the web view's latest deletes can be undone.
+const UNDO_DEPTH: usize = 20;
 /// A folder playlist is rescanned when opened again after this long.
 const FOLDER_REFRESH: Duration = Duration::from_secs(300);
 /// Converted pictures are scaled down to fit this (a phone needs no more).
@@ -58,13 +62,16 @@ const FONT: &[u8] = include_bytes!("../fonts/Noto_Sans/NotoSans-Regular.ttf");
 const FONT_URL: &str = "/fonts/NotoSans-Regular.ttf";
 const FORBIDDEN: &str = "forbidden - open the full URL printed by the server (it contains your token)";
 
-/// The page, with the limits it shares with the desktop filled in.
+/// The page, with its settings filled in: the limits it shares with the
+/// desktop, and what this computer's trash is called and can do.
 static PAGE: LazyLock<String> = LazyLock::new(|| {
     let slot = r#"<script id="config" type="application/json">{}</script>"#;
     let config = json!({
         "default_duration": store::DEFAULT_DURATION,
         "max_duration": store::MAX_DURATION,
         "loader_delay_ms": 300,
+        "can_undo": ops::CAN_RESTORE,
+        "trash": if cfg!(windows) { "Recycle Bin" } else { "trash" },
     });
     include_str!("../assets/web_ui.html").replacen(slot, &slot.replace("{}", &config.to_string()), 1)
 });
@@ -100,7 +107,7 @@ pub fn run(store: Store, opts: Options) -> Result<(), String> {
     }
     println!("\nToken: {token} ({origin})\nPress Ctrl+C to stop.");
 
-    let shared = Arc::new(Shared { store, token, playlists: Mutex::new(VecDeque::new()) });
+    let shared = Arc::new(Shared { store, token, playlists: Mutex::new(VecDeque::new()), deleted: Mutex::new(VecDeque::new()) });
     // tiny_http already runs a thread per connection, so this at most
     // doubles them.  A panic ends only its own request, which tiny_http then
     // answers with a 500.
@@ -120,9 +127,21 @@ struct Shared {
     /// so a slow build or delete holds up only requests for that playlist,
     /// and those wait for its one build instead of each scanning.
     playlists: Mutex<VecDeque<(PlaylistKey, Slot)>>,
+    /// The latest deletes, oldest first, for undo.
+    deleted: Mutex<VecDeque<Deleted>>,
 }
 
 type Slot = Arc<Mutex<Option<Playlist>>>;
+
+/// A file the web view moved to the trash.
+struct Deleted {
+    /// What the page sends back to undo it.
+    undo: u64,
+    key: PlaylistKey,
+    id: u32,
+    path: PathBuf,
+    generation: u64,
+}
 
 /// A failure that maps to one HTTP status.
 struct ApiError(u16, String);
@@ -170,6 +189,7 @@ fn route(shared: &Shared, req: &mut Request, path: &str, query: &Args) -> Result
             let body = read_body(req)?;
             match p {
                 "/api/delete" => delete(shared, &body),
+                "/api/undo-delete" => undo_delete(shared, &body),
                 "/api/session" => save_position(shared, &body),
                 "/api/restart" | "/api/remove" => {
                     let (s, _) = session(shared, &body)?;
@@ -401,10 +421,11 @@ struct Playlist {
     /// Stamp of the list file when read (lists), or when scanned (folders).
     stamp: Option<SystemTime>,
     built: Instant,
-    /// Random, unique to this build: with `deletes`, the playlist's version,
+    /// Random, unique to this build: with `changes`, the playlist's version,
     /// which another site therefore cannot guess.
     generation: u64,
-    deletes: u32,
+    /// Deletes and undos since the build.
+    changes: u32,
     /// Animations' loop lengths, read once.
     holds: HashMap<u32, u64>,
     /// A rescan is under way (see `with_playlist`).
@@ -421,7 +442,7 @@ struct Slide {
 
 impl Playlist {
     fn version(&self) -> String {
-        format!("{:x}-{}", self.generation, self.deletes)
+        format!("{:x}-{}", self.generation, self.changes)
     }
 
     fn stale(&self) -> bool {
@@ -492,7 +513,7 @@ fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
         stamp: Some(stamp),
         built: Instant::now(),
         generation: getrandom::u64().expect("the system random number generator"),
-        deletes: 0,
+        changes: 0,
         holds: HashMap::new(),
         rebuilding: false,
     })
@@ -788,11 +809,21 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // Trashed outside the playlist's lock: the Recycle Bin can be slow.
     trash::delete(&sl.path).map_err(|e| api(500, format!("could not delete {}: {e}", sl.path.display())))?;
     log::info!("moved to the trash: {}", sl.path.display());
+    let undo = {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let undo = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut deleted = lock(&shared.deleted);
+        deleted.push_back(Deleted { undo, key: playlist_key(&s), id: sl.id, path: sl.path.clone(), generation: sl.generation });
+        if deleted.len() > UNDO_DEPTH {
+            deleted.pop_front();
+        }
+        undo
+    };
     let i = args.index()?;
     with_playlist(shared, &s, &settings, false, |p| {
         // A playlist rebuilt meanwhile no longer lists the file.
         if p.generation == sl.generation && p.coll.remove(sl.id) {
-            p.deletes += 1;
+            p.changes += 1;
         }
         let total = p.total();
         Ok(json_reply(
@@ -803,8 +834,36 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
                 "index": if i < total { i } else { 0 },
                 "version": p.version(),
                 "path": sl.path.to_string_lossy(),
+                "undo": undo,
             }),
         ))
+    })
+}
+
+/// Bring back a file this server deleted, as the window's Ctrl+Z does.
+/// Only the latest deletes, each once, and into the session it left.
+fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
+    let (s, settings) = session(shared, args)?;
+    let undo = args.0.get("undo").and_then(Value::as_u64).ok_or_else(|| api(400, "missing or invalid \"undo\""))?;
+    let d = {
+        let mut deleted = lock(&shared.deleted);
+        let key = playlist_key(&s);
+        let pos =
+            deleted.iter().position(|d| d.undo == undo && d.key == key).ok_or_else(|| api(404, "that delete can no longer be undone"))?;
+        deleted.remove(pos).expect("found above")
+    };
+    // Outside any lock: the Recycle Bin can be slow.
+    ops::restore(&d.path).map_err(|e| api(500, format!("could not restore {}: {e}", d.path.display())))?;
+    log::info!("restored from the trash: {}", d.path.display());
+    with_playlist(shared, &s, &settings, false, |p| {
+        // Ids name files only within one build: a playlist rebuilt
+        // meanwhile finds the file at its next rescan.
+        let index = (p.generation == d.generation).then(|| {
+            p.coll.restore(d.id);
+            p.changes += 1;
+            p.coll.rank(d.id, p.mask)
+        });
+        Ok(json_reply(200, &json!({ "ok": true, "total": p.total(), "index": index.flatten(), "version": p.version() })))
     })
 }
 
@@ -919,7 +978,7 @@ mod tests {
 
     #[test]
     fn conversions_take_turns() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::AtomicUsize;
         static NOW: AtomicUsize = AtomicUsize::new(0);
         static MOST: AtomicUsize = AtomicUsize::new(0);
         let threads: Vec<_> = (0..6)

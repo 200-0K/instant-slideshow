@@ -102,6 +102,8 @@ so positions mean the same file in both.
   carries a stale version gets 409, rather than trashing whatever now sits
   at that position. The page then reloads the playlist, naming the file it
   shows, and stays on that file.
+- **Undo.** The server remembers its 20 latest deletes. Undo names one of
+  them, so a client cannot restore anything else from the trash.
 - **Rescans.** A folder opened again after five minutes, or a list file
   that changed, is read again in the background; the old playlist serves
   until the new one is swapped in.

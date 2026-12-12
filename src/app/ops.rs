@@ -99,7 +99,7 @@ fn handle(req: Request, clipboard: &mut Option<arboard::Clipboard>) -> Reply {
 }
 
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "android"))))]
-fn restore(path: &Path) -> Result<(), String> {
+pub(crate) fn restore(path: &Path) -> Result<(), String> {
     let items = trash::os_limited::list().map_err(|e| e.to_string())?;
     // The most recent deletion of that path is the one to bring back.
     let item =
@@ -108,7 +108,7 @@ fn restore(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "android")))))]
-fn restore(_: &Path) -> Result<(), String> {
+pub(crate) fn restore(_: &Path) -> Result<(), String> {
     Err("restoring from the trash is not supported on this system".into())
 }
 

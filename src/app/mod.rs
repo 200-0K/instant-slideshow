@@ -9,7 +9,7 @@
 pub mod bench;
 pub mod chrome;
 mod gfx;
-mod ops;
+pub(crate) mod ops;
 mod picker;
 mod slides;
 pub mod source;

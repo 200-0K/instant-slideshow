@@ -97,7 +97,13 @@
     font-size: 12px;
     overflow-wrap: anywhere;
     cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
   }
+  .banner.info { color: var(--text); }
+  #bannerAction { flex: none; padding: 4px 8px; color: var(--accent); font-weight: bold; }
   #rows {
     flex: 1;
     list-style: none;
@@ -260,9 +266,11 @@
     .trash:hover { color: #ff5a5a; }
     .dur .ctl:hover, .dur:hover #durText { color: #fff; }
   }
-  /* Fingers need bigger targets than the mouse. */
+  /* Fingers need bigger targets than the mouse, and the trash some room
+     from its neighbours. */
   @media (hover: none) {
     .row-icon { width: 40px; }
+    .trash { margin-left: 14px; }
   }
   /* Narrow screens: the caption gets its own line above the controls. */
   @media (max-width: 560px) {
@@ -339,7 +347,7 @@
   </header>
 </section>
 
-<div id="banner" class="banner" hidden></div>
+<div id="banner" class="banner" hidden><span id="bannerText"></span><button id="bannerAction" type="button" hidden></button></div>
 <div id="tip" hidden></div>
 <script id="config" type="application/json">{}</script>
 
@@ -363,7 +371,8 @@
   const withK = (url) => K ? url + (url.includes('?') ? '&' : '?') + 'k=' + encodeURIComponent(K) : url;
   const $ = (id) => document.getElementById(id);
   const els = {
-    picker: $('picker'), continueBtn: $('continueBtn'), banner: $('banner'), rows: $('rows'),
+    picker: $('picker'), continueBtn: $('continueBtn'), rows: $('rows'),
+    banner: $('banner'), bannerText: $('bannerText'), bannerAction: $('bannerAction'),
     pathBar: $('pathBar'), rowTemplate: $('rowTemplate'),
     viewer: $('viewer'), stage: $('stage'), slideImg: $('slideImg'), slideVid: $('slideVid'), noImage: $('noImage'),
     loader: $('loader'), busy: $('busy'), capCount: $('capCount'), capPath: $('capPath'),
@@ -372,17 +381,26 @@
     trashBtn: $('trashBtn'), mediaBtn: $('mediaBtn'), tip: $('tip'),
   };
 
-  // Limits shared with the desktop app, filled in by the server from
-  // the settings: default_duration, max_duration, loader_delay_ms.
+  // Filled in by the server: the limits shared with the desktop app
+  // (default_duration, max_duration, loader_delay_ms), whether a delete can
+  // be undone on the PC (can_undo) and what its trash is called (trash).
   const CONFIG = JSON.parse($('config').textContent);
   const touchOnly = matchMedia('(hover: none)').matches;
 
   // ---------- helpers ----------
 
+  // A message at the bottom: an error unless `info`, gone after 8 s unless
+  // `sticky`, with an optional button: `action` = {label, run}.
   let bannerTimer = 0;
   let bannerOffline = false;     // the banner says the PC cannot be reached
-  function showBanner(message, sticky) {
-    els.banner.textContent = message;
+  function showBanner(message, { sticky = false, info = false, action = null } = {}) {
+    els.bannerText.textContent = message;
+    els.bannerAction.hidden = !action;
+    if (action) {
+      els.bannerAction.textContent = action.label;
+      els.bannerAction.onclick = action.run;
+    }
+    els.banner.classList.toggle('info', info);
     els.banner.hidden = false;
     bannerOffline = false;
     clearTimeout(bannerTimer);
@@ -393,7 +411,7 @@
   // Said once, and taken back by the next request that gets through.
   function unreachable() {
     if (bannerOffline) return;
-    showBanner("Can't reach the PC - retrying...", true);
+    showBanner("Can't reach the PC - retrying...", { sticky: true });
     bannerOffline = true;
   }
 
@@ -427,7 +445,7 @@
       // pushed out by newer ones).  Nothing in it can be shown any more.
       if (res.status === 410 && viewerOpen) {
         closeViewer();
-        showBanner('This slideshow was removed from the recent list on the PC.', true);
+        showBanner('This slideshow was removed from the recent list on the PC.', { sticky: true });
       }
       const err = new Error((data && data.error) || ('HTTP ' + res.status));
       err.status = res.status;
@@ -534,7 +552,7 @@
         unreachable();
         return;
       }
-      showBanner('Could not load recents: ' + e.message, true);
+      showBanner('Could not load recents: ' + e.message, { sticky: true });
       recentsFailed = true;
     }
   }
@@ -549,7 +567,7 @@
       await post('/api/restart', { id: item.id, sort: item.sort });
       openViewer(item);
     } catch (e) {
-      showBanner('Could not restart: ' + e.message, true);
+      showBanner('Could not restart: ' + e.message, { sticky: true });
     }
   }
 
@@ -559,7 +577,7 @@
       await post('/api/remove', { id: item.id, sort: item.sort });
     } catch (e) {
       // 410: already gone, which is what was asked for.
-      if (e.status !== 410) showBanner('Could not remove: ' + e.message, true);
+      if (e.status !== 410) showBanner('Could not remove: ' + e.message, { sticky: true });
     }
     loadRecents();
   }
@@ -633,7 +651,7 @@
           if (!viewerOpen || state.id !== id) return;
           if (!applyPlaylist(data.total, data.version, data.index, false)) closeViewer();
         })
-        .catch((e) => showBanner('Could not reload the slideshow: ' + e.message, true))
+        .catch((e) => showBanner('Could not reload the slideshow: ' + e.message, { sticky: true }))
         .finally(() => { reloading = null; });
     }
     return reloading;
@@ -688,7 +706,7 @@
       state.lastTick = performance.now();
       raf = requestAnimationFrame(tick);
     } catch (e) {
-      showBanner('Could not open slideshow: ' + e.message, true);
+      showBanner('Could not open slideshow: ' + e.message, { sticky: true });
     } finally {
       opening = false;
       opened();
@@ -904,30 +922,52 @@
   }
 
   async function deleteSlide(i) {
-    const id = state.id;
+    const id = state.id, sort = state.sort;
+    const shown = state.items.get(i);
+    const name = shown ? shown.name : 'the file';
     // A slow Recycle Bin can outlast the viewer: an answer for a list that
     // is no longer open must not be applied to whatever is open now.
-    const stillOpen = () => viewerOpen && state.id === id;
+    const stillOpen = () => viewerOpen && state.id === id && state.sort === sort;
     els.busy.hidden = false;
     try {
-      const data = await post('/api/delete', { id, sort: state.sort, i, v: state.version });
+      const data = await post('/api/delete', { id, sort, i, v: state.version }, { timeout: 0 });
+      // The desktop's toast, with its Ctrl+Z as a button.
+      const deleted = { id, sort, name, undo: data.undo };
+      showBanner('Moved ' + name + ' to the ' + CONFIG.trash + (data.total ? '' : '. That was the last one.'), {
+        info: true,
+        action: CONFIG.can_undo ? { label: 'Undo', run: () => undoDelete(deleted) } : null,
+      });
       if (!stillOpen()) return;
       // The new version also makes the next session save go out even though
       // the index is unchanged, so recents.json stops naming the trashed file.
-      if (!applyPlaylist(data.total, data.version, data.index, true)) {
-        closeViewer();
-        showBanner('Playlist is empty. Every image was deleted.');
-      }
+      if (!applyPlaylist(data.total, data.version, data.index, true)) closeViewer();
     } catch (e) {
       if (e.status === 409 && stillOpen()) {
         await reloadPlaylist();    // already started by getJSON; this waits for it
         showBanner('The slideshow changed (a file was deleted or added elsewhere), so ' +
                    'nothing was deleted. Check the picture and try again.');
       } else {
-        showBanner('Delete failed: ' + e.message, true);
+        showBanner('Delete failed: ' + e.message, { sticky: true });
       }
     } finally {
       els.busy.hidden = true;
+    }
+  }
+
+  async function undoDelete(d) {
+    try {
+      const data = await post('/api/undo-delete', { id: d.id, sort: d.sort, undo: d.undo }, { timeout: 0 });
+      showBanner('Restored ' + d.name, { info: true });
+      if (!viewerOpen) {
+        loadRecents();
+      } else if (state.id === d.id && state.sort === d.sort) {
+        // Show it again; without its position (the list was rescanned
+        // meanwhile) the reload keeps the slide on screen.
+        if (data.index === null) reloadPlaylist();
+        else applyPlaylist(data.total, data.version, data.index, true);
+      }
+    } catch (e) {
+      showBanner('Could not restore ' + d.name + ': ' + e.message, { sticky: true });
     }
   }
 
@@ -948,7 +988,14 @@
   // Both act on the slide on screen.  While the next one is still loading
   // the previous image is showing but state.index is already the new one,
   // so they wait until it lands (the timer is frozen while they are held).
-  els.trashBtn.addEventListener('click', () => { if (state.ready) deleteSlide(state.index); });
+  els.trashBtn.addEventListener('click', () => {
+    if (!state.ready) return;
+    // Where the trash cannot give files back (macOS), there is no Undo, so
+    // the button asks first.
+    const shown = state.items.get(state.index);
+    if (!CONFIG.can_undo && !confirm('Move ' + (shown ? shown.name : 'this file') + ' to the ' + CONFIG.trash + '?')) return;
+    deleteSlide(state.index);
+  });
   els.mediaBtn.addEventListener('click', () => {
     if (state.ready) window.open(imageUrl(state.index), '_blank', 'noopener');
   });
