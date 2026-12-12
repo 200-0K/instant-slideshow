@@ -23,7 +23,6 @@ use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -159,6 +158,7 @@ fn route(shared: &Shared, req: &mut Request, path: &str, query: &Args) -> Result
         }
         (Method::Post, p) => {
             // Before the body: a stranger is not read from.
+            same_site_post(req)?;
             authorize(shared, req, query)?;
             let body = read_body(req)?;
             match p {
@@ -234,6 +234,27 @@ fn authorize(shared: &Shared, req: &Request, query: &Args) -> Result<(), ApiErro
         }
     }
     if candidates.iter().any(|c| same_token(c, &shared.token)) { Ok(()) } else { Err(api(403, FORBIDDEN)) }
+}
+
+/// Refuse a POST that another site's page could have sent with this
+/// browser's cookie.  Pages served from other ports of this computer count
+/// as the same site, so the cookie's SameSite does not stop them.  Requiring
+/// a JSON body does: a page cannot send one to another origin without a
+/// preflight, which this server never approves.
+fn same_site_post(req: &Request) -> Result<(), ApiError> {
+    let host = request_header(req, "Host").unwrap_or_default();
+    if foreign(request_header(req, "Origin").as_deref(), &host, request_header(req, "Sec-Fetch-Site").as_deref()) {
+        return Err(api(403, "requests from other sites are refused"));
+    }
+    let json = request_header(req, "Content-Type").is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("application/json"));
+    if json { Ok(()) } else { Err(api(415, "expected a JSON body (Content-Type: application/json)")) }
+}
+
+/// Whether the browser says a request came from a page of another origin
+/// than `host`.  Tools that send neither header are not browsers.
+fn foreign(origin: Option<&str>, host: &str, fetch_site: Option<&str>) -> bool {
+    let other_origin = origin.is_some_and(|o| !o.split_once("://").is_some_and(|(_, rest)| rest.eq_ignore_ascii_case(host)));
+    other_origin || fetch_site.is_some_and(|s| s != "same-origin" && s != "none")
 }
 
 /// Constant-time comparison, so response timing reveals nothing.
@@ -331,7 +352,8 @@ struct Playlist {
     /// Stamp of the list file when read (lists), or when scanned (folders).
     stamp: Option<SystemTime>,
     built: Instant,
-    /// Unique to this build: with `deletes`, the playlist's version.
+    /// Random, unique to this build: with `deletes`, the playlist's version,
+    /// which another site therefore cannot guess.
     generation: u64,
     deletes: u32,
     /// Animations' loop lengths, read once.
@@ -348,7 +370,7 @@ struct Slide {
 
 impl Playlist {
     fn version(&self) -> String {
-        format!("{}-{}", self.generation, self.deletes)
+        format!("{:x}-{}", self.generation, self.deletes)
     }
 
     fn stale(&self) -> bool {
@@ -404,7 +426,6 @@ fn modified(path: &Path) -> Option<SystemTime> {
 
 /// Read a session's source to the end into a collection.
 fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
-    static GENERATION: AtomicU64 = AtomicU64::new(1);
     let stamp = modified(&s.source).ok_or_else(|| api(404, format!("{} is gone", s.source.display())))?;
     let mut src = crate::app::source::open(s, settings, Arc::new(|| {}));
     let coll = &mut src.coll;
@@ -417,7 +438,7 @@ fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
         coll: src.coll,
         stamp: Some(stamp),
         built: Instant::now(),
-        generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+        generation: getrandom::u64().expect("the system random number generator"),
         deletes: 0,
         holds: HashMap::new(),
     })
@@ -822,7 +843,7 @@ mod tests {
 
     #[test]
     fn conversions_take_turns() {
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         static NOW: AtomicUsize = AtomicUsize::new(0);
         static MOST: AtomicUsize = AtomicUsize::new(0);
         let threads: Vec<_> = (0..6)
@@ -839,6 +860,18 @@ mod tests {
             t.join().unwrap();
         }
         assert!(MOST.load(Ordering::SeqCst) <= CONVERSIONS);
+    }
+
+    #[test]
+    fn other_sites_are_told_apart() {
+        let host = "192.168.1.20:8765";
+        assert!(!foreign(None, host, None));
+        assert!(!foreign(Some("http://192.168.1.20:8765"), host, Some("same-origin")));
+        assert!(!foreign(Some("HTTP://192.168.1.20:8765"), host, None));
+        assert!(foreign(Some("http://192.168.1.20:3000"), host, None));
+        assert!(foreign(Some("null"), host, None));
+        assert!(foreign(None, host, Some("same-site")));
+        assert!(foreign(None, host, Some("cross-site")));
     }
 
     #[test]

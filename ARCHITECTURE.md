@@ -103,7 +103,9 @@ so positions mean the same file in both.
   at that position.
 - **Access.** Every API call needs the token, given as `?k=`, the
   `X-Auth-Token` header or the cookie the page sets. Tokens are compared in
-  constant time.
+  constant time. Changes (POST) must carry a JSON body and must not come
+  from another origin, so a page on another port of the same computer
+  cannot act through the cookie.
 - **Serving files.** Formats browsers show natively are served as they are,
   with ETag/304 and byte ranges for video seeking. A range is answered with
   at most 8 MB; the browser asks for the rest as it plays. Other formats are
