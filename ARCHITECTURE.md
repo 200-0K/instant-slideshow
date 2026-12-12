@@ -6,7 +6,7 @@ decoding and the settings store.
 
 ```
 src/
-  main.rs            command line; starts the window or the server
+  main.rs            command line, log, errors; starts the window or server
   store.rs           settings + recent sessions (state.json), locked edits
   collection/        what a slideshow contains, in its order
     mod.rs           Collection: item arena, orders, filter, rank/select

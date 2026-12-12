@@ -117,8 +117,10 @@ go back or on. Tap the middle to show the controls, and again to pause.
 instant-slideshow --serve [--port 8765] [--host 0.0.0.0] [--token SECRET]
 ```
 
-The server prints a link such as `http://192.168.1.20:8765/?k=…`. Open it on
-any device on the same network, then pick a slideshow:
+The server prints a link such as `http://192.168.1.20:8765/?k=…` (on
+Windows, started from a shortcut, it opens a console window for it; closing
+that window stops the server). Open it on any device on the same network,
+then pick a slideshow:
 
 - Tap the left or right third of the screen, or swipe, to go back or
   forward; tap the middle to pause.
@@ -151,6 +153,10 @@ Besides what the app changes itself, you can edit these settings:
 
 The first run imports the old Python version's `recents.json` if it finds one
 next to the program or in the current folder.
+
+Warnings, errors and crashes are written to `log.txt` in the same folder.
+On Windows, an error that stops the program at start-up shows in a message
+box; a folder or file that cannot be opened shows on the start screen.
 
 ## Build from source
 

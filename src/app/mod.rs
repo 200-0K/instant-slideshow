@@ -70,6 +70,8 @@ pub enum Cmd {
 /// How the app was asked to start.
 pub enum Launch {
     Picker,
+    /// The start screen, saying why what was asked cannot open.
+    Error(String),
     /// A slideshow, already scanning and decoding.
     Show(Session),
 }
@@ -185,6 +187,7 @@ pub struct App {
     last_save: Instant,
     fonts_loaded: bool,
     first_picture: bool,
+    failure: Option<String>,
 }
 
 const CHECKPOINT: Duration = Duration::from_secs(15);
@@ -277,15 +280,23 @@ impl App {
             last_save: Instant::now(),
             fonts_loaded: false,
             first_picture: false,
+            failure: None,
         }
     }
 
     /// Start a slideshow now, before the window exists, so scanning and the
     /// first decode overlap with creating the window.
     pub fn launch(&mut self, launch: Launch) {
-        if let Launch::Show(session) = launch {
-            self.show(session);
+        match launch {
+            Launch::Picker => {}
+            Launch::Error(e) => self.picker.error = Some(e),
+            Launch::Show(session) => self.show(session),
         }
+    }
+
+    /// Why the window could not be made, if it could not.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
     }
 
     fn bound(&self) -> (u32, u32) {
@@ -518,8 +529,7 @@ impl App {
         let gfx = match Gfx::new(event_loop, attrs) {
             Ok(g) => g,
             Err(e) => {
-                eprintln!("Instant Slideshow cannot start: {e}");
-                log::error!("{e}");
+                self.failure = Some(e);
                 event_loop.exit();
                 return;
             }

@@ -63,7 +63,7 @@ impl Gfx {
         let context = tries
             .iter()
             .find_map(|a| unsafe { display.create_context(&config, a) }.ok())
-            .ok_or("this graphics driver offers no OpenGL 3.3 or OpenGL ES 3.0")?;
+            .ok_or("this graphics driver offers no OpenGL 3.3 or OpenGL ES 3.0. A graphics driver update may help.")?;
         let surface_attrs = window.build_surface_attributes(Default::default()).map_err(|e| e.to_string())?;
         // SAFETY: the surface is created for this window and dropped before it.
         let surface = unsafe { display.create_window_surface(&config, &surface_attrs) }.map_err(|e| e.to_string())?;
@@ -77,13 +77,12 @@ impl Gfx {
         let gl = Arc::new(unsafe { glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s)) });
         let display = display.clone();
         // SAFETY: plain state queries on the current context.
-        let renderer = unsafe {
-            log::info!("OpenGL {} on {}", gl.get_parameter_string(glow::VERSION), gl.get_parameter_string(glow::RENDERER));
-            gl.get_parameter_string(glow::RENDERER)
-        };
+        let (version, renderer) = unsafe { (gl.get_parameter_string(glow::VERSION), gl.get_parameter_string(glow::RENDERER)) };
+        log::info!("OpenGL {version} on {renderer}");
         let software =
             ["llvmpipe", "softpipe", "swiftshader", "software", "gdi generic"].iter().any(|n| renderer.to_lowercase().contains(n));
-        let painter = egui_glow::Painter::new(gl.clone(), "", None, false).map_err(|e| format!("OpenGL setup failed: {e}"))?;
+        let painter = egui_glow::Painter::new(gl.clone(), "", None, false)
+            .map_err(|e| format!("OpenGL {version} on {renderer} cannot draw it ({e}). A graphics driver update may help."))?;
 
         let egui = egui::Context::default();
         let input = egui_winit::State::new(

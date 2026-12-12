@@ -1,7 +1,11 @@
 // No console window on Windows (see `attach_console` for the command line).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use std::io::{IsTerminal, Write};
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use clap::Parser;
@@ -58,8 +62,25 @@ fn main() {
     let started = Instant::now();
     attach_console();
     tune_allocator();
-    let cli = Cli::parse();
     init_log();
+    log_panics();
+    // A crash ends the program once its window is gone; the Windows build,
+    // with no terminal, then says so in a box.
+    if let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(|| run(started))) {
+        let what = panic.downcast_ref::<&str>().copied().or(panic.downcast_ref::<String>().map(String::as_str)).unwrap_or("a crash");
+        let log = LOG.get().and_then(|l| l.path.as_ref()).map(|p| format!("\n\nThe details are in {}.", p.display())).unwrap_or_default();
+        message_box(rfd::MessageLevel::Error, &format!("Instant Slideshow stopped unexpectedly: {what}{log}"));
+        std::process::exit(101);
+    }
+}
+
+fn run(started: Instant) {
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        // Help, the version or a mistake.
+        let level = if e.use_stderr() { rfd::MessageLevel::Error } else { rfd::MessageLevel::Info };
+        message_box(level, &e.to_string());
+        e.exit()
+    });
 
     let store = Store::default_location();
     if let Some(store) = &store {
@@ -68,12 +89,11 @@ fn main() {
                 Ok(sessions) => {
                     let n = sessions.len();
                     store.edit(|st| store::add_imported(st, sessions));
-                    println!("Imported {n} sessions from {}", file.display());
+                    let msg = format!("Imported {n} sessions from {}", file.display());
+                    println!("{msg}");
+                    message_box(rfd::MessageLevel::Info, &msg);
                 }
-                Err(e) => {
-                    eprintln!("Cannot import {}: {e}", file.display());
-                    std::process::exit(1);
-                }
+                Err(e) => fatal(&format!("Cannot import {}: {e}", file.display())),
             }
             if cli.path.is_none() && !cli.last {
                 return;
@@ -89,14 +109,11 @@ fn main() {
         }
     }
     if cli.serve {
-        let Some(store) = store else {
-            eprintln!("No settings folder: there are no slideshows to serve.");
-            std::process::exit(1);
-        };
+        let Some(store) = store else { fatal("No settings folder: there are no slideshows to serve.") };
+        alloc_console();
         let opts = instant_slideshow::serve::Options { host: cli.host, port: cli.port, token: cli.token };
         if let Err(e) = instant_slideshow::serve::run(store, opts) {
-            eprintln!("{e}");
-            std::process::exit(1);
+            fatal(&e.to_string());
         }
         return;
     }
@@ -109,9 +126,14 @@ fn main() {
                 apply_cli(&cli, &mut s);
                 Launch::Show(s)
             }
+            // A script learns from the exit code; "Open with" or a stale
+            // shortcut gets the start screen saying why.
             Err(e) => {
                 eprintln!("{e}");
-                std::process::exit(2);
+                if CONSOLE.load(Ordering::Relaxed) {
+                    std::process::exit(2);
+                }
+                Launch::Error(e)
             }
         }
     } else if cli.last {
@@ -133,17 +155,22 @@ fn main() {
 
     let event_loop = match EventLoop::<app::UserEvent>::with_user_event().build() {
         Ok(l) => l,
-        Err(e) => {
-            eprintln!("Cannot open a window: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => fatal(&format!("Cannot open a window: {e}")),
     };
     let mut app = App::new(&event_loop, store, state, Options { bench: cli.bench }, started);
     // Scanning and decoding start before the window exists.
     app.launch(launch);
+    // The terminal may close while the window stays: let go of it, or
+    // closing it would end the slideshow unsaved.  Logs and benchmark
+    // results still need it.
+    if cli.bench.is_none() && std::env::var_os("RUST_LOG").is_none() {
+        free_console();
+    }
     if let Err(e) = event_loop.run_app(&mut app) {
-        eprintln!("{e}");
-        std::process::exit(1);
+        fatal(&e.to_string());
+    }
+    if let Some(e) = app.failure() {
+        fatal(&format!("Instant Slideshow cannot start: {e}"));
     }
 }
 
@@ -156,17 +183,61 @@ fn apply_cli(cli: &Cli, s: &mut store::Session) {
     }
 }
 
+/// Whether stderr reaches a terminal.
+static CONSOLE: AtomicBool = AtomicBool::new(false);
+
+/// Report an error that ends the program, where the user can see it, and
+/// exit.
+fn fatal(msg: &str) -> ! {
+    eprintln!("{msg}");
+    if let Some(log) = LOG.get() {
+        log.to_file(log::Level::Error, "instant_slideshow", &msg);
+    }
+    message_box(rfd::MessageLevel::Error, msg);
+    std::process::exit(1);
+}
+
+/// A Windows build started without a terminal has nowhere to print: it
+/// shows messages in a box instead.
+fn message_box(level: rfd::MessageLevel, msg: &str) {
+    if cfg!(windows) && !CONSOLE.load(Ordering::Relaxed) {
+        rfd::MessageDialog::new().set_level(level).set_title("Instant Slideshow").set_description(msg).show();
+    }
+}
+
 /// Started from a terminal, a Windows GUI program can still print to it.
 fn attach_console() {
     #[cfg(windows)]
     {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn AttachConsole(process: u32) -> i32;
-        }
-        const PARENT: u32 = u32::MAX;
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
         // Fails harmlessly when there is no console (started from Explorer).
-        unsafe { AttachConsole(PARENT) };
+        // SAFETY: a plain call.
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
+    CONSOLE.store(std::io::stderr().is_terminal(), Ordering::Relaxed);
+}
+
+/// Let go of the terminal the window was started from: Windows ends every
+/// program attached to a console when it closes.
+fn free_console() {
+    // SAFETY: a plain call; errors from here on go to a box.
+    #[cfg(all(windows, not(debug_assertions)))]
+    if unsafe { windows::Win32::System::Console::FreeConsole() }.is_ok() {
+        CONSOLE.store(false, Ordering::Relaxed);
+    }
+}
+
+/// A console of its own for `--serve` when its output would go nowhere
+/// (started from a shortcut): it shows the link, and closing it stops the
+/// server.
+fn alloc_console() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        if std::io::stdout().as_raw_handle().is_null() {
+            // SAFETY: a plain call; the standard handles then lead to it.
+            let _ = unsafe { windows::Win32::System::Console::AllocConsole() };
+        }
     }
 }
 
@@ -186,21 +257,10 @@ fn tune_allocator() {
     }
 }
 
-/// Log to stderr in debug builds and when `RUST_LOG` is set.
+/// Log to stderr in debug builds and when `RUST_LOG` is set, and warnings
+/// and errors (and panics) also to `log.txt` next to the settings, so there
+/// is something to send when the window build misbehaves.
 fn init_log() {
-    struct Stderr(log::LevelFilter, std::time::Instant);
-    impl log::Log for Stderr {
-        fn enabled(&self, m: &log::Metadata) -> bool {
-            m.level() <= self.0 && (m.target().starts_with("instant_slideshow") || m.level() <= log::Level::Warn)
-        }
-        fn log(&self, r: &log::Record) {
-            if self.enabled(r.metadata()) {
-                let t = self.1.elapsed().as_secs_f64();
-                eprintln!("[{t:8.3} {} {}] {}", r.level(), r.target(), r.args());
-            }
-        }
-        fn flush(&self) {}
-    }
     let level = match std::env::var("RUST_LOG").ok().as_deref() {
         Some("trace") => log::LevelFilter::Trace,
         Some("debug") => log::LevelFilter::Debug,
@@ -209,8 +269,77 @@ fn init_log() {
         None if cfg!(debug_assertions) => log::LevelFilter::Info,
         None => log::LevelFilter::Warn,
     };
-    let logger = Box::leak(Box::new(Stderr(level, std::time::Instant::now())));
+    let path = Store::default_location().map(|s| s.path().with_file_name("log.txt"));
+    let logger = LOG.get_or_init(|| Logger { level, started: Instant::now(), path, file: Mutex::new(None) });
     if log::set_logger(logger).is_ok() {
         log::set_max_level(level);
     }
+}
+
+static LOG: OnceLock<Logger> = OnceLock::new();
+
+struct Logger {
+    level: log::LevelFilter,
+    started: Instant,
+    path: Option<PathBuf>,
+    /// Opened at the first message, so a quiet run leaves no file; with the
+    /// room left in it.
+    file: Mutex<Option<(std::fs::File, u64)>>,
+}
+
+/// The log file starts over at start-up once it is this big, and takes no
+/// more than this in one run.
+const LOG_LIMIT: u64 = 1 << 20;
+
+impl Logger {
+    /// Add a line to the log file, which the window and the web server may
+    /// share.
+    fn to_file(&self, level: log::Level, target: &str, msg: &dyn std::fmt::Display) {
+        let Some(path) = &self.path else { return };
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if file.is_none() {
+            let fresh = std::fs::metadata(path).is_ok_and(|m| m.len() > LOG_LIMIT);
+            let _ = std::fs::create_dir_all(path.parent().unwrap_or(path));
+            let opened = std::fs::OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(path);
+            *file = opened.ok().map(|f| (f, LOG_LIMIT));
+        }
+        if let Some((f, room)) = file.as_mut() {
+            let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M:%S");
+            let line = format!("[{now} {} {level} {target}] {msg}\n", std::process::id());
+            if let Some(left) = room.checked_sub(line.len() as u64) {
+                *room = left;
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
+}
+
+impl log::Log for Logger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= self.level && (m.target().starts_with("instant_slideshow") || m.level() <= log::Level::Warn)
+    }
+
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            let t = self.started.elapsed().as_secs_f64();
+            eprintln!("[{t:8.3} {} {}] {}", r.level(), r.target(), r.args());
+        }
+        if r.level() <= log::Level::Warn {
+            self.to_file(r.level(), r.target(), r.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Panics go to stderr as usual, and to the log file.
+fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default(info);
+        if let Some(log) = LOG.get() {
+            let thread = std::thread::current();
+            log.to_file(log::Level::Error, "panic", &format_args!("thread '{}' {info}", thread.name().unwrap_or("?")));
+        }
+    }));
 }
