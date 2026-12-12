@@ -119,7 +119,10 @@ so positions mean the same file in both.
   time, as one decode may take up to a gigabyte.
 
 The page is `assets/web_ui.html`, one self-contained file compiled into the
-binary with `include_str!`; the font comes from `fonts/` the same way.
+binary with `include_str!`; the font comes from `fonts/` the same way, and
+so does `assets/keepawake.mp4` (and `.webm`), a tiny silent video the page
+plays to keep a phone's screen on where the Wake Lock API is missing (it
+needs https).
 
 ## Extending it
 

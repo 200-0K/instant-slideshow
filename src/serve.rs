@@ -58,8 +58,14 @@ const CONVERSIONS: usize = 2;
 /// it plays, so a video it stops reading (paused, or the phone gone) leaves
 /// little unsent, and no response lasts the whole video.
 const MAX_RANGE: u64 = 8 << 20;
-const FONT: &[u8] = include_bytes!("../fonts/Noto_Sans/NotoSans-Regular.ttf");
-const FONT_URL: &str = "/fonts/NotoSans-Regular.ttf";
+/// Files the page loads, public like the page itself: (path, body, type).
+const FILES: [(&str, &[u8], &str); 3] = [
+    ("/fonts/NotoSans-Regular.ttf", include_bytes!("../fonts/Noto_Sans/NotoSans-Regular.ttf"), "font/ttf"),
+    // A tiny silent video, played to keep a phone's screen on (see
+    // keepAwake in the page).
+    ("/keepawake.mp4", include_bytes!("../assets/keepawake.mp4"), "video/mp4"),
+    ("/keepawake.webm", include_bytes!("../assets/keepawake.webm"), "video/webm"),
+];
 const FORBIDDEN: &str = "forbidden - open the full URL printed by the server (it contains your token)";
 
 /// The page, with its settings filled in: the limits it shares with the
@@ -171,7 +177,6 @@ fn handle(shared: &Shared, mut req: Request) {
 fn route(shared: &Shared, req: &mut Request, path: &str, query: &Args) -> Result<Reply, ApiError> {
     match (req.method(), path) {
         (Method::Get, "/") => Ok(page(shared, query)),
-        (Method::Get, FONT_URL) => Ok(static_reply(FONT, "font/ttf").with_header(header("Cache-Control", "public, max-age=604800"))),
         (Method::Get, p) if p.starts_with("/api/") => {
             authorize(shared, req, query)?;
             match p {
@@ -181,6 +186,11 @@ fn route(shared: &Shared, req: &mut Request, path: &str, query: &Args) -> Result
                 "/api/image" => media(shared, req, query),
                 _ => Err(api(404, "not found")),
             }
+        }
+        (Method::Get, p) => {
+            let &(_, body, ctype) = FILES.iter().find(|f| f.0 == p).ok_or_else(|| api(404, "not found"))?;
+            // Ranges too: Safari plays no video from a server without them.
+            Ok(ranged(req, Cursor::new(body), body.len() as u64, ctype)?.with_header(header("Cache-Control", "public, max-age=604800")))
         }
         (Method::Post, p) => {
             // Before the body: a stranger is not read from.

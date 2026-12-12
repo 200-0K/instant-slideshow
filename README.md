@@ -107,6 +107,9 @@ adapter. Open the one on your phone's network, then pick a slideshow:
 - The trash button moves the slide's file to the Recycle Bin or Trash; the
   message that follows has an Undo button (except on macOS, where it asks
   first instead).
+- The screen stays on while a slideshow plays. Over the LAN link the page
+  does it by playing a tiny silent video, which may pause music playing in
+  another app.
 - Positions are shared with the desktop app.
 - Formats browsers cannot show (TIFF, PCX, JPEG XL, raw, and so on) are
   converted on the fly.

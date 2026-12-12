@@ -192,6 +192,17 @@
   .busy { background: rgba(0, 0, 0, 0.55); color: #fff; }
   #noImage { padding: 0 20px; text-align: center; overflow-wrap: anywhere; }
   .hint { padding: 8px 14px; background: rgba(0, 0, 0, 0.6); border-radius: 4px; }
+  /* On screen, if tiny: browsers keep the screen on only for a video that
+     is visible (see keepAwake). */
+  #awake {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 1px;
+    height: 1px;
+    opacity: 0.01;
+    pointer-events: none;
+  }
   .plain { background: none; color: #fff; }
   .spinner {
     width: 47px;
@@ -317,6 +328,9 @@
     <div id="loader" class="overlay" hidden><div class="spinner"></div><div>Loading...</div></div>
     <div id="busy" class="overlay busy" hidden>Deleting...</div>
   </div>
+  <video id="awake" playsinline preload="auto" aria-hidden="true">
+    <source src="/keepawake.mp4" type="video/mp4"><source src="/keepawake.webm" type="video/webm">
+  </video>
   <header class="v-head">
     <div class="caption"><span id="capCount"></span><span class="cap-path"><bdi id="capPath"></bdi></span><span id="capPaused"></span></div>
     <div class="v-controls">
@@ -389,7 +403,7 @@
     minusBtn: $('minusBtn'), plusBtn: $('plusBtn'), backBtn: $('backBtn'),
     trashBtn: $('trashBtn'), mediaBtn: $('mediaBtn'), tip: $('tip'),
     muteBtn: $('muteBtn'), muteWaves: $('muteWaves'), muteCross: $('muteCross'),
-    tapToPlay: $('tapToPlay'), tapHint: $('tapHint'),
+    tapToPlay: $('tapToPlay'), tapHint: $('tapHint'), awake: $('awake'),
   };
 
   // Filled in by the server: the limits shared with the desktop app
@@ -573,11 +587,13 @@
   let pendingSave = Promise.resolve();
 
   async function restartRecent(item) {
+    keepAwake(true);     // while this is still the tap
     try {
       await pendingSave;
       await post('/api/restart', { id: item.id, sort: item.sort });
       openViewer(item);
     } catch (e) {
+      keepAwake(false);
       showBanner('Could not restart: ' + e.message, { sticky: true });
     }
   }
@@ -697,9 +713,11 @@
     if (viewerOpen || opening) return;     // a double click opens it once
     opening = true;
     const opened = showOpening(item);
+    keepAwake(true);     // while this is still the tap
     try {
       const data = await getJSON(playlistUrl(item.id, item.sort), { timeout: 0 });
       if (!data.total) {
+        keepAwake(false);
         showBanner('This slideshow list is empty.');
         return;
       }
@@ -718,6 +736,7 @@
       state.lastTick = performance.now();
       raf = requestAnimationFrame(tick);
     } catch (e) {
+      keepAwake(false);
       showBanner('Could not open slideshow: ' + e.message, { sticky: true });
     } finally {
       opening = false;
@@ -732,6 +751,7 @@
     cancelAnimationFrame(raf);
     loadSeq++;                       // drop any image still loading
     clearTimeout(retryTimer);
+    keepAwake(false);
     els.loader.hidden = true;
     els.noImage.hidden = true;
     els.slideImg.hidden = false;
@@ -782,6 +802,7 @@
       els.slideImg.hidden = !ok || video;
       els.slideVid.hidden = !ok || !video;
       if (!video) stopVideo();
+      if (!video && !state.paused) keepAwake(true);     // a video before it may have kept the screen on
       renderMute();
       state.ready = true;
       state.elapsed = 0;
@@ -908,6 +929,7 @@
     // Inside the tap, the browser lets it start, with sound; an iPhone then
     // allows sound for the videos after it too.
     if (!v.hidden && v.paused && !v.ended && state.ready && !state.paused) playVideo();
+    if (!state.paused) keepAwake(true);     // a muted video does not keep the screen on
   }
 
   function stopVideo() {
@@ -953,6 +975,40 @@
     return data;
   }
 
+  // -- keeping the screen on --
+
+  // A running slideshow keeps the screen on.  The Wake Lock API needs a
+  // secure page (https or localhost), which a LAN link is not; there a tiny
+  // silent video plays instead, as browsers keep the screen on while a
+  // visible video with sound plays.  A video with sound first starts only
+  // from a tap, so this is called from tap handlers.  It rests while a
+  // slide's video plays with sound, which keeps the screen on itself: an
+  // iPhone plays one video with sound at a time, and would pause the slide's.
+  let wakeLock = null;    // a promise of the screen lock, while one is wanted
+  function keepAwake(on) {
+    if (!('wakeLock' in navigator)) {
+      const v = els.slideVid;
+      if (!on || (!v.paused && !v.muted)) els.awake.pause();
+      else els.awake.play().catch(() => { /* not in a tap: the next tap tries again */ });
+    } else if (on && !wakeLock) {
+      const lock = navigator.wakeLock.request('screen').then((l) => {
+        // The browser lets go of it when the page is hidden.
+        l.addEventListener('release', () => { if (wakeLock === lock) wakeLock = null; });
+        return l;
+      }, () => {
+        if (wakeLock === lock) wakeLock = null;
+        return null;
+      });
+      wakeLock = lock;
+    } else if (!on && wakeLock) {
+      wakeLock.then((l) => l && l.release());
+      wakeLock = null;
+    }
+  }
+  // Wound back before its end rather than looped: Safari lets the screen
+  // sleep during a looping video.
+  els.awake.addEventListener('timeupdate', () => { if (els.awake.currentTime > 2) els.awake.currentTime = 0; });
+
   // -- timer --
 
   function tick(now) {
@@ -976,12 +1032,14 @@
 
   function setPaused(paused) {
     state.paused = paused;
+    keepAwake(!paused);
     renderCaption();
   }
 
   function togglePause() {
     if (state.blocked) {
       // Inside the tap, which lets the browser start it, with sound.
+      keepAwake(true);
       els.slideVid.muted = mutedPref;
       renderMute();
       playVideo();
@@ -1101,6 +1159,7 @@
     const p = press;
     press = null;
     if (!p) return;
+    if (!state.paused) keepAwake(true);     // if refused so far, a tap allows it
     if (e.pointerType === 'mouse') {
       // Left click: previous slide.  Middle: pause.  (Right: contextmenu.)
       if (e.button === 0) show(state.index - 1);
@@ -1142,6 +1201,7 @@
   // Keys: arrows, space and M.  Esc does nothing, as on the desktop.
   window.addEventListener('keydown', (e) => {
     if (!viewerOpen) return;
+    if (!state.paused) keepAwake(true);     // if refused so far, a key allows it
     if (e.key === 'ArrowRight') { e.preventDefault(); show(state.index + 1); }
     else if (e.key === 'ArrowLeft') { e.preventDefault(); show(state.index - 1); }
     else if (e.key === ' ' || e.key === 'Spacebar') { e.preventDefault(); togglePause(); }
@@ -1188,6 +1248,7 @@
       if (!opening) loadRecents();
       return;
     }
+    if (!state.paused) keepAwake(true);     // a hidden page loses the screen lock
     // Phones pause a video while its page is in the background.
     const v = els.slideVid;
     if (!state.paused && state.ready && !v.hidden && v.paused && !v.ended) playVideo();
