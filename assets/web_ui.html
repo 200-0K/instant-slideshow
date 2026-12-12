@@ -191,6 +191,7 @@
   }
   .busy { background: rgba(0, 0, 0, 0.55); color: #fff; }
   #noImage { padding: 0 20px; text-align: center; overflow-wrap: anywhere; }
+  .hint { padding: 8px 14px; background: rgba(0, 0, 0, 0.6); border-radius: 4px; }
   .plain { background: none; color: #fff; }
   .spinner {
     width: 47px;
@@ -312,6 +313,7 @@
     <img id="slideImg" alt="" draggable="false">
     <video id="slideVid" playsinline preload="auto" hidden></video>
     <div id="noImage" class="overlay plain" hidden></div>
+    <div id="tapToPlay" class="overlay plain" hidden><span id="tapHint" class="hint">Tap to play</span></div>
     <div id="loader" class="overlay" hidden><div class="spinner"></div><div>Loading...</div></div>
     <div id="busy" class="overlay busy" hidden>Deleting...</div>
   </div>
@@ -327,6 +329,13 @@
           <svg width="20" height="24" viewBox="0 0 20 24"><path d="M5 12h10M10 5v14" stroke="currentColor" stroke-width="2"/></svg>
         </button>
       </div>
+      <button id="muteBtn" class="ctl" type="button" data-tip="Mute (M)" aria-label="Mute">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M3 9h4l5-4v14l-5-4H3z" fill="currentColor" stroke="none"/>
+          <path id="muteWaves" d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/>
+          <path id="muteCross" d="M15.5 9.5l5 5M20.5 9.5l-5 5" hidden/>
+        </svg>
+      </button>
       <button id="backBtn" class="ctl back" type="button" data-tip="Back to picker" aria-label="Back to picker">
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <polygon points="12,3 3,11 21,11"/><rect x="6" y="12" width="12" height="8"/><rect x="11" y="16" width="2" height="4"/>
@@ -379,6 +388,8 @@
     capPaused: $('capPaused'), durCtl: $('durCtl'), durText: $('durText'),
     minusBtn: $('minusBtn'), plusBtn: $('plusBtn'), backBtn: $('backBtn'),
     trashBtn: $('trashBtn'), mediaBtn: $('mediaBtn'), tip: $('tip'),
+    muteBtn: $('muteBtn'), muteWaves: $('muteWaves'), muteCross: $('muteCross'),
+    tapToPlay: $('tapToPlay'), tapHint: $('tapHint'),
   };
 
   // Filled in by the server: the limits shared with the desktop app
@@ -592,6 +603,7 @@
     durationMs: 30000, paused: false, elapsed: 0, lastTick: 0,
     ready: false,       // the slide at index is on screen (or known to be broken)
     played: false,      // its video has played through once (pictures: at once)
+    blocked: false,     // the browser refused to start its video: a tap starts it
     pressing: false,    // a header button is held: freeze, like the desktop
     durationDirty: false,   // changed here, so saves carry it (see flushSession)
     items: new Map(),   // index -> {name, path, hold_ms, kind}
@@ -755,6 +767,7 @@
   function loadMedia(i) {
     const seq = ++loadSeq;
     state.ready = false;
+    setBlocked(false);
     clearTimeout(loaderTimer);
     clearTimeout(retryTimer);
     loaderTimer = setTimeout(() => { if (seq === loadSeq) els.loader.hidden = false; }, CONFIG.loader_delay_ms);
@@ -769,6 +782,7 @@
       els.slideImg.hidden = !ok || video;
       els.slideVid.hidden = !ok || !video;
       if (!video) stopVideo();
+      renderMute();
       state.ready = true;
       state.elapsed = 0;
       state.played = !video;     // a video has yet to play through once
@@ -814,10 +828,10 @@
     return video ? "This browser can't play this video's format" : "This browser can't show this picture's format";
   }
 
-  // A video loops; the timer ends the slide (see tick).  It starts with
-  // sound when the browser allows it.
+  // A video loops; the timer ends the slide (see tick).
   function loadVideo(url, settle, onError) {
     const v = els.slideVid;
+    v.muted = mutedPref;
     v.onloadeddata = () => { if (settle(true, true)) playVideo(); };
     v.onerror = onError;
     v.onended = () => {
@@ -829,14 +843,71 @@
     v.load();
   }
 
+  // Start (or resume) the video on screen.  Browsers start one with sound
+  // only after a tap: a refused start is retried muted, and the speaker
+  // shows it.  One refused even muted (Low Power Mode on an iPhone) asks for
+  // a tap, and the slide moves on after its time meanwhile (see tick).
   function playVideo() {
     const v = els.slideVid;
     if (state.paused || v.hidden) return;
-    v.play().catch(() => {
+    const src = v.src;
+    const refused = (e) => e.name === 'NotAllowedError' && v.src === src && !v.hidden;
+    v.play().then(() => setBlocked(false), (e) => {
+      if (!refused(e)) return;
+      if (v.muted) {
+        setBlocked(true);
+        return;
+      }
       v.muted = true;
-      // Autoplay refused even muted: hold it like a picture instead.
-      v.play().catch(() => { state.played = true; });
+      renderMute();
+      v.play().then(() => setBlocked(false), (e2) => { if (refused(e2)) setBlocked(true); });
     });
+  }
+
+  function setBlocked(blocked) {
+    state.blocked = blocked;
+    els.tapToPlay.hidden = !blocked;
+  }
+
+  // The <video> is the truth: a pause from outside the page (the phone's
+  // media controls, unplugged headphones) pauses the slideshow, and a play
+  // from there resumes it, so [PAUSED] and the timer follow the player.
+  // The page's own pauses are told apart: its pause button sets
+  // state.paused first, a video that ends is ended, one being replaced or
+  // removed is not ready or hidden, and one paused while the page is in the
+  // background plays again when it returns (see visibilitychange).
+  els.slideVid.addEventListener('pause', () => {
+    const v = els.slideVid;
+    if (!viewerOpen || v.hidden || v.ended || !state.ready || document.hidden || state.paused) return;
+    setPaused(true);
+  });
+  els.slideVid.addEventListener('play', () => {
+    if (viewerOpen && !els.slideVid.hidden && state.paused) setPaused(false);
+  });
+
+  // Sound on or off for every video, remembered on this device.
+  let mutedPref = false;
+  try { mutedPref = localStorage.getItem('muted') === '1'; } catch (e) { /* storage blocked */ }
+
+  function renderMute() {
+    const v = els.slideVid;
+    const muted = v.hidden ? mutedPref : v.muted;
+    els.muteWaves.toggleAttribute('hidden', muted);
+    els.muteCross.toggleAttribute('hidden', !muted);
+    els.muteBtn.dataset.tip = muted ? 'Sound on (M)' : 'Mute (M)';
+    els.muteBtn.setAttribute('aria-label', muted ? 'Sound on' : 'Mute');
+    if (tipFor === els.muteBtn) hideTip();     // back with the new text as the mouse moves
+  }
+
+  function toggleMute() {
+    const v = els.slideVid;
+    mutedPref = !(v.hidden ? mutedPref : v.muted);
+    try { localStorage.setItem('muted', mutedPref ? '1' : ''); } catch (e) { /* not remembered */ }
+    v.muted = mutedPref;
+    renderMute();
+    // Inside the tap, the browser lets it start, with sound; an iPhone then
+    // allows sound for the videos after it too.
+    if (!v.hidden && v.paused && !v.ended && state.ready && !state.paused) playVideo();
   }
 
   function stopVideo() {
@@ -891,19 +962,34 @@
     if (!state.paused && state.ready && !state.pressing && els.busy.hidden) {
       state.elapsed += dt;
       // The desktop's rule: the slide ends when its time is up, but not
-      // before its animation or video has played through once.
+      // before its animation or video has played through once.  A video
+      // that is not playing although the show runs (its start was refused)
+      // never will, so it gives way a little after its time.
       const item = state.items.get(state.index);
-      const played = state.played && state.elapsed >= (item ? item.hold_ms : 0);
+      const v = els.slideVid;
+      const stuck = !v.hidden && v.paused && !v.ended && state.elapsed >= state.durationMs + 2000;
+      const played = (state.played || stuck) && state.elapsed >= (item ? item.hold_ms : 0);
       if (played && state.elapsed >= state.durationMs) show(state.index + 1);
     }
     raf = requestAnimationFrame(tick);
   }
 
+  function setPaused(paused) {
+    state.paused = paused;
+    renderCaption();
+  }
+
   function togglePause() {
-    state.paused = !state.paused;
+    if (state.blocked) {
+      // Inside the tap, which lets the browser start it, with sound.
+      els.slideVid.muted = mutedPref;
+      renderMute();
+      playVideo();
+      return;
+    }
+    setPaused(!state.paused);
     if (state.paused) els.slideVid.pause();
     else playVideo();
-    renderCaption();
   }
 
   function renderDuration() {
@@ -982,6 +1068,7 @@
   window.addEventListener('pointerup', () => { state.pressing = false; });
   window.addEventListener('pointercancel', () => { state.pressing = false; });
 
+  els.muteBtn.addEventListener('click', toggleMute);
   els.minusBtn.addEventListener('click', () => stepDuration(-1));
   els.plusBtn.addEventListener('click', () => stepDuration(1));
   els.backBtn.addEventListener('click', () => history.back());
@@ -1052,12 +1139,13 @@
     else show(state.index + (delta > 0 ? 1 : -1));
   }, { passive: false });
 
-  // Keys: arrows and space.  Esc does nothing, as on the desktop.
+  // Keys: arrows, space and M.  Esc does nothing, as on the desktop.
   window.addEventListener('keydown', (e) => {
     if (!viewerOpen) return;
     if (e.key === 'ArrowRight') { e.preventDefault(); show(state.index + 1); }
     else if (e.key === 'ArrowLeft') { e.preventDefault(); show(state.index - 1); }
     else if (e.key === ' ' || e.key === 'Spacebar') { e.preventDefault(); togglePause(); }
+    else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); toggleMute(); }
   });
 
   // -- session sync --
@@ -1092,13 +1180,24 @@
 
   window.addEventListener('pagehide', () => flushSession(true));
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') flushSession(true);
-    else if (!viewerOpen && !opening) loadRecents();
+    if (document.visibilityState === 'hidden') {
+      flushSession(true);
+      return;
+    }
+    if (!viewerOpen) {
+      if (!opening) loadRecents();
+      return;
+    }
+    // Phones pause a video while its page is in the background.
+    const v = els.slideVid;
+    if (!state.paused && state.ready && !v.hidden && v.paused && !v.ended) playVideo();
   });
 
   // ---------- boot ----------
 
   setPathBar([HINT]);
+  if (!touchOnly) els.tapHint.textContent = 'Press Space to play';
+  renderMute();
   loadRecents();
 })();
 </script>

@@ -101,6 +101,9 @@ adapter. Open the one on your phone's network, then pick a slideshow:
 
 - Tap the left or right third of the screen, or swipe, to go back or
   forward; tap the middle to pause.
+- The speaker button (or `M`) turns video sound on or off. Browsers start
+  videos with sound only after a tap, so a video may start muted until you
+  tap the speaker.
 - The trash button moves the slide's file to the Recycle Bin or Trash; the
   message that follows has an Undo button (except on macOS, where it asks
   first instead).
