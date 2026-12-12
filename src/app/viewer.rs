@@ -57,11 +57,17 @@ pub struct View {
     pub turns: u8,
 }
 
+/// A file moved to the trash, for undo.
 pub struct Deleted {
-    pub id: u32,
+    /// Its item in this slideshow's collection; None once carried over
+    /// from another slideshow, where the id meant something else.
+    pub id: Option<u32>,
     pub path: PathBuf,
     pub name: String,
 }
+
+/// Deletes that can be undone, at most.
+pub const MAX_UNDO: usize = 100;
 
 /// A slide with no picture yet keeps the previous one on screen this long,
 /// so fast decodes swap instantly instead of flashing black.
@@ -120,7 +126,9 @@ pub struct Viewer {
     pub scrubber: bool,
     /// Rank under the scrubber while it is dragged.
     pub scrub: Option<usize>,
-    undo: Vec<Deleted>,
+    /// Deleted files that Ctrl+Z restores, oldest first.  The app keeps them
+    /// from one slideshow to the next.
+    pub undo: Vec<Deleted>,
     pub toast: Option<(String, Instant)>,
     pub dirty: bool,
     pub session_dirty: bool,
@@ -646,14 +654,18 @@ impl Viewer {
             Reply::Deleted => {}
             Reply::DeleteFailed { id, path, error } => {
                 self.src.coll.restore(id);
-                self.undo.retain(|d| d.id != id);
+                self.undo.retain(|d| d.id != Some(id));
                 self.toast(format!("Could not delete {}: {error}", path.display()));
                 self.plan_needed = true;
             }
             Reply::Restored { id, path } => {
-                self.src.coll.restore(id);
-                self.nav.jump(id);
-                self.went_to(Instant::now());
+                // A file deleted in another slideshow comes back in the
+                // folder only: this one's collection never had it.
+                if let Some(id) = id {
+                    self.src.coll.restore(id);
+                    self.nav.jump(id);
+                    self.went_to(Instant::now());
+                }
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.toast(format!("Restored {name}"));
             }
@@ -829,8 +841,8 @@ impl Viewer {
         self.ops.send(Request::Delete { id, path: path.clone() });
         let hint = if ops::CAN_RESTORE { " — Ctrl+Z to undo" } else { "" };
         self.toast(format!("Moved {name} to the trash{hint}"));
-        self.undo.push(Deleted { id, path, name });
-        if self.undo.len() > 100 {
+        self.undo.push(Deleted { id: Some(id), path, name });
+        if self.undo.len() > MAX_UNDO {
             self.undo.remove(0);
         }
     }

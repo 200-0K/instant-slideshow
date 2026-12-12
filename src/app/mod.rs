@@ -39,7 +39,7 @@ use bench::Bench;
 use chrome::WinState;
 use gfx::Gfx;
 use picker::Picker;
-use viewer::{Action, Viewer};
+use viewer::{Action, Deleted, MAX_UNDO, Viewer};
 
 /// What the UI asked the app to do.
 #[derive(Clone, Debug)]
@@ -152,6 +152,8 @@ pub struct App {
     last_click: Option<Click>,
     /// The finger on the picture, while one is.
     finger: Option<Finger>,
+    /// Deletes that can still be undone, from slideshows left.
+    undo: Vec<Deleted>,
     cursor_hidden: bool,
     resize_cursor: Option<ResizeDirection>,
     deadline: Option<Instant>,
@@ -230,6 +232,7 @@ impl App {
             focused_at: None,
             last_click: None,
             finger: None,
+            undo: Vec::new(),
             cursor_hidden: false,
             resize_cursor: None,
             deadline: None,
@@ -261,7 +264,8 @@ impl App {
     fn show(&mut self, session: Session) {
         self.leave_viewer();
         let bound = self.bound();
-        let v = Viewer::new(session.clone(), &self.state.settings, self.wake.clone(), bound);
+        let mut v = Viewer::new(session.clone(), &self.state.settings, self.wake.clone(), bound);
+        v.undo = std::mem::take(&mut self.undo);
         self.state.upsert(session.clone());
         self.saver.save(move |st| st.upsert(session));
         self.picker.error = None;
@@ -294,6 +298,10 @@ impl App {
             if std::mem::take(&mut v.audio_changed) {
                 self.save_audio(v.audio());
             }
+            // Deletes stay undoable in the next slideshow, whose items are
+            // numbered differently.
+            self.undo.extend(v.undo.drain(..).map(|d| Deleted { id: None, ..d }));
+            self.undo.drain(..self.undo.len().saturating_sub(MAX_UNDO));
             if let Some(gfx) = &mut self.gfx {
                 v.dispose(gfx);
             }

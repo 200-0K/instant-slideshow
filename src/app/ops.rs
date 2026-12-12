@@ -12,9 +12,19 @@ use crate::media::loader::Wake;
 use crate::media::still;
 
 pub enum Request {
-    Delete { id: u32, path: PathBuf },
-    Restore { id: u32, path: PathBuf },
-    Copy { path: PathBuf, format: Format },
+    Delete {
+        id: u32,
+        path: PathBuf,
+    },
+    /// `id`: the item to bring back into the slideshow, if it has one.
+    Restore {
+        id: Option<u32>,
+        path: PathBuf,
+    },
+    Copy {
+        path: PathBuf,
+        format: Format,
+    },
     Reveal(PathBuf),
 }
 
@@ -26,7 +36,7 @@ pub enum Reply {
         error: String,
     },
     Restored {
-        id: u32,
+        id: Option<u32>,
         path: PathBuf,
     },
     RestoreFailed {
