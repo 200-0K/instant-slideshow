@@ -31,7 +31,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, Touch, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Fullscreen, ResizeDirection, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Icon, ResizeDirection, WindowAttributes, WindowId};
 
 use crate::collection::Sort;
 use crate::media::loader::Wake;
@@ -337,7 +337,23 @@ impl App {
         self.saver.save(move |st| st.upsert(session));
         self.picker.error = None;
         self.screen = Screen::Viewer(Box::new(v));
+        self.retitle();
         self.redraw();
+    }
+
+    /// The window's title: what is playing, so that windows and taskbar
+    /// buttons can be told apart.
+    fn title(&self) -> String {
+        match &self.screen {
+            Screen::Viewer(v) => format!("{} — Instant Slideshow", v.session.name()),
+            Screen::Picker => "Instant Slideshow".into(),
+        }
+    }
+
+    fn retitle(&self) {
+        if let Some(g) = &self.gfx {
+            g.window.set_title(&self.title());
+        }
     }
 
     /// Open a folder or file the user picked or dropped, as the start
@@ -390,6 +406,7 @@ impl App {
             // The slideshow just left is now at the top of the list.
             self.picker.scroll_to_top = true;
             self.refresh_recents();
+            self.retitle();
         }
     }
 
@@ -589,7 +606,8 @@ impl App {
         let main = event_loop.primary_monitor().map(|m| (m.position(), m.size(), m.scale_factor()));
         let place = place::opening(self.state.settings.window, &monitors, main);
         let mut attrs = WindowAttributes::default()
-            .with_title("Instant Slideshow")
+            .with_title(self.title())
+            .with_window_icon(window_icon())
             .with_decorations(false)
             .with_visible(false)
             .with_min_inner_size(PhysicalSize::new(360, 240));
@@ -599,6 +617,11 @@ impl App {
             }
             None => attrs.with_inner_size(LogicalSize::new(1280.0, 800.0)),
         };
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs = attrs.with_taskbar_icon(window_icon());
+        }
         let gfx = match Gfx::new(event_loop, attrs) {
             Ok(g) => g,
             Err(e) => {
@@ -1045,6 +1068,23 @@ impl App {
             self.redraw();
             None
         }
+    }
+}
+
+/// The window's icon.  On Windows, the exe's (build.rs puts it there in
+/// every size); elsewhere, drawn from the PNG.
+fn window_icon() -> Option<Icon> {
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::IconExtWindows;
+        Icon::from_resource(1, None).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let png = image::load_from_memory_with_format(include_bytes!("../../assets/icon.png"), image::ImageFormat::Png).ok()?;
+        let png = png.into_rgba8();
+        let (w, h) = png.dimensions();
+        Icon::from_rgba(png.into_raw(), w, h).ok()
     }
 }
 

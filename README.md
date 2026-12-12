@@ -112,6 +112,7 @@ Moving the mouse shows the controls; they stay while the pointer is on
 them. They include a button back to the start screen, the seek bar for
 videos, the slide time (click it for a choice, or scroll over it), the order
 and what to show, and a menu with the actions above and Include subfolders.
+The taskbar shows the name of the folder or list that is playing.
 
 On a touch screen, tap the left or right third of the picture, or swipe, to
 go back or on. Tap the middle to show the controls, and again to pause.
@@ -177,7 +178,9 @@ cargo clippy --all-targets     # lints
 On Linux the binary links only against libc. X11 or Wayland, OpenGL and
 libmpv are loaded at run time, so one build runs on any desktop. The
 Windows exe has the C runtime built in (see `.cargo/config.toml`), so it
-needs no Visual C++ Redistributable.
+needs no Visual C++ Redistributable. `build.rs` gives it its icon
+(`assets/icon.ico`) with the Windows SDK's `rc.exe`; when cross-building
+with MinGW, `windres` does that.
 
 Every push runs the tests on Windows and Linux in GitHub Actions and builds
 the Windows zip (with libmpv from
