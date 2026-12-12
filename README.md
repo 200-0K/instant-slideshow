@@ -163,7 +163,9 @@ cargo clippy --all-targets     # lints
 ```
 
 On Linux the binary links only against libc. X11 or Wayland, OpenGL and
-libmpv are loaded at run time, so one build runs on any desktop.
+libmpv are loaded at run time, so one build runs on any desktop. The
+Windows exe has the C runtime built in (see `.cargo/config.toml`), so it
+needs no Visual C++ Redistributable.
 
 Every push runs the tests on Windows and Linux in GitHub Actions and builds
 the Windows zip (with libmpv from

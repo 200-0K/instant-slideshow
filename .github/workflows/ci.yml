@@ -52,6 +52,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
 
+      # .cargo/config.toml links the C runtime statically: the zip must run
+      # on a PC without the Visual C++ Redistributable.
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Check the exe needs no Visual C++ runtime
+        if: runner.os == 'Windows'
+        run: |
+          $deps = dumpbin /dependents target\release\instant-slideshow.exe
+          $deps
+          if ($deps -match 'vcruntime|msvcp') { throw 'instant-slideshow.exe needs the Visual C++ runtime' }
+
       - name: Linux tarball
         if: runner.os == 'Linux'
         run: |
