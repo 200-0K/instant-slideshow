@@ -62,7 +62,9 @@ pub struct Deleted {
 
 /// A slide with no picture yet keeps the previous one on screen this long,
 /// so fast decodes swap instantly instead of flashing black.
-pub const HOLD_PREVIOUS: Duration = Duration::from_millis(150);
+const HOLD_PREVIOUS: Duration = Duration::from_millis(150);
+/// The same for a video, which takes longer to open than a picture to decode.
+const HOLD_FOR_VIDEO: Duration = Duration::from_secs(1);
 /// A file that cannot be shown is skipped after this long.
 const FAILED_SLIDE: Duration = Duration::from_secs(2);
 /// Chrome stays this long after the last mouse movement, then fades.
@@ -93,7 +95,7 @@ pub struct Viewer {
     /// When the current slide's picture first appeared (the slide clock).
     pub shown_at: Option<Instant>,
     pub nav_at: Instant,
-    /// The last slide drawn with a picture, kept briefly while the next loads.
+    /// The slide whose picture is on screen, kept briefly while the next loads.
     pub last_drawn: Option<u32>,
     pub paused: bool,
     paused_elapsed: Duration,
@@ -221,7 +223,7 @@ impl Viewer {
             self.on_reply(reply);
         }
 
-        self.pump_video(gfx.as_deref_mut(), now);
+        self.pump_video(gfx.as_deref_mut());
 
         let cur = self.nav.current;
         for (&id, p) in &mut self.players {
@@ -248,6 +250,7 @@ impl Viewer {
         {
             self.step(true, now);
         }
+        self.replay_video(now);
         if self.plan_needed {
             self.plan(now);
         }
@@ -272,8 +275,11 @@ impl Viewer {
         {
             at(t);
         }
-        if self.nav.current.is_some_and(|id| !self.has_picture(id)) && now < self.nav_at + HOLD_PREVIOUS {
-            at(self.nav_at + HOLD_PREVIOUS);
+        if self.nav.current.is_some_and(|id| !self.has_picture(id)) && now < self.nav_at + self.hold() {
+            at(self.nav_at + self.hold());
+        }
+        if let Some(t) = self.current_video().and_then(Video::deadline) {
+            at(t);
         }
         let quiet = now.duration_since(self.activity);
         if quiet < CHROME_HOLD {
@@ -349,7 +355,7 @@ impl Viewer {
     pub fn has_picture(&self, id: u32) -> bool {
         if self.src.coll.format(id).is_video() {
             return match &self.video {
-                Some(Ok(v)) => v.item == Some(id) && (v.has_frame || v.error.is_some()),
+                Some(Ok(v)) => v.item == Some(id) && v.has_picture(),
                 Some(Err(_)) => true,
                 None => false,
             };
@@ -357,6 +363,12 @@ impl Viewer {
         self.cache.contains(id)
             || self.cache.failed.contains_key(&id)
             || self.players.get(&id).is_some_and(|p| p.frame().is_some() || p.error.is_some())
+    }
+
+    /// How long the previous slide may stay up while the current one has no
+    /// picture yet.
+    pub fn hold(&self) -> Duration {
+        if self.nav.current.is_some_and(|id| self.src.coll.format(id).is_video()) { HOLD_FOR_VIDEO } else { HOLD_PREVIOUS }
     }
 
     /// The current slide's video, if it is one and it is playing.
@@ -385,8 +397,8 @@ impl Viewer {
         }
     }
 
-    /// Start, stop and advance the video player to match the current slide.
-    fn pump_video(&mut self, gfx: Option<&mut Gfx>, now: Instant) {
+    /// Start and stop the video player to match the current slide.
+    fn pump_video(&mut self, gfx: Option<&mut Gfx>) {
         let cur = self.nav.current.filter(|&id| self.src.coll.format(id).is_video());
         if cur.is_some()
             && self.video.is_none()
@@ -406,17 +418,21 @@ impl Viewer {
             None if video.item.is_some() => video.stop(),
             _ => {}
         }
-        let ch = video.pump(gfx, self.bound);
-        if ch.redraw {
+        if video.pump(gfx, self.bound) {
             self.dirty = true;
         }
-        // A video shorter than the slide plays again until the slide's time
-        // is up (as animations loop); a longer one plays to its end.
-        if ch.ended
+    }
+
+    /// A video shorter than the slide plays again until the slide's time is
+    /// up (as animations loop); a longer one plays to its end.  This looks at
+    /// where the video is, not at it just ending, so a video that ended while
+    /// the slideshow was paused plays again when it resumes.
+    fn replay_video(&mut self, now: Instant) {
+        if !self.paused
             && let Some(at) = self.shown_at
-            && !self.paused
             && now < at + self.duration()
-            && let Some(Ok(v)) = &mut self.video
+            && let Some(v) = self.current_video_mut()
+            && v.eof
         {
             v.restart();
         }
@@ -452,7 +468,8 @@ impl Viewer {
         if moved.is_some() {
             self.went_to(now);
         } else if self.shown_at.is_some() {
-            // Nothing else to show (yet): show this one for another round.
+            // Nothing else to show (yet): show this one for another round
+            // (`replay_video` starts a finished video again).
             self.shown_at = Some(now);
         }
     }

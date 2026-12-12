@@ -1,10 +1,17 @@
 //! Video slides: libmpv decodes (with hardware decoding where it can) and
 //! draws each frame into a texture of ours, which is then shown like any
 //! picture: fitted, zoomed and rotated by the same code.
+//!
+//! mpv's events say nothing about which file they belong to, so they are
+//! told apart by their order: mpv answers our `loadfile` before it starts
+//! that file, and ends one file before it starts the next.  Until the new
+//! file has shown its first frame, what mpv draws is the old file's, so it
+//! goes into a second framebuffer while the first keeps the old picture up.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use glow::HasContext;
 use glutin::display::GlDisplay;
@@ -17,10 +24,16 @@ use super::gfx::Gfx;
 
 const P_DURATION: u64 = 1;
 const P_TIME: u64 = 2;
-const P_PAUSE: u64 = 3;
-const P_EOF: u64 = 4;
-const P_WIDTH: u64 = 5;
-const P_HEIGHT: u64 = 6;
+const P_EOF: u64 = 3;
+const P_WIDTH: u64 = 4;
+const P_HEIGHT: u64 = 5;
+const P_ROTATE: u64 = 6;
+/// Not observed: read once the file plays, to learn whether it has a picture.
+const P_VID: u64 = 7;
+
+/// A file that shows nothing this long after it was asked for is given up,
+/// so the slideshow never stops on it.
+const STALL: Duration = Duration::from_secs(10);
 
 /// The framebuffer mpv draws into, and its texture.
 struct Target {
@@ -29,11 +42,32 @@ struct Target {
     size: (u32, u32),
 }
 
+/// How far mpv has got with the file we asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    /// Asked for (or about to be); mpv's events are still the old file's.
+    Waiting,
+    /// mpv took the `loadfile`: the next file it starts is ours.
+    Starting,
+    /// mpv plays our file: its events are ours.
+    Playing,
+    /// Our file ended, failed or was stopped (or none was asked for).
+    Done,
+}
+
 pub struct Video {
     // Dropped before `mpv`, as libmpv requires.
     render: Option<Render>,
     mpv: Mpv,
-    target: Option<Target>,
+    /// mpv draws into the back framebuffer, which becomes the front (shown)
+    /// one once it holds a frame of the current file.
+    targets: [Option<Target>; 2],
+    front: usize,
+    /// The item whose frame the front framebuffer holds: the current one,
+    /// or, while that opens, the one before (for the viewer to hold).
+    shown: Option<u32>,
+    /// The front frame is the current file's since it was (re)loaded.
+    fresh: bool,
     frame_ready: Arc<AtomicBool>,
     /// mpv has a frame for us that is not drawn yet.
     frame_due: bool,
@@ -41,26 +75,27 @@ pub struct Video {
     /// The collection item playing (or about to).
     pub item: Option<u32>,
     pending: Option<String>,
+    /// Tags each `loadfile`, so mpv's answer to an older one is ignored.
+    load_tag: u64,
+    phase: Phase,
+    /// Our file plays and has a picture: what mpv draws now is its own.
+    live: bool,
+    asked_at: Instant,
     pub duration: f64,
     pub position: f64,
-    pub paused: bool,
-    pub size: Option<(u32, u32)>,
+    /// Played to the end: mpv holds the last frame.
+    pub eof: bool,
+    /// The file has sound but no picture.
+    pub no_video: bool,
+    /// The picture's size as mpv outputs it, and how far mpv turns it
+    /// (degrees clockwise).  Kept from file to file: mpv only reports
+    /// changes, so the next file of the same size reports nothing.
+    out: (i64, i64, i64),
     pub error: Option<String>,
     /// Times it played to the end since it was loaded.
     pub plays: u32,
-    pub has_frame: bool,
-    /// mpv opened the current file (it may have no video track).
-    loaded: bool,
     pub volume: f64,
     pub muted: bool,
-}
-
-/// What changed in one pump.
-#[derive(Default)]
-pub struct Changes {
-    pub redraw: bool,
-    /// Played to the end just now.
-    pub ended: bool,
 }
 
 impl Video {
@@ -71,8 +106,13 @@ impl Video {
         let options = [
             ("vo", "libmpv"),
             ("hwdec", "auto-safe"),
-            // Hold the last frame at the end; the slideshow decides what next.
+            // Hold the last frame at the end, still playing: the slideshow
+            // decides what comes next, and seeking back plays on.
             ("keep-open", "yes"),
+            ("keep-open-pause", "no"),
+            // Hand each frame over when it is due rather than 50 ms early,
+            // so drawing it never has to wait (see `Render::render`).
+            ("video-timing-offset", "0"),
             ("idle", "yes"),
             ("config", "no"),
             ("terminal", "no"),
@@ -94,30 +134,36 @@ impl Video {
         for (id, name, v) in [
             (P_DURATION, "duration", Value::Double(0.0)),
             (P_TIME, "time-pos", Value::Double(0.0)),
-            (P_PAUSE, "pause", Value::Flag(false)),
             (P_EOF, "eof-reached", Value::Flag(false)),
             (P_WIDTH, "dwidth", Value::Int(0)),
             (P_HEIGHT, "dheight", Value::Int(0)),
+            (P_ROTATE, "video-out-params/rotate", Value::Int(0)),
         ] {
             mpv.observe(id, name, &v)?;
         }
         Ok(Video {
             render: None,
             mpv,
-            target: None,
+            targets: [None, None],
+            front: 0,
+            shown: None,
+            fresh: false,
             frame_ready: Arc::new(AtomicBool::new(false)),
             frame_due: false,
             wake,
             item: None,
             pending: None,
+            load_tag: 0,
+            phase: Phase::Done,
+            live: false,
+            asked_at: Instant::now(),
             duration: 0.0,
             position: 0.0,
-            paused: false,
-            size: None,
+            eof: false,
+            no_video: false,
+            out: (0, 0, 0),
             error: None,
             plays: 0,
-            has_frame: false,
-            loaded: false,
             volume: volume.clamp(0.0, 100.0),
             muted,
         })
@@ -125,43 +171,48 @@ impl Video {
 
     pub fn load(&mut self, id: u32, path: &Path) {
         self.item = Some(id);
+        self.fresh = false;
         self.pending = Some(path.to_string_lossy().into_owned());
+        self.load_tag += 1;
+        self.phase = Phase::Waiting;
+        self.live = false;
+        self.asked_at = Instant::now();
         self.duration = 0.0;
         self.position = 0.0;
-        self.size = None;
+        self.eof = false;
+        self.no_video = false;
         self.error = None;
         self.plays = 0;
-        self.has_frame = false;
-        self.loaded = false;
-        self.frame_due = false;
-        self.paused = false;
     }
 
     /// Stop and let go of the file (it may be about to be deleted).
     pub fn stop(&mut self) {
         if self.item.take().is_some() {
-            let _ = self.mpv.command(&["stop"]);
+            let _ = self.mpv.command(0, &["stop"]);
         }
         self.pending = None;
-        self.has_frame = false;
-        self.loaded = false;
+        self.phase = Phase::Done;
+        self.live = false;
     }
 
+    /// mpv never pauses or resumes by itself (`keep-open-pause=no`), so
+    /// this is the one place its pause state is decided.
     pub fn set_pause(&mut self, paused: bool) {
-        self.paused = paused;
         let _ = self.mpv.set_flag("pause", paused);
     }
 
     /// Jump to `seconds`; `exact` for the final position of a drag.
     pub fn seek(&mut self, seconds: f64, exact: bool) {
         let t = format!("{:.3}", seconds.max(0.0));
-        let _ = self.mpv.command_async(&["seek", &t, if exact { "absolute+exact" } else { "absolute+keyframes" }]);
+        let _ = self.mpv.command(0, &["seek", &t, if exact { "absolute+exact" } else { "absolute+keyframes" }]);
         self.position = seconds;
     }
 
+    /// Play from the start.
     pub fn restart(&mut self) {
-        let _ = self.mpv.command(&["seek", "0", "absolute+exact"]);
+        let _ = self.mpv.command(0, &["seek", "0", "absolute+exact"]);
         self.set_pause(false);
+        self.eof = false;
     }
 
     pub fn set_muted(&mut self, muted: bool) {
@@ -174,41 +225,30 @@ impl Video {
         let _ = self.mpv.set_double("volume", self.volume);
     }
 
+    /// Whether the current file shows something: its own frame, or why it
+    /// has none.
+    pub fn has_picture(&self) -> bool {
+        self.item.is_some() && (self.fresh || self.no_video || self.error.is_some())
+    }
+
+    /// When the current file is given up if it still shows nothing.
+    pub fn deadline(&self) -> Option<Instant> {
+        (self.item.is_some() && !self.has_picture()).then_some(self.asked_at + STALL)
+    }
+
     /// Handle mpv's events and draw a new frame if one is due.  `bound` is
-    /// the largest size the frame needs (the screen).
-    pub fn pump(&mut self, gfx: Option<&mut Gfx>, bound: (u32, u32)) -> Changes {
-        let mut ch = Changes::default();
+    /// the largest size the frame needs (the screen).  Returns whether the
+    /// slide needs drawing again.
+    pub fn pump(&mut self, gfx: Option<&mut Gfx>, bound: (u32, u32)) -> bool {
+        let mut redraw = false;
         while let Some(ev) = self.mpv.next_event() {
-            match ev {
-                Event::FileLoaded => {
-                    // Only once the current file was sent: an earlier one's
-                    // event may still be queued.
-                    self.loaded = self.item.is_some() && self.pending.is_none();
-                    ch.redraw = true;
-                }
-                Event::EndFile { error: Some(e) } if self.item.is_some() => {
-                    self.error = Some(e);
-                    ch.redraw = true;
-                }
-                Event::EndFile { .. } | Event::Shutdown => {}
-                Event::Property { id, value } => {
-                    match (id, value) {
-                        (P_DURATION, Value::Double(d)) => self.duration = d,
-                        (P_TIME, Value::Double(t)) => self.position = t,
-                        (P_PAUSE, Value::Flag(p)) => self.paused = p,
-                        (P_EOF, Value::Flag(true)) if self.item.is_some() && (self.has_frame || self.loaded) => {
-                            self.plays += 1;
-                            ch.ended = true;
-                        }
-                        (P_WIDTH, Value::Int(w)) if w > 0 => self.size = Some((w as u32, self.size.map_or(0, |s| s.1))),
-                        (P_HEIGHT, Value::Int(h)) if h > 0 => self.size = Some((self.size.map_or(0, |s| s.0), h as u32)),
-                        _ => {}
-                    }
-                    ch.redraw = true;
-                }
-            }
+            redraw |= self.on_event(ev);
         }
-        let Some(gfx) = gfx else { return ch };
+        if self.deadline().is_some_and(|t| Instant::now() >= t) {
+            self.error = Some(format!("no picture after {} seconds", STALL.as_secs()));
+            redraw = true;
+        }
+        let Some(gfx) = gfx else { return redraw };
         if self.render.is_none() {
             let display = gfx.display.clone();
             let ready = self.frame_ready.clone();
@@ -221,46 +261,129 @@ impl Video {
                 Ok(r) => self.render = Some(r),
                 Err(e) => {
                     self.error = Some(e);
-                    return ch;
+                    return true;
                 }
             }
         }
         // The render context must exist before a file is loaded.
-        if let Some(path) = self.pending.take() {
-            if let Err(e) = self.mpv.command(&["loadfile", &path, "replace"]) {
-                self.error = Some(e);
-            }
-            let _ = self.mpv.set_flag("pause", false);
+        if let Some(path) = self.pending.take()
+            && let Err(e) = self.mpv.command(self.load_tag, &["loadfile", &path, "replace"])
+        {
+            self.error = Some(e);
+            self.phase = Phase::Done;
         }
         if self.frame_ready.swap(false, Ordering::AcqRel) && self.render.as_ref().is_some_and(Render::update) {
             self.frame_due = true;
         }
-        // Draw at once: mpv waits only briefly for each frame.  Until the
-        // picture size is known, draw at the bound's size.
-        if self.frame_due && self.item.is_some() {
-            let size = self.size.filter(|s| s.0 > 0 && s.1 > 0).map_or(bound, |s| fit(s, bound, false));
-            let (fbo, (w, h)) = self.target(gfx, size);
-            clean_state(&gfx.gl);
-            if let Some(render) = &self.render
-                && let Err(e) = render.render(fbo, w, h)
-            {
-                log::warn!("{e}");
-            }
-            // SAFETY: restore the default framebuffer for egui.
-            unsafe { gfx.gl.bind_framebuffer(glow::FRAMEBUFFER, None) };
-            self.frame_due = false;
-            self.has_frame = true;
-            ch.redraw = true;
+        let size = self.frame_size(bound);
+        // A new size (the file's, or the screen's) needs the frame again.
+        if self.live && self.targets[self.front].as_ref().is_some_and(|t| t.size != size) {
+            self.frame_due = true;
         }
-        ch
+        // Draw whatever mpv hands over, even an old file's frame: mpv waits
+        // for each frame to be taken before it moves on.
+        if self.frame_due {
+            self.frame_due = false;
+            redraw |= self.draw(gfx, size);
+        }
+        redraw
     }
 
-    /// The framebuffer for frames of `size`, (re)made as needed.
-    fn target(&mut self, gfx: &mut Gfx, size: (u32, u32)) -> (u32, (u32, u32)) {
-        if let Some(t) = &self.target
+    fn on_event(&mut self, ev: Event) -> bool {
+        match ev {
+            Event::CommandReply { tag, error } if tag == self.load_tag && self.phase == Phase::Waiting => match error {
+                Some(e) => {
+                    self.error = Some(e);
+                    self.phase = Phase::Done;
+                }
+                None => self.phase = Phase::Starting,
+            },
+            Event::StartFile if self.phase == Phase::Starting => self.phase = Phase::Playing,
+            Event::EndFile { error } if self.phase == Phase::Playing => {
+                self.phase = Phase::Done;
+                self.live = false;
+                if error.is_some() {
+                    self.error = error;
+                }
+            }
+            // Its first frame is up if it has a picture: ask whether it has.
+            Event::PlaybackRestart if self.phase == Phase::Playing && !self.live && !self.no_video => {
+                let _ = self.mpv.get(P_VID, "vid", &Value::Str(String::new()));
+            }
+            Event::Property { id, value } => self.on_property(id, value),
+            _ => return false,
+        }
+        true
+    }
+
+    fn on_property(&mut self, id: u64, value: Value) {
+        let int = |v: Value| if let Value::Int(n) = v { n } else { 0 };
+        match (id, value) {
+            (P_WIDTH, v) => self.out.0 = int(v),
+            (P_HEIGHT, v) => self.out.1 = int(v),
+            (P_ROTATE, v) => self.out.2 = int(v),
+            // The rest describe the file playing, which may not be ours yet.
+            _ if self.phase != Phase::Playing => {}
+            (P_DURATION, Value::Double(d)) => self.duration = d,
+            (P_TIME, Value::Double(t)) => self.position = t,
+            (P_EOF, Value::Flag(eof)) => {
+                if eof && !self.eof {
+                    self.plays += 1;
+                }
+                self.eof = eof;
+            }
+            // A track number, or "no"; "auto" means the file is already
+            // ending (it failed), and the error follows.
+            (P_VID, Value::Str(vid)) => {
+                self.no_video = vid == "no";
+                // From now on mpv draws this file: draw its first frame.
+                self.live = vid.parse::<u32>().is_ok();
+                self.frame_due |= self.live;
+            }
+            _ => {}
+        }
+    }
+
+    /// The size to draw frames at: the picture's own, turned as mpv turns
+    /// it, within `bound`.
+    fn frame_size(&self, bound: (u32, u32)) -> (u32, u32) {
+        let (w, h, rotate) = self.out;
+        let (w, h) = if rotate.rem_euclid(180) == 90 { (h, w) } else { (w, h) };
+        if w > 0 && h > 0 { fit((w as u32, h as u32), bound, false) } else { bound }
+    }
+
+    /// Draw mpv's frame into the back framebuffer; once mpv draws the
+    /// current file, that becomes the front one.  Returns whether the shown
+    /// frame changed.
+    fn draw(&mut self, gfx: &mut Gfx, size: (u32, u32)) -> bool {
+        let back = 1 - self.front;
+        let fbo = self.target(gfx, back, size);
+        let Some(render) = &self.render else { return false };
+        clean_state(&gfx.gl);
+        let drawn = render.render(fbo, size.0, size.1);
+        // SAFETY: restore the default framebuffer for egui.
+        unsafe { gfx.gl.bind_framebuffer(glow::FRAMEBUFFER, None) };
+        match drawn {
+            Err(e) => {
+                log::warn!("{e}");
+                false
+            }
+            Ok(()) if self.live => {
+                self.front = back;
+                self.shown = self.item;
+                self.fresh = true;
+                true
+            }
+            Ok(()) => false,
+        }
+    }
+
+    /// Framebuffer `slot` for frames of `size`, (re)made as needed.
+    fn target(&mut self, gfx: &mut Gfx, slot: usize, size: (u32, u32)) -> u32 {
+        if let Some(t) = &self.targets[slot]
             && t.size == size
         {
-            return (t.fbo.0.get(), size);
+            return t.fbo.0.get();
         }
         let gl = gfx.gl.clone();
         // SAFETY: plain object creation on the current context.
@@ -293,7 +416,7 @@ impl Video {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             (fbo, tex)
         };
-        let id = match self.target.take() {
+        let id = match self.targets[slot].take() {
             Some(old) => {
                 // SAFETY: the old framebuffer is ours and unused now.
                 unsafe { gl.delete_framebuffer(old.fbo) };
@@ -302,20 +425,28 @@ impl Video {
             }
             None => gfx.painter.register_native_texture(tex),
         };
-        self.target = Some(Target { fbo, id, size });
-        (fbo.0.get(), size)
+        self.targets[slot] = Some(Target { fbo, id, size });
+        fbo.0.get()
     }
 
-    /// The frame to draw, and the size to lay it out at.
-    pub fn texture(&self) -> Option<(egui::TextureId, (u32, u32))> {
-        let t = self.target.as_ref()?;
-        (self.has_frame && self.item.is_some()).then(|| (t.id, self.size.unwrap_or(t.size)))
+    /// The current file's frame, if `id` is the current file and it has
+    /// one, and the size to lay it out at.  None once the file failed, so
+    /// the viewer says why instead.
+    pub fn picture(&self, id: u32) -> Option<(egui::TextureId, (u32, u32))> {
+        if self.item == Some(id) && self.fresh && self.error.is_none() { self.held(id) } else { None }
+    }
+
+    /// The last frame drawn of `id`, to hold on screen while the next file
+    /// (or `id` again, from the start) opens.
+    pub fn held(&self, id: u32) -> Option<(egui::TextureId, (u32, u32))> {
+        let t = self.targets[self.front].as_ref()?;
+        (self.shown == Some(id)).then_some((t.id, t.size))
     }
 
     /// Free the GL objects (on the GL thread).
     pub fn dispose(mut self, gfx: &mut Gfx) {
         self.render = None;
-        if let Some(t) = self.target.take() {
+        for t in self.targets.iter_mut().filter_map(Option::take) {
             // SAFETY: ours, and no longer drawn.
             unsafe { gfx.gl.delete_framebuffer(t.fbo) };
             gfx.painter.free_texture(t.id);
@@ -323,11 +454,11 @@ impl Video {
     }
 }
 
-/// mpv sets the state each of its passes needs, but some of its steps
-/// (clearing, copying a cached frame) assume state egui leaves changed.
+/// libmpv expects OpenGL's default state for these; egui leaves them changed.
 fn clean_state(gl: &glow::Context) {
     // SAFETY: plain state changes on the current context.
     unsafe {
+        gl.disable(glow::BLEND);
         gl.disable(glow::SCISSOR_TEST);
         gl.disable(glow::FRAMEBUFFER_SRGB);
         gl.color_mask(true, true, true, true);

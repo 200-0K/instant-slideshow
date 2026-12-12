@@ -13,7 +13,7 @@ use crate::store;
 use super::Cmd;
 use super::slides::Img;
 use super::texture::Texture;
-use super::viewer::{Action, HOLD_PREVIOUS, Viewer, filter_label};
+use super::viewer::{Action, Viewer, filter_label};
 
 pub const BAR_HEIGHT: f32 = 38.0;
 const ACCENT: Color32 = Color32::from_rgb(90, 160, 255);
@@ -30,8 +30,9 @@ impl Viewer {
         let rect = ui.max_rect();
         let ctx = ui.ctx().clone();
         self.dirty = false;
-        let drawn = self.draw_media(ui, rect, now);
-        if !drawn {
+        if !self.draw_media(ui, rect, now) {
+            // Only a picture that is on screen may be held for the next.
+            self.last_drawn = None;
             self.draw_message(ui, rect, now);
         }
         let alpha = self.chrome_alpha(now);
@@ -60,9 +61,9 @@ impl Viewer {
     /// The texture to show for `id` and the size to lay it out at.
     fn visual(&self, id: u32) -> Option<(egui::TextureId, (u32, u32))> {
         if let Some(Ok(v)) = &self.video
-            && v.item == Some(id)
+            && let Some(t) = v.picture(id)
         {
-            return v.texture();
+            return Some(t);
         }
         if let Some(p) = self.players.get(&id)
             && let Some(Img::Gpu(t)) = p.frame()
@@ -77,20 +78,33 @@ impl Viewer {
         self.cache.thumbs.get(&id).and_then(Img::texture).map(|t: &Texture| (t.id, t.size))
     }
 
+    /// What stays on screen of slide `id` while the next one opens: its
+    /// picture or, for a video, its last frame.
+    fn held(&self, id: u32) -> Option<(egui::TextureId, (u32, u32))> {
+        if let Some(Ok(v)) = &self.video
+            && let Some(t) = v.held(id)
+        {
+            return Some(t);
+        }
+        self.visual(id)
+    }
+
     /// Draw the current slide (or, briefly, the previous one).  Returns
     /// false when there is nothing to draw.
     fn draw_media(&mut self, ui: &mut egui::Ui, rect: Rect, now: Instant) -> bool {
         let Some(cur) = self.nav.current else { return false };
-        let (id, view) = if self.visual(cur).is_some() {
-            (cur, self.view)
-        } else if now < self.nav_at + HOLD_PREVIOUS && self.last_drawn.is_some_and(|l| self.visual(l).is_some()) {
-            (self.last_drawn.unwrap_or(cur), Default::default())
+        let (is_cur, (tex_id, size), view) = if let Some(v) = self.visual(cur) {
+            (true, v, self.view)
+        } else if !self.has_picture(cur)
+            && now < self.nav_at + self.hold()
+            && let Some(v) = self.last_drawn.and_then(|l| self.held(l))
+        {
+            (false, v, Default::default())
         } else {
             return false;
         };
-        let Some((tex, size)) = self.visual(id) else { return false };
-        let (tex_id, turns) = (tex, view.turns);
-        if id == cur {
+        let turns = view.turns;
+        if is_cur {
             self.last_drawn = Some(cur);
             self.cache.touch(cur);
         }
@@ -101,7 +115,7 @@ impl Viewer {
         // Keep the picture on screen: it may not be panned past its edges.
         let limit = ((shown - rect.size()) * 0.5).max(Vec2::ZERO);
         let pan = view.pan.clamp(-limit, limit);
-        if id == cur {
+        if is_cur {
             self.view.pan = pan;
             self.stage_center = Some(rect.center());
         }
@@ -132,7 +146,9 @@ impl Viewer {
                     (format!("Cannot show {name}"), e.clone())
                 } else if let Some(e) = coll.format(id).is_video().then(|| self.video_error()).flatten() {
                     (format!("Cannot play {name}"), e.to_owned())
-                } else if now >= self.nav_at + HOLD_PREVIOUS {
+                } else if self.current_video().is_some_and(|v| v.no_video) {
+                    (name, "Sound only".to_owned())
+                } else if now >= self.nav_at + self.hold() {
                     (name, "Loading…".to_owned())
                 } else {
                     return;

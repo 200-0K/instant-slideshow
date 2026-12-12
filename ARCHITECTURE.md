@@ -72,7 +72,7 @@ milliseconds while the full decode runs.
   for free. Longer ones are *streamed*: the decoder runs a bounded channel
   ahead of playback and decodes the file again for each loop. Frames are
   never dropped.
-- Video is mpv's business; it draws into one framebuffer of ours.
+- Video is mpv's business; it draws into two framebuffers of ours.
 
 **Video through libmpv, loaded on demand.** `media/mpv.rs` binds the few
 functions used, through `libloading`, when the first video appears. mpv
@@ -81,6 +81,23 @@ drawn like any picture, so zoom, rotation and fit are shared. Hardware
 decoding is `auto-safe`. On software OpenGL (llvmpipe and the like) the
 `gpu-dumb-mode` option is set, because mpv's full pipeline renders black
 frames there at random.
+
+- Frames are drawn on the window's thread, so every other call to mpv is
+  asynchronous: a synchronous one can wait on mpv while mpv waits for its
+  frame, which drops frames. Rendering never waits for a frame's display
+  time either (`video-timing-offset=0`).
+- mpv's events do not say which file they are about. `video.rs` tells them
+  apart by order: mpv answers our `loadfile` (tagged), then ends the old
+  file, then starts ours.
+- Until the new file's first frame is up, whatever mpv draws is the old
+  file's. It goes into the second framebuffer while the first keeps the
+  previous picture on screen, for up to a second, then "Loading…".
+- A file without a picture says "Sound only" and runs on the slide clock; a
+  file that shows nothing within 10 seconds counts as failed, so the
+  slideshow never stops on it.
+- mpv keeps the last frame at the end of a file and stays unpaused
+  (`keep-open-pause=no`): the viewer alone decides about pause, replays and
+  moving on.
 
 **One settings file, many writers.** The window and the web server may run
 at the same time. Every change goes through `Store::edit`, a locked

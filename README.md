@@ -16,7 +16,8 @@ files or a million. It is written in Rust and draws with OpenGL.
   - Phone photos are shown upright.
 - **Playback rules.** Each slide shows for its slide time. An animation or a
   video always plays to its end first, then loops until the slide time is up.
-  Slides change instantly, with no transition.
+  A video file with only sound plays with its name on screen. Slides change
+  instantly, with no transition.
 - **Sources.** A folder (with or without subfolders), a list of files
   (`.txt`, `.m3u`, `.m3u8`: one path or `file://` URI per line, `#` lines
   skipped), or one file (its folder plays, starting there).

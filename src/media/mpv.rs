@@ -4,6 +4,12 @@
 //! properties, events) and the OpenGL render API, which draws video frames
 //! into a texture of ours.  Without libmpv the app still works; videos show
 //! a message instead.
+//!
+//! Frames are drawn on the thread that runs the window, which libmpv calls
+//! the render thread.  Only calls libmpv documents as safe there are bound:
+//! commands and property changes are asynchronous.  A synchronous call can
+//! wait on mpv while mpv waits for its frame to be drawn; it gives up after
+//! 200 ms and drops the frame, which shows as stutter and black frames.
 
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -63,8 +69,11 @@ const FORMAT_DOUBLE: c_int = 5;
 
 const EVENT_NONE: c_int = 0;
 const EVENT_SHUTDOWN: c_int = 1;
+const EVENT_GET_PROPERTY_REPLY: c_int = 3;
+const EVENT_COMMAND_REPLY: c_int = 5;
+const EVENT_START_FILE: c_int = 6;
 const EVENT_END_FILE: c_int = 7;
-const EVENT_FILE_LOADED: c_int = 8;
+const EVENT_PLAYBACK_RESTART: c_int = 21;
 const EVENT_PROPERTY_CHANGE: c_int = 22;
 
 const END_FILE_REASON_ERROR: c_int = 4;
@@ -74,6 +83,7 @@ const RENDER_PARAM_API_TYPE: c_int = 1;
 const RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 const RENDER_PARAM_OPENGL_FBO: c_int = 3;
 const RENDER_PARAM_FLIP_Y: c_int = 4;
+const RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 const RENDER_UPDATE_FRAME: u64 = 1;
 
 macro_rules! functions {
@@ -101,9 +111,9 @@ functions! {
     initialize: fn(Handle) -> c_int;
     terminate_destroy: fn(Handle);
     set_option_string: fn(Handle, *const c_char, *const c_char) -> c_int;
-    command: fn(Handle, *mut *const c_char) -> c_int;
     command_async: fn(Handle, u64, *mut *const c_char) -> c_int;
-    set_property: fn(Handle, *const c_char, c_int, *mut c_void) -> c_int;
+    set_property_async: fn(Handle, u64, *const c_char, c_int, *mut c_void) -> c_int;
+    get_property_async: fn(Handle, u64, *const c_char, c_int) -> c_int;
     observe_property: fn(Handle, u64, *const c_char, c_int) -> c_int;
     wait_event: fn(Handle, c_double) -> *mut RawEvent;
     set_wakeup_callback: fn(Handle, Option<extern "C" fn(*mut c_void)>, *mut c_void);
@@ -182,13 +192,34 @@ pub enum Value {
     None,
 }
 
+impl Value {
+    fn format(&self) -> c_int {
+        match self {
+            Value::Flag(_) => FORMAT_FLAG,
+            Value::Int(_) => FORMAT_INT64,
+            Value::Double(_) => FORMAT_DOUBLE,
+            Value::Str(_) => FORMAT_STRING,
+            Value::None => FORMAT_NONE,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Event {
-    FileLoaded,
+    /// An asynchronous command finished; `tag` is what it was sent with.
+    CommandReply {
+        tag: u64,
+        error: Option<String>,
+    },
+    /// mpv started playing the next file.
+    StartFile,
     /// Playback of a file ended; `error` says why if it failed.
     EndFile {
         error: Option<String>,
     },
+    /// Playback started after loading or seeking: the first frame is shown.
+    PlaybackRestart,
+    /// An observed property changed, or a `get` finished (`id` is its tag).
     Property {
         id: u64,
         value: Value,
@@ -251,50 +282,49 @@ impl Mpv {
         if r < 0 { Err(self.error(r)) } else { Ok(()) }
     }
 
-    /// Run a command, e.g. `["loadfile", path]`.
-    pub fn command(&self, args: &[&str]) -> Result<(), String> {
+    /// Start a command, e.g. `["loadfile", path]`; its outcome arrives as
+    /// `Event::CommandReply` with this `tag`.
+    pub fn command(&self, tag: u64, args: &[&str]) -> Result<(), String> {
         let owned: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
         let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
-        // SAFETY: a NULL-terminated array of C strings that outlive the call.
-        self.check(unsafe { (self.lib.fns.command)(self.h, ptrs.as_mut_ptr()) })
-    }
-
-    /// Run a command without waiting for it (seeking while dragging).
-    pub fn command_async(&self, args: &[&str]) -> Result<(), String> {
-        let owned: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
-        let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
-        ptrs.push(std::ptr::null());
-        // SAFETY: as `command`; mpv copies the arguments before returning.
-        self.check(unsafe { (self.lib.fns.command_async)(self.h, 0, ptrs.as_mut_ptr()) })
+        // SAFETY: a NULL-terminated array of C strings; mpv copies them
+        // before returning.
+        self.check(unsafe { (self.lib.fns.command_async)(self.h, tag, ptrs.as_mut_ptr()) })
     }
 
     pub fn set_flag(&self, name: &str, v: bool) -> Result<(), String> {
         let mut x: c_int = v.into();
-        let n = cstr(name);
-        // SAFETY: FORMAT_FLAG takes a pointer to an int.
-        self.check(unsafe { (self.lib.fns.set_property)(self.h, n.as_ptr(), FORMAT_FLAG, (&raw mut x).cast()) })
+        // SAFETY: FORMAT_FLAG takes a pointer to an int, copied by mpv.
+        unsafe { self.set(name, FORMAT_FLAG, (&raw mut x).cast()) }
     }
 
     pub fn set_double(&self, name: &str, v: f64) -> Result<(), String> {
         let mut x: c_double = v;
+        // SAFETY: FORMAT_DOUBLE takes a pointer to a double, copied by mpv.
+        unsafe { self.set(name, FORMAT_DOUBLE, (&raw mut x).cast()) }
+    }
+
+    /// SAFETY: `data` must point to a value of `format`.
+    unsafe fn set(&self, name: &str, format: c_int, data: *mut c_void) -> Result<(), String> {
         let n = cstr(name);
-        // SAFETY: FORMAT_DOUBLE takes a pointer to a double.
-        self.check(unsafe { (self.lib.fns.set_property)(self.h, n.as_ptr(), FORMAT_DOUBLE, (&raw mut x).cast()) })
+        // SAFETY: per the caller; mpv copies the name and the value.
+        self.check(unsafe { (self.lib.fns.set_property_async)(self.h, 0, n.as_ptr(), format, data) })
+    }
+
+    /// Read `name` (in the format of `value`); it arrives as
+    /// `Event::Property { id, .. }`.
+    pub fn get(&self, id: u64, name: &str, value: &Value) -> Result<(), String> {
+        let n = cstr(name);
+        // SAFETY: plain call; mpv copies the name.
+        self.check(unsafe { (self.lib.fns.get_property_async)(self.h, id, n.as_ptr(), value.format()) })
     }
 
     /// Report changes of `name` as `Event::Property { id, .. }`.
     pub fn observe(&self, id: u64, name: &str, value: &Value) -> Result<(), String> {
-        let format = match value {
-            Value::Flag(_) => FORMAT_FLAG,
-            Value::Int(_) => FORMAT_INT64,
-            Value::Double(_) => FORMAT_DOUBLE,
-            Value::Str(_) => FORMAT_STRING,
-            Value::None => FORMAT_NONE,
-        };
         let n = cstr(name);
         // SAFETY: plain call; mpv copies the name.
-        self.check(unsafe { (self.lib.fns.observe_property)(self.h, id, n.as_ptr(), format) })
+        self.check(unsafe { (self.lib.fns.observe_property)(self.h, id, n.as_ptr(), value.format()) })
     }
 
     /// The next pending event, without waiting.
@@ -306,16 +336,24 @@ impl Mpv {
             match ev.event_id {
                 EVENT_NONE => return None,
                 EVENT_SHUTDOWN => return Some(Event::Shutdown),
-                EVENT_FILE_LOADED => return Some(Event::FileLoaded),
+                EVENT_COMMAND_REPLY => {
+                    let error = (ev.error < 0).then(|| self.error(ev.error));
+                    return Some(Event::CommandReply { tag: ev.reply_userdata, error });
+                }
+                EVENT_START_FILE => return Some(Event::StartFile),
                 EVENT_END_FILE => {
                     // SAFETY: END_FILE carries an mpv_event_end_file.
                     let end = unsafe { &*(ev.data as *const RawEndFile) };
                     let error = (end.reason == END_FILE_REASON_ERROR).then(|| self.error(end.error));
                     return Some(Event::EndFile { error });
                 }
-                EVENT_PROPERTY_CHANGE => {
-                    // SAFETY: PROPERTY_CHANGE carries an mpv_event_property
-                    // whose data matches its format (or is NULL).
+                EVENT_PLAYBACK_RESTART => return Some(Event::PlaybackRestart),
+                EVENT_PROPERTY_CHANGE | EVENT_GET_PROPERTY_REPLY => {
+                    if ev.error < 0 || ev.data.is_null() {
+                        return Some(Event::Property { id: ev.reply_userdata, value: Value::None });
+                    }
+                    // SAFETY: both carry an mpv_event_property whose data
+                    // matches its format (or is NULL).
                     let p = unsafe { &*(ev.data as *const RawProperty) };
                     let value = unsafe {
                         match p.format {
@@ -404,15 +442,19 @@ impl Render {
     }
 
     /// Draw the current frame into framebuffer `fbo` of `w`×`h` pixels,
-    /// top row at y = 0 (as textures are sampled).
+    /// top row at y = 0 (as textures are sampled).  Returns at once: mpv
+    /// hands over each frame when it is due (`video-timing-offset=0`), so
+    /// there is nothing to wait for, and waiting would stall the window.
     pub fn render(&self, fbo: u32, w: u32, h: u32) -> Result<(), String> {
         let mut target = GlFbo { fbo: fbo as c_int, w: w as c_int, h: h as c_int, internal_format: 0 };
         // Unflipped, mpv puts the picture's top row at y = 0 of a framebuffer
         // object: texel row 0, which is the top as egui samples textures.
         let mut flip: c_int = 0;
+        let mut block: c_int = 0;
         let mut params = [
             RenderParam { kind: RENDER_PARAM_OPENGL_FBO, data: (&raw mut target).cast() },
             RenderParam { kind: RENDER_PARAM_FLIP_Y, data: (&raw mut flip).cast() },
+            RenderParam { kind: RENDER_PARAM_BLOCK_FOR_TARGET_TIME, data: (&raw mut block).cast() },
             RenderParam { kind: RENDER_PARAM_INVALID, data: std::ptr::null_mut() },
         ];
         // SAFETY: valid context on the GL thread; params terminated.
