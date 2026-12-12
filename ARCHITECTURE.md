@@ -43,7 +43,10 @@ while the viewer is already showing them. Items are addressed by a stable
 `u32` id, never by position, because positions shift as the scan inserts
 items. `OrderedIndex` keeps ids in the session's order and answers "what is
 at position k" and "where is id x" in O(log n + n/block). It does this under a
-media filter too, because each block counts its items per category.
+media filter too, because each block counts its items per category. While
+the scan runs, the last slide found may not be the last: Next waits there
+rather than starting over, unless the scan has found nothing new for a few
+seconds (a stalled network share).
 
 The scanner reads folders in the session's own walk order. For Name order,
 the first slide is known once the folders on the way down to it have been

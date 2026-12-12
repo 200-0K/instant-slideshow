@@ -70,6 +70,9 @@ const HOLD_PREVIOUS: Duration = Duration::from_millis(150);
 const HOLD_FOR_VIDEO: Duration = Duration::from_secs(1);
 /// A file that cannot be shown is skipped after this long.
 const FAILED_SLIDE: Duration = Duration::from_secs(2);
+/// A scan that found nothing new for this long may never finish (a stalled
+/// network share): the slideshow wraps round anyway.
+const SCAN_IDLE: Duration = Duration::from_secs(5);
 /// Chrome stays this long after the last mouse movement, then fades.
 pub const CHROME_HOLD: Duration = Duration::from_millis(1500);
 pub const CHROME_FADE: Duration = Duration::from_millis(300);
@@ -95,6 +98,8 @@ pub struct Viewer {
     keep: Vec<u32>,
     plan_needed: bool,
     planned_at: Instant,
+    /// When the scan last found something.
+    grew_at: Instant,
     /// When the current slide's picture first appeared (the slide clock).
     pub shown_at: Option<Instant>,
     pub nav_at: Instant,
@@ -148,6 +153,7 @@ impl Viewer {
             keep: Vec::new(),
             plan_needed: true,
             planned_at: now,
+            grew_at: now,
             shown_at: None,
             nav_at: now,
             last_drawn: None,
@@ -214,7 +220,11 @@ impl Viewer {
         let grew = (self.src.coll.len(), self.src.coll.done) != before;
         if grew {
             self.dirty = true; // the position counter
+            self.grew_at = now;
         }
+        // While the scan may still find what follows the last slide, the
+        // slideshow waits for it rather than starting over.
+        self.nav.wrap = self.src.coll.done || now.duration_since(self.grew_at) > SCAN_IDLE;
         self.try_start();
         // Prefetch neighbours change as the scan inserts items; re-plan at a
         // gentle pace while it runs.
@@ -468,8 +478,8 @@ impl Viewer {
         Some(at + self.duration())
     }
 
-    /// Next/previous slide.
-    fn step(&mut self, forward: bool, now: Instant) {
+    /// Next/previous slide; returns whether it moved.
+    fn step(&mut self, forward: bool, now: Instant) -> bool {
         let moved = if forward { self.nav.next(&self.src.coll) } else { self.nav.prev(&self.src.coll) };
         if moved.is_some() {
             self.went_to(now);
@@ -478,6 +488,7 @@ impl Viewer {
             // (`replay_video` starts a finished video again).
             self.shown_at = Some(now);
         }
+        moved.is_some()
     }
 
     fn jump_rank(&mut self, rank: usize) {
@@ -510,7 +521,7 @@ impl Viewer {
             return;
         };
         let next = self.nav.peek_next(coll);
-        let after = next.and_then(|n| coll.neighbour(n, self.nav.mask, true, None)).filter(|&a| a != cur);
+        let after = next.and_then(|n| coll.neighbour(n, self.nav.mask, true, None, self.nav.wrap)).filter(|&a| a != cur);
         let prev = self.nav.peek_prev(coll);
         let mut keep = vec![cur];
         for id in [next, after, prev].into_iter().flatten() {
@@ -651,8 +662,14 @@ impl Viewer {
         let coll = &self.src.coll;
         let mask = self.nav.mask;
         match a {
-            Action::Next => self.step(true, now),
-            Action::Prev => self.step(false, now),
+            Action::Next => {
+                if !self.step(true, now) && !self.src.coll.done {
+                    self.toast("Still looking for more…");
+                }
+            }
+            Action::Prev => {
+                self.step(false, now);
+            }
             Action::First => self.jump_rank(0),
             Action::Last => self.jump_rank(coll.count(mask).saturating_sub(1)),
             Action::Skip(n) => {
@@ -756,7 +773,7 @@ impl Viewer {
         let n = self.src.coll.count(mask);
         if let Some(cur) = self.nav.current
             && !self.src.coll.matches(cur, mask)
-            && let Some(next) = self.src.coll.neighbour(cur, mask, true, None)
+            && let Some(next) = self.src.coll.neighbour(cur, mask, true, None, true)
         {
             self.nav.jump(next);
             self.went_to(now);

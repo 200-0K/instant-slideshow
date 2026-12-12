@@ -616,11 +616,11 @@ impl Collection {
     }
 
     /// The item after (or before) `id` in the order among items matching
-    /// `mask`, wrapping around at the ends.  `id` need not be in the order
+    /// `mask`, wrapping around at the ends if `wrap`.  `id` need not be in the order
     /// any more (deleted) or yet (pre-registered): its neighbours are found
     /// by its sort key, except in Native order where an unseen item has no
     /// key and `hint` (its last known rank) is used.
-    pub fn neighbour(&self, id: u32, mask: Mask, forward: bool, hint: Option<usize>) -> Option<u32> {
+    pub fn neighbour(&self, id: u32, mask: Mask, forward: bool, hint: Option<usize>, wrap: bool) -> Option<u32> {
         let st = &self.st;
         let ix = &self.index;
         let pos = match ix.position(id, |a, b| st.cmp(a, b)) {
@@ -633,9 +633,9 @@ impl Collection {
             None => ix.partition(|x| st.cmp(x, id) == Ordering::Less),
         };
         let found = if forward {
-            ix.next_match(pos, mask).or_else(|| ix.next_match(0, mask))
+            ix.next_match(pos, mask).or_else(|| ix.next_match(0, mask).filter(|_| wrap))
         } else {
-            ix.prev_match(pos, mask).or_else(|| ix.prev_match(ix.len(), mask))
+            ix.prev_match(pos, mask).or_else(|| ix.prev_match(ix.len(), mask).filter(|_| wrap))
         };
         found.and_then(|p| ix.get(p))
     }
@@ -693,11 +693,11 @@ fn file_mtime(path: &Path) -> i64 {
 
 /// Where the user is in a collection, and how they got there.
 ///
-/// "Previous" walks back through what was actually shown (like a browser's
-/// Back), so it stays meaningful in Random order and while the scan is still
-/// inserting items between the ones already seen.  With nothing to go back
-/// to it falls back to the order's predecessor.
-#[derive(Default)]
+/// "Previous" walks back through the slides stepped through (like a
+/// browser's Back), so it stays meaningful while the scan is still inserting
+/// items between the ones already seen.  A jump (to a position, the first or
+/// last slide, another filter) starts afresh, and with nothing to go back to
+/// "Previous" is the order's predecessor.
 pub struct Navigator {
     pub current: Option<u32>,
     back: Vec<u32>,
@@ -706,13 +706,16 @@ pub struct Navigator {
     /// Last known rank of `current`, for Native order before the scan has
     /// reached a resumed item.
     pub hint: Option<usize>,
+    /// Stepping past the last item goes to the first, and back.  Off while
+    /// the scan may still find what comes next.
+    pub wrap: bool,
 }
 
 const HISTORY_MAX: usize = 10_000;
 
 impl Navigator {
     pub fn new(mask: Mask) -> Navigator {
-        Navigator { mask, ..Navigator::default() }
+        Navigator { current: None, back: Vec::new(), forward: Vec::new(), mask, hint: None, wrap: true }
     }
 
     fn usable(&self, c: &Collection, id: u32) -> bool {
@@ -731,9 +734,7 @@ impl Navigator {
         if self.current == Some(id) {
             return;
         }
-        if let Some(cur) = self.current {
-            self.push_back(cur);
-        }
+        self.back.clear();
         self.forward.clear();
         self.current = Some(id);
         self.hint = None;
@@ -751,7 +752,7 @@ impl Navigator {
             }
         }
         let next = match self.current {
-            Some(cur) => c.neighbour(cur, self.mask, true, self.hint)?,
+            Some(cur) => c.neighbour(cur, self.mask, true, self.hint, self.wrap)?,
             None => c.start_item(self.mask).or_else(|| c.at_rank(0, self.mask))?,
         };
         if Some(next) == self.current {
@@ -777,7 +778,7 @@ impl Navigator {
             }
         }
         let cur = self.current?;
-        let prev = c.neighbour(cur, self.mask, false, self.hint)?;
+        let prev = c.neighbour(cur, self.mask, false, self.hint, self.wrap)?;
         if prev == cur {
             return None;
         }
@@ -793,7 +794,7 @@ impl Navigator {
             return Some(id);
         }
         match self.current {
-            Some(cur) => c.neighbour(cur, self.mask, true, self.hint).filter(|&n| n != cur),
+            Some(cur) => c.neighbour(cur, self.mask, true, self.hint, self.wrap).filter(|&n| n != cur),
             None => c.start_item(self.mask).or_else(|| c.at_rank(0, self.mask)),
         }
     }
@@ -804,13 +805,13 @@ impl Navigator {
             return Some(id);
         }
         let cur = self.current?;
-        c.neighbour(cur, self.mask, false, self.hint).filter(|&n| n != cur)
+        c.neighbour(cur, self.mask, false, self.hint, self.wrap).filter(|&n| n != cur)
     }
 
     /// The current item is being deleted: move to what follows it.
     pub fn leave_deleted(&mut self, c: &Collection) -> Option<u32> {
         let cur = self.current?;
-        let next = c.neighbour(cur, self.mask, true, self.hint).filter(|&n| n != cur);
+        let next = c.neighbour(cur, self.mask, true, self.hint, true).filter(|&n| n != cur);
         self.current = next;
         next
     }
@@ -961,6 +962,41 @@ mod tests {
         assert_eq!(c.count(0xff), 3);
         c.restore(after);
         assert_eq!(c.rank(after, 0xff), Some(2));
+    }
+
+    #[test]
+    fn previous_after_a_jump_is_the_one_before_in_the_order() {
+        let (mut c, root) = Collection::for_folder("/r", Sort::Name, 1);
+        let files: Vec<String> = (0..20).map(|k| format!("{k:02}.jpg")).collect();
+        let names: Vec<&str> = files.iter().map(String::as_str).collect();
+        c.apply(batch(root, "/r", &[], &names, vec![]));
+        c.apply(Msg::Done);
+        let mut nav = Navigator::new(0xff);
+        nav.jump(c.at_rank(1, 0xff).unwrap());
+        nav.jump(c.at_rank(14, 0xff).unwrap());
+        assert_eq!(nav.prev(&c), c.at_rank(13, 0xff));
+        // Steps are still walked back.
+        nav.next(&c);
+        nav.next(&c);
+        assert_eq!(nav.prev(&c), c.at_rank(14, 0xff));
+    }
+
+    #[test]
+    fn no_wrapping_while_the_scan_may_find_more() {
+        let (mut c, root) = Collection::for_folder("/r", Sort::Name, 1);
+        c.apply(batch(root, "/r", &[], &["a.jpg", "b.jpg"], vec![sub(1, "/r/sub", &[0])]));
+        let mut nav = Navigator::new(0xff);
+        nav.wrap = false;
+        let a = nav.next(&c).unwrap();
+        let b = nav.next(&c).unwrap();
+        assert_eq!(nav.next(&c), None);
+        assert_eq!(nav.peek_next(&c), None);
+        assert_eq!(nav.current, Some(b));
+        // Once the scan is done (or stalls), the end wraps to the start.
+        c.apply(batch(1, "/r/sub", &[0], &[], vec![]));
+        c.apply(Msg::Done);
+        nav.wrap = true;
+        assert_eq!(nav.next(&c), Some(a));
     }
 
     #[test]
