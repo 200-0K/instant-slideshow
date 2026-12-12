@@ -302,8 +302,10 @@ impl Viewer {
         if unreadable > 0 {
             s.push_str(&format!("   {unreadable} folders unreadable"));
         }
-        if self.failures > 0 {
-            s.push_str(&format!("   {} files failed", self.failures));
+        match self.failed_files.len() {
+            0 => {}
+            1 => s.push_str("   1 file failed"),
+            n => s.push_str(&format!("   {} files failed", store::group(n))),
         }
         s
     }

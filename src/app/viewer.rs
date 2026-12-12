@@ -70,6 +70,9 @@ const HOLD_PREVIOUS: Duration = Duration::from_millis(150);
 const HOLD_FOR_VIDEO: Duration = Duration::from_secs(1);
 /// A file that cannot be shown is skipped after this long.
 const FAILED_SLIDE: Duration = Duration::from_secs(2);
+/// A file that failed is tried again when it comes round after this long
+/// (a cloud file may have finished downloading), not straight away.
+const RETRY_FAILED: Duration = Duration::from_secs(10);
 /// A scan that found nothing new for this long may never finish (a stalled
 /// network share): the slideshow wraps round anyway.
 const SCAN_IDLE: Duration = Duration::from_secs(5);
@@ -121,7 +124,8 @@ pub struct Viewer {
     pub toast: Option<(String, Instant)>,
     pub dirty: bool,
     pub session_dirty: bool,
-    pub failures: u32,
+    /// Files that could not be decoded, and when they last failed.
+    pub failed_files: HashMap<u32, Instant>,
     /// The video player, made on the first video slide (or why it can't be).
     pub video: Option<Result<Video, String>>,
     volume: f64,
@@ -169,7 +173,7 @@ impl Viewer {
             toast: None,
             dirty: true,
             session_dirty: false,
-            failures: 0,
+            failed_files: HashMap::new(),
             video: None,
             volume: settings.volume,
             muted: settings.muted,
@@ -359,11 +363,10 @@ impl Viewer {
         self.dirty = true;
         self.session_dirty = true;
         self.paused_elapsed = Duration::ZERO;
+        let Some(id) = self.nav.current else { return };
         // A file that failed may be readable now (a cloud file finished
         // downloading): try it again when it comes round.
-        if let Some(id) = self.nav.current
-            && !self.players.contains_key(&id)
-        {
+        if self.failed_files.get(&id).is_some_and(|t| now.duration_since(*t) > RETRY_FAILED) {
             self.cache.failed.remove(&id);
         }
     }
@@ -588,6 +591,7 @@ impl Viewer {
         log::debug!("decoded {id} {:?} in {:.1} ms", done.want, done.elapsed.as_secs_f64() * 1e3);
         match done.output {
             Output::Still(s) => {
+                self.failed_files.remove(&id);
                 let mut img = Img::Cpu(s.pixels);
                 if let Some(gfx) = gfx {
                     img.upload(gfx, true);
@@ -611,6 +615,7 @@ impl Viewer {
                 self.cache.no_thumb.insert(id);
             }
             Output::Anim(stream) => {
+                self.failed_files.remove(&id);
                 if self.keep.contains(&id) && !self.players.contains_key(&id) {
                     self.players.insert(id, AnimPlayer::new(stream));
                 }
@@ -618,7 +623,7 @@ impl Viewer {
             Output::Failed(e) => {
                 log::info!("{}: {e}", self.src.coll.path(id).display());
                 if done.want != Want::Thumb {
-                    self.failures += 1;
+                    self.failed_files.insert(id, Instant::now());
                     self.cache.failed.insert(id, e);
                     if current {
                         self.dirty = true;
@@ -803,6 +808,7 @@ impl Viewer {
         if let Some(p) = self.players.remove(&id) {
             p.bury(&mut self.graveyard);
         }
+        self.failed_files.remove(&id);
         self.went_to(now);
         self.last_drawn = None;
         self.ops.send(Request::Delete { id, path: path.clone() });
