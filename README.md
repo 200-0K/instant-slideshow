@@ -119,7 +119,8 @@ adapter. Open the one on your phone's network, then pick a slideshow:
 The link's token is created once and kept in `web_token.txt` next to the
 settings, so bookmarks keep working. Anyone with the link can view, and
 delete, the slideshows in your recent list, so share it only with devices you
-trust. Use `--host 127.0.0.1` to keep it to this computer.
+trust; the addresses of pictures opened from the page do not contain it. Use
+`--host 127.0.0.1` to keep it to this computer.
 
 ### Settings
 

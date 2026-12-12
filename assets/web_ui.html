@@ -390,8 +390,14 @@
 (() => {
   'use strict';
 
+  // Request URLs carry the token only until the cookie set with the page is
+  // known to work (see boot): media URLs end up in "Open image" tabs and in
+  // copied image addresses, where the token would hand out full access.
+  // The page's own address keeps ?k=, as bookmarks and home-screen icons
+  // need it.
   const K = new URLSearchParams(location.search).get('k');
-  const withK = (url) => K ? url + (url.includes('?') ? '&' : '?') + 'k=' + encodeURIComponent(K) : url;
+  let tokenInUrls = !!K;
+  const withK = (url) => (tokenInUrls ? url + (url.includes('?') ? '&' : '?') + 'k=' + encodeURIComponent(K) : url);
   const $ = (id) => document.getElementById(id);
   const els = {
     picker: $('picker'), continueBtn: $('continueBtn'), rows: $('rows'),
@@ -1256,10 +1262,20 @@
 
   // ---------- boot ----------
 
+  // Without the token: if the cookie works, URLs need not carry it.
+  async function boot() {
+    if (K) {
+      try {
+        tokenInUrls = !(await fetch('/api/recents', { cache: 'no-store' })).ok;
+      } catch (e) { /* unreachable for now: keep it */ }
+    }
+    loadRecents();
+  }
+
   setPathBar([HINT]);
   if (!touchOnly) els.tapHint.textContent = 'Press Space to play';
   renderMute();
-  loadRecents();
+  boot();
 })();
 </script>
 </body>
