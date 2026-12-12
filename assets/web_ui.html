@@ -142,6 +142,7 @@
     color: var(--dim);
   }
   .row-icon:last-child { margin-right: 6px; }
+  .row-icon:disabled { visibility: hidden; }
   .empty { color: var(--dim); text-align: center; padding: 120px 12px; }
   .p-path {
     flex: none;
@@ -183,6 +184,7 @@
     font-size: 16px;
   }
   .busy { background: rgba(0, 0, 0, 0.55); color: #fff; }
+  #noImage { padding: 0 20px; text-align: center; overflow-wrap: anywhere; }
   .plain { background: none; color: #fff; }
   .spinner {
     width: 47px;
@@ -258,6 +260,10 @@
     .trash:hover { color: #ff5a5a; }
     .dur .ctl:hover, .dur:hover #durText { color: #fff; }
   }
+  /* Fingers need bigger targets than the mouse. */
+  @media (hover: none) {
+    .row-icon { width: 40px; }
+  }
   /* Narrow screens: the caption gets its own line above the controls. */
   @media (max-width: 560px) {
     .v-head { flex-wrap: wrap; }
@@ -297,7 +303,7 @@
   <div id="stage">
     <img id="slideImg" alt="" draggable="false">
     <video id="slideVid" playsinline preload="auto" hidden></video>
-    <div id="noImage" class="overlay plain" hidden>Could not load image</div>
+    <div id="noImage" class="overlay plain" hidden></div>
     <div id="loader" class="overlay" hidden><div class="spinner"></div><div>Loading...</div></div>
     <div id="busy" class="overlay busy" hidden>Deleting...</div>
   </div>
@@ -374,16 +380,42 @@
   // ---------- helpers ----------
 
   let bannerTimer = 0;
+  let bannerOffline = false;     // the banner says the PC cannot be reached
   function showBanner(message, sticky) {
     els.banner.textContent = message;
     els.banner.hidden = false;
+    bannerOffline = false;
     clearTimeout(bannerTimer);
     if (!sticky) bannerTimer = setTimeout(() => { els.banner.hidden = true; }, 8000);
   }
   els.banner.addEventListener('click', () => { els.banner.hidden = true; });
 
-  async function getJSON(url, options) {
-    const res = await fetch(withK(url), Object.assign({ cache: 'no-store' }, options));
+  // Said once, and taken back by the next request that gets through.
+  function unreachable() {
+    if (bannerOffline) return;
+    showBanner("Can't reach the PC - retrying...", true);
+    bannerOffline = true;
+  }
+
+  // A request fails with .status, or with .offline when the PC did not
+  // answer at all.  Requests time out after 15 s, so a PC that went to
+  // sleep is noticed; those that may take long (a folder being read, the
+  // Recycle Bin) pass timeout: 0.
+  async function getJSON(url, options = {}) {
+    const { timeout = 15000, ...init } = options;
+    if (timeout && AbortSignal.timeout) init.signal = AbortSignal.timeout(timeout);
+    let res;
+    try {
+      res = await fetch(withK(url), Object.assign({ cache: 'no-store' }, init));
+    } catch (e) {
+      const err = new Error(e.name === 'TimeoutError' ? 'The PC did not answer' : "Can't reach the PC");
+      err.offline = true;
+      throw err;
+    }
+    if (bannerOffline) {
+      bannerOffline = false;
+      els.banner.hidden = true;
+    }
     let data = null;
     try { data = await res.json(); } catch (e) { /* non-JSON error body */ }
     if (!res.ok) {
@@ -391,6 +423,12 @@
       // regenerated, or another device deleted a slide).  Every request that
       // names a slide by index can see it, so it is handled here, once.
       if (res.status === 409 && viewerOpen) reloadPlaylist();
+      // 410: the slideshow left the recent list on the PC (removed there, or
+      // pushed out by newer ones).  Nothing in it can be shown any more.
+      if (res.status === 410 && viewerOpen) {
+        closeViewer();
+        showBanner('This slideshow was removed from the recent list on the PC.', true);
+      }
       const err = new Error((data && data.error) || ('HTTP ' + res.status));
       err.status = res.status;
       throw err;
@@ -439,6 +477,13 @@
 
   let latest = null;     // what Continue resumes: the newest list that exists
 
+  // Greyed rows say why, for touch screens that never hover to see it.
+  const rowMeta = (item) => (item.exists ? item.meta : item.meta + ' • not found');
+
+  // Touch screens ask before the row icons act: they sit side by side, and
+  // a mis-tap loses a slideshow's place.
+  const ask = (question) => !touchOnly || confirm(question);
+
   function renderRecents(items) {
     els.rows.textContent = '';
     latest = items.find((item) => item.exists) || null;
@@ -453,12 +498,19 @@
       const row = els.rowTemplate.content.firstElementChild.cloneNode(true);
       row.classList.toggle('missing', !item.exists);
       row.querySelector('.row-name').textContent = item.name;
-      row.querySelector('.row-meta').textContent = item.meta;
+      row.querySelector('.row-meta').textContent = rowMeta(item);
       item.row = row;
-      // A missing list can only be tidied away, as on the desktop.
-      row.querySelector('.row-main').onclick = () => (item.exists ? openViewer(item) : removeRecent(item));
-      row.querySelector('.restart').onclick = () => (item.exists ? restartRecent(item) : removeRecent(item));
-      row.querySelector('.remove').onclick = () => removeRecent(item);
+      // A source that is missing now may be on a drive that is unplugged or
+      // asleep: opening it says why it cannot open, and keeps the session.
+      row.querySelector('.row-main').onclick = () => openViewer(item);
+      const restart = row.querySelector('.restart');
+      restart.disabled = !item.exists;
+      restart.onclick = () => {
+        if (ask('Start "' + item.name + '" over from the first slide? Its place will be lost.')) restartRecent(item);
+      };
+      row.querySelector('.remove').onclick = () => {
+        if (ask('Remove "' + item.name + '" from the recent list? Its place will be lost.')) removeRecent(item);
+      };
       row.onmouseenter = () => setPathBar(item.details);
       els.rows.appendChild(row);
     }
@@ -478,6 +530,10 @@
       if (recentsFailed) els.banner.hidden = true;
       recentsFailed = false;
     } catch (e) {
+      if (e.offline) {
+        unreachable();
+        return;
+      }
       showBanner('Could not load recents: ' + e.message, true);
       recentsFailed = true;
     }
@@ -502,8 +558,8 @@
       await pendingSave;
       await post('/api/remove', { id: item.id, sort: item.sort });
     } catch (e) {
-      // 404: already gone, which is what was asked for.
-      if (e.status !== 404) showBanner('Could not remove: ' + e.message, true);
+      // 410: already gone, which is what was asked for.
+      if (e.status !== 410) showBanner('Could not remove: ' + e.message, true);
     }
     loadRecents();
   }
@@ -528,13 +584,14 @@
 
   const wrap = (i) => ((i % state.total) + state.total) % state.total;
 
-  function imageUrl(i) {
+  function mediaPath(i) {
     // The version keeps URLs unique per index mapping: without it a delete
     // would leave the browser cache serving the old slide for shifted indices.
-    return withK('/api/image?id=' + encodeURIComponent(state.id) +
-                 '&sort=' + encodeURIComponent(state.sort) +
-                 '&v=' + encodeURIComponent(state.version) + '&i=' + i);
+    return '/api/image?id=' + encodeURIComponent(state.id) +
+           '&sort=' + encodeURIComponent(state.sort) +
+           '&v=' + encodeURIComponent(state.version) + '&i=' + i;
   }
+  const imageUrl = (i) => withK(mediaPath(i));
 
   function playlistUrl(id, sort) {
     return '/api/playlist?id=' + encodeURIComponent(id) + '&sort=' + encodeURIComponent(sort);
@@ -545,7 +602,7 @@
     const n = wrap(i);
     if (preloaded.has(n)) return;
     preloaded.add(n);
-    fetchItem(n).then((item) => { if (item && item.kind !== 'video') new Image().src = imageUrl(n); });
+    fetchItem(n).then((item) => { if (item.kind !== 'video') new Image().src = imageUrl(n); }, () => {});
   }
 
   // Adopt a playlist mapping and show slide i of it.  Everything cached per
@@ -571,7 +628,7 @@
       const id = state.id;
       const shown = state.items.get(state.index);
       reloading = getJSON(playlistUrl(id, state.sort) + '&i=' + state.index +
-                          (shown ? '&at=' + encodeURIComponent(shown.path) : ''))
+                          (shown ? '&at=' + encodeURIComponent(shown.path) : ''), { timeout: 0 })
         .then((data) => {
           if (!viewerOpen || state.id !== id) return;
           if (!applyPlaylist(data.total, data.version, data.index, false)) closeViewer();
@@ -600,7 +657,7 @@
       els.continueBtn.disabled = !latest;
       if (meta) {
         item.row.classList.remove('opening');
-        meta.textContent = item.meta;
+        meta.textContent = rowMeta(item);
       }
     };
   }
@@ -611,7 +668,7 @@
     opening = true;
     const opened = showOpening(item);
     try {
-      const data = await getJSON(playlistUrl(item.id, item.sort));
+      const data = await getJSON(playlistUrl(item.id, item.sort), { timeout: 0 });
       if (!data.total) {
         showBanner('This slideshow list is empty.');
         return;
@@ -644,6 +701,7 @@
     viewerOpen = false;
     cancelAnimationFrame(raf);
     loadSeq++;                       // drop any image still loading
+    clearTimeout(retryTimer);
     els.loader.hidden = true;
     els.noImage.hidden = true;
     els.slideImg.hidden = false;
@@ -675,16 +733,20 @@
   // decoded, dimming it behind "Loading..." only if that takes a while.
   let loadSeq = 0;
   let loaderTimer = 0;
+  let retryTimer = 0;
   function loadMedia(i) {
     const seq = ++loadSeq;
     state.ready = false;
     clearTimeout(loaderTimer);
+    clearTimeout(retryTimer);
     loaderTimer = setTimeout(() => { if (seq === loadSeq) els.loader.hidden = false; }, CONFIG.loader_delay_ms);
     // The slide timer starts when the slide appears, as on the desktop.
-    const settle = (ok, video) => {
+    // A slide that cannot be shown says why, and its time runs as usual.
+    const settle = (ok, video, why) => {
       if (seq !== loadSeq) return false;
       clearTimeout(loaderTimer);
       els.loader.hidden = true;
+      els.noImage.textContent = why || '';
       els.noImage.hidden = ok;
       els.slideImg.hidden = !ok || video;
       els.slideVid.hidden = !ok || !video;
@@ -694,23 +756,52 @@
       state.played = !video;     // a video has yet to play through once
       return true;
     };
+    const failed = (e) => {
+      // 409 and 410 are answered in getJSON: a reload, or back to the list.
+      if (seq !== loadSeq || e.status === 409 || e.status === 410) return;
+      if (!e.offline) {
+        settle(false, false, e.message);
+        return;
+      }
+      // The PC is off, asleep or off the network: keep the slide (and its
+      // timer) where it is, and try again until it answers.
+      unreachable();
+      retryTimer = setTimeout(() => { if (seq === loadSeq) loadMedia(i); }, 3000);
+    };
+    // The server's reason for a picture or video that did not load, or the
+    // browser's lack of support for one it sent.
+    const explain = (video) => mediaFailure(i, video).then((why) => settle(false, false, why), failed);
     fetchItem(i).then((item) => {
       if (seq !== loadSeq) return;
       const url = imageUrl(i);
-      if (item && item.kind === 'video') return loadVideo(url, settle);
+      if (item.kind === 'video') return loadVideo(url, settle, () => explain(true));
       const im = new Image();
       im.onload = () => { if (settle(true, false)) els.slideImg.src = url; };
-      im.onerror = () => settle(false, false);
+      im.onerror = () => explain(false);
       im.src = url;
-    });
+    }, failed);
+  }
+
+  // Why slide i's media did not load.  One byte is enough to learn whether
+  // the server sent the file (its error answers are JSON); rejects when the
+  // PC cannot be reached.  No time limit: a picture that failed to convert
+  // is converted again, which can be slow.
+  async function mediaFailure(i, video) {
+    try {
+      await getJSON(mediaPath(i), { headers: { Range: 'bytes=0-0' }, timeout: 0 });
+    } catch (e) {
+      if (e.offline || e.status === 409 || e.status === 410) throw e;
+      return e.message;
+    }
+    return video ? "This browser can't play this video's format" : "This browser can't show this picture's format";
   }
 
   // A video loops; the timer ends the slide (see tick).  It starts with
   // sound when the browser allows it.
-  function loadVideo(url, settle) {
+  function loadVideo(url, settle, onError) {
     const v = els.slideVid;
     v.onloadeddata = () => { if (settle(true, true)) playVideo(); };
-    v.onerror = () => settle(false, false);
+    v.onerror = onError;
     v.onended = () => {
       state.played = true;
       v.currentTime = 0;
@@ -746,9 +837,8 @@
     els.capPaused.textContent = state.paused ? ' [PAUSED]' : '';
   }
 
-  // Slide i's details (null if they could not be had).  Callers asking at
-  // once (showing a slide while it is still being preloaded) share one
-  // request.
+  // Slide i's details.  Callers asking at once (showing a slide while it is
+  // still being preloaded) share one request.
   const itemRequests = new Map();
   function fetchItem(i) {
     if (state.items.has(i)) return Promise.resolve(state.items.get(i));
@@ -764,20 +854,14 @@
     // or another list replaced that mapping while the request was in flight,
     // caching it would label a slide with a neighbour's (or a trashed) name.
     const id = state.id, version = state.version;
-    try {
-      const data = await getJSON('/api/item?id=' + encodeURIComponent(id) +
-                                 '&sort=' + encodeURIComponent(state.sort) + '&i=' + i +
-                                 '&v=' + encodeURIComponent(version));
-      if (state.id !== id || state.version !== version) return null;
+    const data = await getJSON('/api/item?id=' + encodeURIComponent(id) +
+                               '&sort=' + encodeURIComponent(state.sort) + '&i=' + i +
+                               '&v=' + encodeURIComponent(version));
+    if (state.id === id && state.version === version) {
       state.items.set(i, data);
       if (viewerOpen && state.index === i) renderCaption();
-      return data;
-    } catch (e) {
-      // Without it the caption lacks the path, an animation gets the plain
-      // slide duration instead of its full loop, and the slide is assumed
-      // to be a picture.
-      return null;
     }
+    return data;
   }
 
   // -- timer --

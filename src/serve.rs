@@ -372,13 +372,15 @@ fn decode_id(id: &str) -> Result<PathBuf, ApiError> {
         .ok_or_else(|| api(400, "invalid slideshow id"))
 }
 
-/// The session a request names by `id` and `sort`, and the settings.
+/// The session a request names by `id` and `sort`, and the settings.  A
+/// session no longer listed is 410 Gone, which the page tells apart from a
+/// missing file.
 fn session(shared: &Shared, args: &Args) -> Result<(Session, Settings), ApiError> {
     let id = args.str("id").filter(|s| !s.is_empty()).ok_or_else(|| api(400, "missing \"id\""))?;
     let source = decode_id(id)?;
     let state = shared.store.load();
     let s = state.find_any(&source, args.str("sort").and_then(Sort::parse)).cloned();
-    Ok((s.ok_or_else(|| api(404, "this slideshow is no longer in the recent list"))?, state.settings))
+    Ok((s.ok_or_else(|| api(410, "this slideshow is no longer in the recent list"))?, state.settings))
 }
 
 /// What makes two sessions play the same slides in the same order.
@@ -475,7 +477,9 @@ fn modified(path: &Path) -> Option<SystemTime> {
 
 /// Read a session's source to the end into a collection.
 fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
-    let stamp = modified(&s.source).ok_or_else(|| api(404, format!("{} is gone", s.source.display())))?;
+    let stamp = modified(&s.source).ok_or_else(|| {
+        api(404, format!("{} cannot be found: it was moved or deleted, or its drive is not connected", s.source.display()))
+    })?;
     let mut src = crate::app::source::open(s, settings, Arc::new(|| {}));
     let coll = &mut src.coll;
     src.inbox.drain_to_end(|m| coll.apply(m));
