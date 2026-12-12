@@ -649,18 +649,53 @@
     return '/api/playlist?id=' + encodeURIComponent(id) + '&sort=' + encodeURIComponent(sort);
   }
 
+  // Pictures being downloaded, by index.  Moving on cancels those no longer
+  // next to the slide on screen, so a slow link carries only what will be
+  // seen.
+  const loading = new Map();
+
+  // Slide i's picture, downloading (or already downloaded: the browser
+  // keeps it).  A preload still under way is shared.
+  function loadImage(i) {
+    let im = loading.get(i);
+    if (!im) {
+      const fresh = im = new Image();
+      const done = () => { if (loading.get(i) === fresh) loading.delete(i); };
+      im.addEventListener('load', done);
+      im.addEventListener('error', done);
+      loading.set(i, im);
+      im.src = imageUrl(i);
+    }
+    return im;
+  }
+
+  function cancelLoads(keep) {
+    for (const [n, im] of loading) {
+      if (keep.includes(n)) continue;
+      loading.delete(n);
+      preloaded.delete(n);
+      im.onload = im.onerror = null;
+      im.removeAttribute('src');     // stops the download
+    }
+  }
+
   // Neighbours' details, and their pictures (videos stream when shown).
   function preload(i) {
     const n = wrap(i);
     if (preloaded.has(n)) return;
     preloaded.add(n);
-    fetchItem(n).then((item) => { if (item.kind !== 'video') new Image().src = imageUrl(n); }, () => {});
+    const version = state.version;
+    fetchItem(n).then((item) => {
+      // Moving on, or a new mapping, may have dropped it meanwhile.
+      if (item.kind !== 'video' && preloaded.has(n) && state.version === version) loadImage(n);
+    }, () => {});
   }
 
   // Adopt a playlist mapping and show slide i of it.  Everything cached per
   // index described the old mapping, so it goes.  False if the list is empty.
   function applyPlaylist(total, version, i, save) {
     state.items.clear();
+    cancelLoads([]);
     preloaded.clear();
     if (!total) return false;
     state.total = total;
@@ -756,6 +791,7 @@
     viewerOpen = false;
     cancelAnimationFrame(raf);
     loadSeq++;                       // drop any image still loading
+    cancelLoads([]);
     clearTimeout(retryTimer);
     keepAwake(false);
     els.loader.hidden = true;
@@ -778,10 +814,9 @@
   function show(i, save = true) {
     state.index = wrap(i);
     state.elapsed = 0;
+    cancelLoads([state.index, wrap(state.index + 1), wrap(state.index - 1)]);
     renderCaption();
     loadMedia(state.index);
-    preload(state.index + 1);
-    preload(state.index - 1);
     if (save) scheduleSessionSave();
   }
 
@@ -813,6 +848,10 @@
       state.ready = true;
       state.elapsed = 0;
       state.played = !video;     // a video has yet to play through once
+      // The neighbours load once this slide is up: on a slow link they
+      // would otherwise share it with this one.
+      preload(i + 1);
+      preload(i - 1);
       return true;
     };
     const failed = (e) => {
@@ -832,12 +871,10 @@
     const explain = (video) => mediaFailure(i, video).then((why) => settle(false, false, why), failed);
     fetchItem(i).then((item) => {
       if (seq !== loadSeq) return;
-      const url = imageUrl(i);
-      if (item.kind === 'video') return loadVideo(url, settle, () => explain(true));
-      const im = new Image();
-      im.onload = () => { if (settle(true, false)) els.slideImg.src = url; };
+      if (item.kind === 'video') return loadVideo(imageUrl(i), settle, () => explain(true));
+      const im = loadImage(i);
+      im.onload = () => { if (settle(true, false)) els.slideImg.src = im.src; };
       im.onerror = () => explain(false);
-      im.src = url;
     }, failed);
   }
 
