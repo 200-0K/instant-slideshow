@@ -112,19 +112,9 @@ fn recent_row(ui: &mut egui::Ui, i: usize, s: &Session, out: &mut Vec<Cmd>) {
     let resp = frame
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // The buttons first: the text gets the room that is left, and
+            // is shortened to fit it.
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    let icon = if s.kind == SourceKind::List { "📄" } else { "📁" };
-                    ui.add(
-                        egui::Label::new(RichText::new(format!("{icon}  {}", s.name())).size(15.0).color(Color32::from_gray(230)))
-                            .truncate(),
-                    );
-                    ui.add(egui::Label::new(RichText::new(s.summary()).size(12.5).color(Color32::from_gray(150))).truncate());
-                    ui.add(
-                        egui::Label::new(RichText::new(s.source.display().to_string()).size(11.5).color(Color32::from_gray(100)))
-                            .truncate(),
-                    );
-                });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(egui::Button::new("✕").frame(false)).on_hover_text("Remove from this list").clicked() {
                         out.push(Cmd::Forget(i));
@@ -137,6 +127,18 @@ fn recent_row(ui: &mut egui::Ui, i: usize, s: &Session, out: &mut Vec<Cmd>) {
                     if ui.add(egui::Button::new(RichText::new(label).strong()).min_size(vec2(84.0, 28.0))).clicked() {
                         out.push(Cmd::Resume(i));
                     }
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        let icon = if s.kind == SourceKind::List { "📄" } else { "📁" };
+                        ui.add(
+                            egui::Label::new(RichText::new(format!("{icon}  {}", s.name())).size(15.0).color(Color32::from_gray(230)))
+                                .truncate(),
+                        );
+                        ui.add(egui::Label::new(RichText::new(s.summary()).size(12.5).color(Color32::from_gray(150))).truncate());
+                        ui.add(
+                            egui::Label::new(RichText::new(s.source.display().to_string()).size(11.5).color(Color32::from_gray(100)))
+                                .truncate(),
+                        );
+                    });
                 });
             });
         })

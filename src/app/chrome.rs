@@ -46,13 +46,12 @@ impl Viewer {
                 self.progress_line(ui, rect, alpha, now);
             }
         } else if self.paused {
-            ui.painter().text(
-                rect.right_top() + vec2(-14.0, 12.0),
-                Align2::RIGHT_TOP,
-                "⏸",
-                FontId::proportional(16.0),
-                Color32::from_white_alpha(90),
-            );
+            // Drawn, not a glyph: fonts without one show a box.
+            let at = rect.right_top() + vec2(-24.0, 12.0);
+            for x in [0.0, 6.0] {
+                let bar = Rect::from_min_size(at + vec2(x, 0.0), vec2(4.0, 14.0));
+                ui.painter().rect_filled(bar, CornerRadius::same(1), Color32::from_white_alpha(90));
+            }
         }
         if self.scrubber {
             self.scrubber_panel(&ctx, rect, out);
@@ -217,16 +216,26 @@ impl Viewer {
                     out.push(Cmd::View(Action::TogglePause));
                 }
                 ui.add_space(12.0);
-                // What is shown, and where in the collection.
+                // What is shown, and where in the collection.  In a narrow
+                // window the name is shortened first, then left out, and
+                // then the counter.
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    if let Some(id) = self.nav.current {
-                        ui.add(
-                            egui::Label::new(RichText::new(self.src.coll.name(id)).color(Color32::from_gray(235)).size(14.0)).truncate(),
-                        )
-                        .on_hover_text(self.src.coll.path(id).display().to_string());
+                    let counter = egui::WidgetText::from(RichText::new(self.counter()).color(Color32::from_gray(150)).size(13.0))
+                        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
+                    let room = ui.available_width() - counter.size().x - ui.spacing().item_spacing.x;
+                    if let Some(id) = self.nav.current
+                        && room > 40.0
+                    {
+                        ui.scope(|ui| {
+                            ui.set_max_width(room);
+                            let name = RichText::new(self.src.coll.name(id)).color(Color32::from_gray(235)).size(14.0);
+                            ui.add(egui::Label::new(name).truncate()).on_hover_text(self.src.coll.path(id).display().to_string());
+                        });
                     }
-                    ui.label(RichText::new(self.counter()).color(Color32::from_gray(150)).size(13.0));
+                    if counter.size().x <= ui.available_width() {
+                        ui.label(counter);
+                    }
                 });
             });
         });
@@ -269,7 +278,8 @@ impl Viewer {
     }
 
     fn menu(&self, ui: &mut egui::Ui, out: &mut Vec<Cmd>) {
-        ui.menu_button(RichText::new("☰").size(15.0), |ui| {
+        let r = icon_button(ui, Icon::Menu, "Menu");
+        egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             let mut item = |ui: &mut egui::Ui, label: &str, key: &str, cmd: Cmd| {
                 if ui.add(egui::Button::new(label).shortcut_text(key)).clicked() {
                     out.push(cmd);
@@ -444,6 +454,7 @@ impl Viewer {
 #[derive(Clone, Copy)]
 pub enum Icon {
     Close,
+    Menu,
     Fullscreen,
     Minimize,
     Pause,
@@ -469,6 +480,11 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> egui::Response {
         Icon::Close => {
             p.line_segment([m + vec2(-s, -s), m + vec2(s, s)], st);
             p.line_segment([m + vec2(s, -s), m + vec2(-s, s)], st);
+        }
+        Icon::Menu => {
+            for y in [-4.0, 0.0, 4.0] {
+                p.line_segment([m + vec2(-s, y), m + vec2(s, y)], st);
+            }
         }
         Icon::Minimize => {
             p.line_segment([m + vec2(-s, 0.5), m + vec2(s, 0.5)], st);
@@ -518,7 +534,6 @@ pub fn window_buttons(ui: &mut egui::Ui, out: &mut Vec<Cmd>, fullscreen: bool) {
     }
 }
 
-/// "1:05" or "1:02:03".
 /// Where along a slider a tap landed (0..=1), for taps so quick that press
 /// and release arrive in one frame, which `Slider` does not see as a change.
 fn tapped(r: &egui::Response) -> Option<f64> {
@@ -530,6 +545,7 @@ fn tapped(r: &egui::Response) -> Option<f64> {
     r.rect.contains(p).then(|| (((p.x - x.left()) / x.width().max(1.0)) as f64).clamp(0.0, 1.0))
 }
 
+/// "1:05" or "1:02:03".
 pub fn clock(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
