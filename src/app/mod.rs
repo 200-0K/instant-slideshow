@@ -11,6 +11,7 @@ pub mod chrome;
 mod gfx;
 mod ops;
 mod picker;
+mod place;
 mod slides;
 pub mod source;
 mod texture;
@@ -25,7 +26,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, Touch, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -149,6 +150,10 @@ pub struct App {
     recents_gen: u64,
     refreshed_at: Instant,
     gfx: Option<Gfx>,
+    /// Where the window is, as it would be saved (see `place`), and whether
+    /// it moved or changed size since that was worked out.
+    place: Option<WindowPlace>,
+    place_changed: bool,
     screen: Screen,
     picker: Picker,
     modifiers: ModifiersState,
@@ -245,6 +250,8 @@ impl App {
             recents_gen: 0,
             refreshed_at: Instant::now(),
             gfx: None,
+            place: None,
+            place_changed: false,
             screen: Screen::Picker,
             picker: Picker::default(),
             modifiers: ModifiersState::empty(),
@@ -450,24 +457,14 @@ impl App {
 
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
         self.leave_viewer();
+        self.track_place();
         if let Some(g) = &self.gfx {
-            let fullscreen = g.window.fullscreen().is_some();
-            let size = g.window.inner_size();
-            let pos = g.window.outer_position().unwrap_or_default();
-            let mut place = self.state.settings.window.unwrap_or(WindowPlace {
-                x: pos.x,
-                y: pos.y,
-                width: size.width,
-                height: size.height,
-                fullscreen,
-            });
-            place.fullscreen = fullscreen;
-            if !fullscreen && !g.window.is_maximized() {
-                place = WindowPlace { x: pos.x, y: pos.y, width: size.width, height: size.height, fullscreen };
-            }
+            let place = self.place;
             let screen = g.window.current_monitor().map(|m| (m.size().width, m.size().height));
             self.saver.save(move |st| {
-                st.settings.window = Some(place);
+                if place.is_some() {
+                    st.settings.window = place;
+                }
                 if screen.is_some() {
                     st.settings.screen = screen;
                 }
@@ -477,17 +474,39 @@ impl App {
         event_loop.exit();
     }
 
+    /// Note where the window is now (see `place::observe`).
+    fn track_place(&mut self) {
+        if let Some(g) = &self.gfx {
+            self.place = place::observe(self.place, &g.window);
+        }
+    }
+
+    /// Save the window's place if it changed, now and then and not only on
+    /// quitting: Windows ends a session without closing the window.
+    fn save_place(&mut self) {
+        if self.place.is_none() || self.place == self.state.settings.window {
+            return;
+        }
+        let place = self.place;
+        self.state.settings.window = place;
+        self.saver.save(move |st| st.settings.window = place);
+    }
+
     fn create_window(&mut self, event_loop: &ActiveEventLoop) {
-        let place = self.state.settings.window;
+        let monitors: Vec<_> = event_loop.available_monitors().map(|m| (m.position(), m.size(), m.scale_factor())).collect();
+        let main = event_loop.primary_monitor().map(|m| (m.position(), m.size(), m.scale_factor()));
+        let place = place::opening(self.state.settings.window, &monitors, main);
         let mut attrs = WindowAttributes::default()
             .with_title("Instant Slideshow")
             .with_decorations(false)
             .with_visible(false)
-            .with_min_inner_size(PhysicalSize::new(360, 240))
-            .with_inner_size(place.map_or(PhysicalSize::new(1280, 800), |p| PhysicalSize::new(p.width.max(360), p.height.max(240))));
-        if let Some(p) = place {
-            attrs = attrs.with_position(PhysicalPosition::new(p.x, p.y));
-        }
+            .with_min_inner_size(PhysicalSize::new(360, 240));
+        attrs = match place {
+            Some(p) => {
+                attrs.with_inner_size(PhysicalSize::new(p.width.max(360), p.height.max(240))).with_position(PhysicalPosition::new(p.x, p.y))
+            }
+            None => attrs.with_inner_size(LogicalSize::new(1280.0, 800.0)),
+        };
         let gfx = match Gfx::new(event_loop, attrs) {
             Ok(g) => g,
             Err(e) => {
@@ -499,10 +518,13 @@ impl App {
         };
         gfx.egui.set_visuals(egui::Visuals::dark());
         gfx.window.set_ime_allowed(false);
-        if place.is_some_and(|p| p.fullscreen) {
+        let (fullscreen, maximized) = place.map_or((false, false), |p| (p.fullscreen, p.maximized));
+        if fullscreen {
             gfx.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
+        self.place = place;
         self.gfx = Some(gfx);
+        self.track_place();
         let bound = self.bound();
         if let Screen::Viewer(v) = &mut self.screen {
             v.set_bound(bound);
@@ -512,6 +534,10 @@ impl App {
         self.draw(event_loop);
         if let Some(g) = &self.gfx {
             g.window.set_visible(true);
+            // Only once shown: on Windows maximising shows the window, blank.
+            if maximized && !fullscreen {
+                g.window.set_maximized(true);
+            }
             g.window.focus_window();
         }
     }
@@ -1030,11 +1056,13 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Moved(_) => {
+                self.place_changed = true;
                 let bound = self.bound();
                 if let Some(v) = self.viewer() {
                     v.set_bound(bound);
                 }
             }
+            WindowEvent::Resized(_) => self.place_changed = true,
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::DroppedFile(p) => self.open_path(p),
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
@@ -1058,6 +1086,11 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Once the turn's events are in: a maximise moves the window before
+        // the system says it is maximised.
+        if std::mem::take(&mut self.place_changed) {
+            self.track_place();
+        }
         if let Some((generation, recents)) = self.fresh_recents.lock().unwrap().take()
             && generation == self.recents_gen
             && matches!(self.screen, Screen::Picker)
@@ -1099,11 +1132,13 @@ impl ApplicationHandler<UserEvent> for App {
                 audio = std::mem::take(&mut v.audio_changed).then(|| v.audio());
                 save = v.checkpoint();
                 self.last_save = now;
+                self.save_place();
             }
             wake = Some(self.last_save + CHECKPOINT);
         } else {
             if now.duration_since(self.refreshed_at) >= RECENTS_REFRESH {
                 self.refresh_recents();
+                self.save_place();
             }
             wake = Some(self.refreshed_at + RECENTS_REFRESH);
         }

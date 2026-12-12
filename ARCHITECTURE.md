@@ -29,6 +29,7 @@ src/
     video.rs         a video slide: mpv renders into our texture
     chrome.rs        drawing: the slide, fading controls, seek bar, scrubber
     picker.rs        the start screen
+    place.rs         where the window opens; its place, saved
     source.rs        opening a folder, list or file as a session
     ops.rs           blocking file operations on their own thread
     texture.rs       GPU textures, freed only between frames
@@ -179,6 +180,8 @@ common change has one place to start:
 - the store's edits, backup copy and legacy import, checkpoint merges and
   settings changes, and session summaries;
 - opening, reordering and the start screen's defaults (`app/source.rs`);
+- where the window opens (`app/place.rs`) and which character a key
+  stands for in shortcuts;
 - the server's range parsing, tokens and ids.
 
 The window and the web page are checked by driving the real program. See

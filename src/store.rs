@@ -252,13 +252,15 @@ pub struct Settings {
     /// Animations whose frames fit in this many megabytes are kept whole
     /// (free looping); longer ones are streamed.
     pub animation_budget_mb: u32,
-    /// Where the window was, to open there again.
+    /// Where the window was, to open there again (see `app::place`).
     pub window: Option<WindowPlace>,
     /// The screen's size in pixels at the last run: slides are decoded to
     /// fit it before the window exists.
     pub screen: Option<(u32, u32)>,
 }
 
+/// The window's normal rectangle, and whether it was maximised or
+/// fullscreen over it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowPlace {
     pub x: i32,
@@ -266,6 +268,8 @@ pub struct WindowPlace {
     pub width: u32,
     pub height: u32,
     pub fullscreen: bool,
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 impl Default for Settings {
