@@ -191,6 +191,16 @@ impl OrderedIndex {
         self.blocks.splice(b..=b, parts);
     }
 
+    /// Count `id` under category `cat` from now on; its place stays.
+    pub fn set_category(&mut self, id: u32, cat: u8, cmp: impl Fn(u32, u32) -> Ordering) {
+        let (b, i) = self.find(|x| cmp(x, id) == Ordering::Less);
+        if let Some(blk) = self.blocks.get_mut(b).filter(|blk| blk.ids.get(i) == Some(&id)) {
+            blk.counts[blk.cats[i] as usize] -= 1;
+            blk.counts[cat as usize] += 1;
+            blk.cats[i] = cat;
+        }
+    }
+
     /// Remove `id`; returns whether it was present.
     pub fn remove(&mut self, id: u32, cmp: impl Fn(u32, u32) -> Ordering) -> bool {
         let (b, i) = self.find(|x| cmp(x, id) == Ordering::Less);
@@ -305,6 +315,9 @@ mod tests {
         assert_eq!(ix.around(|x| x < 6), [Some(5), Some(10)]);
         assert_eq!(ix.around(|x| x < 1), [None, Some(1)]);
         assert_eq!(ix.around(|_| true), [Some(20), None]);
+        // Refiled: counted under its new category, in the same place.
+        ix.set_category(10, 2, cmp);
+        assert_eq!((ix.count(0b001), ix.count(0b100), ix.select(0, 0b100)), (6, 1, Some(4)));
     }
 
     #[test]

@@ -14,6 +14,7 @@ src/
     natural.rs       natural ("Explorer") path ordering
     scan.rs          progressive parallel folder scan  ──┐  Msg batches
     listfile.rs      .txt / .m3u list reader           ──┘  over a channel
+    probe.rs         which GIF / WebP / PNG files animate, while filtering
   media/             turning files into pixels
     format.rs        type by extension (scanning never opens files)
     still.rs         still decoders, decoded near screen size
@@ -51,7 +52,10 @@ the first slide is known once the folders on the way down to it have been
 read. For the other orders, the saved position (the file path) is registered
 up front and shown at once. Scanning never opens files, because opening is
 what is slow under antivirus and what downloads cloud placeholders. The file
-type comes from the extension, and the decoder checks the contents.
+type comes from the extension, and the decoder checks the contents. The
+one exception is the media filter: whether a GIF, WebP or PNG animates is in
+its headers, so while a filter is on, `collection/probe.rs` reads them on a
+thread of its own and refiles what the extension guessed wrong.
 
 **The event loop sleeps.** `App::about_to_wait` gathers the next moment
 anything changes on its own and sleeps until then, or until input or a

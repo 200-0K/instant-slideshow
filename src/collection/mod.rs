@@ -22,6 +22,7 @@
 pub mod index;
 pub mod listfile;
 pub mod natural;
+pub mod probe;
 pub mod scan;
 
 use std::cmp::Ordering;
@@ -32,10 +33,12 @@ use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::media::anim::Wake;
 use crate::media::format::{Category, Format, category_of};
 use crate::store::group;
 pub use index::Mask;
 use index::OrderedIndex;
+use probe::Probe;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -210,6 +213,15 @@ struct Store {
 }
 
 impl Store {
+    /// A GIF, WebP or PNG whose category was guessed from its extension:
+    /// (id, path, format) to check.
+    fn may_animate(&self, id: u32) -> Option<(u32, PathBuf, Format)> {
+        let it = &self.items[id as usize];
+        let format = Format::from_u8(it.format);
+        (matches!(format, Format::Gif | Format::Webp | Format::Png) && it.flags & DELETED == 0)
+            .then(|| (id, Path::new(&*self.dir(id).path).join(self.name(id)), format))
+    }
+
     fn name(&self, id: u32) -> &str {
         let it = &self.items[id as usize];
         &self.names[it.name_at as usize..it.name_at as usize + it.name_len as usize]
@@ -322,6 +334,8 @@ pub struct Collection {
     list_dirs: HashMap<String, u32>,
     last_list_dir: Option<u32>,
     next_dir: Arc<AtomicU32>,
+    /// Reads GIF, WebP and PNG headers while a media filter is on.
+    probe: Option<Probe>,
     pub done: bool,
     pub stats: Stats,
 }
@@ -337,6 +351,7 @@ impl Collection {
             list_dirs: HashMap::new(),
             last_list_dir: None,
             next_dir: Arc::new(AtomicU32::new(0)),
+            probe: None,
             done: false,
             stats: Stats::default(),
         }
@@ -610,6 +625,46 @@ impl Collection {
             0 => Category::Image,
             1 => Category::Video,
             _ => Category::Animation,
+        }
+    }
+
+    /// File `id` under `cat`, what it turned out to be once opened (a still
+    /// WebP is an image, an animated PNG an animation).  Its place in the
+    /// order stays.  Returns whether anything changed.
+    pub fn set_category(&mut self, id: u32, cat: Category) -> bool {
+        let Some(it) = self.st.items.get_mut(id as usize).filter(|it| it.cat != cat as u8) else {
+            return false;
+        };
+        it.cat = cat as u8;
+        if it.flags & INDEXED != 0 {
+            let st = &self.st;
+            self.index.set_category(id, cat as u8, |a, b| st.cmp(a, b));
+        }
+        true
+    }
+
+    /// While a media filter is on: have the headers of the GIF, WebP and
+    /// PNG files found so far read on a thread of their own (see `probe`),
+    /// and refile those read since the last call.  Returns whether any
+    /// category changed.
+    pub fn check_categories(&mut self, wake: &Wake) -> bool {
+        let probe = self.probe.get_or_insert_with(|| Probe::start(wake.clone()));
+        let new = probe.next..self.st.items.len();
+        probe.next = new.end;
+        let jobs: Vec<_> = new.filter_map(|i| self.st.may_animate(i as u32)).collect();
+        let found = probe.exchange(jobs);
+        found.into_iter().fold(false, |changed, (id, cat)| self.set_category(id, cat) || changed)
+    }
+
+    /// `check_categories` for everything at once, waiting for the reads
+    /// (the web view, which builds a playlist in one go).
+    pub fn check_categories_now(&mut self) {
+        for id in 0..self.st.items.len() as u32 {
+            if let Some((id, path, format)) = self.st.may_animate(id)
+                && let Some(cat) = probe::category(&path, format)
+            {
+                self.set_category(id, cat);
+            }
         }
     }
 
@@ -1096,6 +1151,49 @@ mod tests {
             .count();
         // Every time when both had the same key; now about one seed in four.
         assert!(adjacent < 10, "{adjacent} of 20");
+    }
+
+    #[test]
+    fn refiled_categories_move_between_filters() {
+        let mut c = Collection::for_list(Sort::Name, 0);
+        c.apply(lines(&["/p/a.webp", "/p/b.png", "/p/c.jpg"]));
+        let (img, anim) = (1 << Category::Image as u8, 1 << Category::Animation as u8);
+        assert_eq!((c.count(img), c.count(anim)), (2, 1));
+        let (webp, png) = (c.at_rank(0, 0xff).unwrap(), c.at_rank(1, 0xff).unwrap());
+        assert!(c.set_category(webp, Category::Image));
+        assert!(c.set_category(png, Category::Animation));
+        assert!(!c.set_category(png, Category::Animation));
+        assert_eq!((c.count(img), c.count(anim)), (2, 1));
+        assert_eq!(c.at_rank(0, anim), Some(png));
+        assert_eq!((c.rank(webp, img), c.category(webp)), (Some(0), Category::Image));
+    }
+
+    #[test]
+    fn headers_settle_which_files_animate() {
+        let dir = tempfile::tempdir().unwrap();
+        let still = dir.path().join("still.webp");
+        image::RgbaImage::new(2, 2).save(&still).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let files = [still, fixtures.join("anim2.png"), fixtures.join("anim3.webp")];
+        let paths = files.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>();
+        let anim = 1 << Category::Animation as u8;
+        let animated = |c: &Collection| (0..c.count(anim)).map(|k| c.name(c.at_rank(k, anim).unwrap()).to_owned()).collect::<Vec<_>>();
+        let mut c = Collection::for_list(Sort::Native, 0);
+        c.apply(lines(&paths.iter().map(|p| &**p).collect::<Vec<_>>()));
+        // By extension: both WebPs.
+        assert_eq!(animated(&c), ["still.webp", "anim3.webp"]);
+        let wake: Wake = Arc::new(|| {});
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while animated(&c) != ["anim2.png", "anim3.webp"] && std::time::Instant::now() < until {
+            c.check_categories(&wake);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(animated(&c), ["anim2.png", "anim3.webp"]);
+        // The web view's way: all at once.
+        let mut c = Collection::for_list(Sort::Native, 0);
+        c.apply(lines(&paths.iter().map(|p| &**p).collect::<Vec<_>>()));
+        c.check_categories_now();
+        assert_eq!(animated(&c), ["anim2.png", "anim3.webp"]);
     }
 
     #[test]

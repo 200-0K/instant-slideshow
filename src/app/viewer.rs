@@ -203,7 +203,9 @@ impl Viewer {
             let coll = &mut self.src.coll;
             self.src.inbox.drain(DRAIN_BUDGET, |m| coll.apply(m));
         }
-        let grew = (self.src.coll.len(), self.src.coll.done) != before;
+        // A filter needs GIF, WebP and PNG files filed by what they are.
+        let refiled = self.nav.mask != ALL_CATEGORIES && self.src.coll.check_categories(&self.wake);
+        let grew = (self.src.coll.len(), self.src.coll.done) != before || refiled;
         if grew {
             self.dirty = true; // the position counter
         }
@@ -554,6 +556,8 @@ impl Viewer {
         log::debug!("decoded {id} {:?} in {:.1} ms", done.want, done.elapsed.as_secs_f64() * 1e3);
         match done.output {
             Output::Still(s) => {
+                // A decode settles whether a GIF, WebP or PNG animates.
+                self.dirty |= self.src.coll.set_category(id, Category::Image);
                 let mut img = Img::Cpu(s.pixels);
                 if let Some(gfx) = gfx {
                     img.upload(gfx, true);
@@ -577,6 +581,7 @@ impl Viewer {
                 self.cache.no_thumb.insert(id);
             }
             Output::Anim(stream) => {
+                self.dirty |= self.src.coll.set_category(id, Category::Animation);
                 if self.keep.contains(&id) && !self.players.contains_key(&id) {
                     self.players.insert(id, AnimPlayer::new(stream));
                 }
