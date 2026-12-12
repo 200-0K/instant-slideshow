@@ -194,6 +194,8 @@ pub struct App {
     /// whether one is open.
     answers: (Sender<Option<Cmd>>, Receiver<Option<Cmd>>),
     asking: bool,
+    /// Files dropped this turn: winit reports each item on its own.
+    dropped: Vec<PathBuf>,
     cursor_hidden: bool,
     resize_cursor: Option<ResizeDirection>,
     deadline: Option<Instant>,
@@ -289,6 +291,7 @@ impl App {
             undo: Vec::new(),
             answers: channel(),
             asking: false,
+            dropped: Vec::new(),
             cursor_hidden: false,
             resize_cursor: None,
             deadline: None,
@@ -338,23 +341,35 @@ impl App {
     }
 
     /// Open a folder or file the user picked or dropped, as the start
-    /// screen's settings say.
-    fn open_path(&mut self, path: PathBuf) {
-        match source::classify(&path) {
-            Ok(t) => {
-                self.reload_recents();
-                let s = source::open_session(&t, &self.state, None);
-                self.show(s);
-            }
-            Err(e) => {
-                if let Screen::Viewer(v) = &mut self.screen {
-                    v.toast(e);
-                } else {
-                    self.picker.error = Some(e);
+    /// screen's settings say.  Of several dropped at once, the first that
+    /// can be played: one slideshow, not one after another.
+    fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut error = None;
+        for path in &paths {
+            match source::classify(path) {
+                Ok(t) => {
+                    self.reload_recents();
+                    let s = source::open_session(&t, &self.state, None);
+                    self.show(s);
+                    if paths.len() > 1
+                        && let Screen::Viewer(v) = &mut self.screen
+                    {
+                        v.toast(format!("Opened {}: drop one folder or file at a time", viewer::file_name(path)));
+                    }
+                    return;
                 }
-                self.redraw();
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
             }
         }
+        let Some(e) = error else { return };
+        if let Screen::Viewer(v) = &mut self.screen {
+            v.toast(e);
+        } else {
+            self.picker.error = Some(e);
+        }
+        self.redraw();
     }
 
     /// Save the slideshow's position and free its textures.
@@ -702,7 +717,7 @@ impl App {
                     .add_filter("All files", &["*"]);
                 self.pick(dialog, rfd::FileDialog::pick_file);
             }
-            Cmd::Open(path) => self.open_path(path),
+            Cmd::Open(path) => self.open_paths(vec![path]),
             Cmd::NoDialog => {
                 self.picker.error = Some(
                     "No file dialog is available: install xdg-desktop-portal or zenity, or drop a folder or file onto this window.".into(),
@@ -1144,7 +1159,7 @@ impl ApplicationHandler<UserEvent> for App {
             // Minimising may say only this (X11).
             WindowEvent::Resized(_) | WindowEvent::Occluded(_) => self.place_changed = true,
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
-            WindowEvent::DroppedFile(p) => self.open_path(p),
+            WindowEvent::DroppedFile(p) => self.dropped.push(p),
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
                 if event.state == ElementState::Pressed && (!consumed || self.keys_are_ours()) =>
             {
@@ -1171,6 +1186,10 @@ impl ApplicationHandler<UserEvent> for App {
             if let Some(c) = answer {
                 self.run(c, event_loop);
             }
+        }
+        if !self.dropped.is_empty() {
+            let dropped = std::mem::take(&mut self.dropped);
+            self.open_paths(dropped);
         }
         // Once the turn's events are in: a maximise moves the window before
         // the system says it is maximised.

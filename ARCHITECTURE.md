@@ -183,7 +183,8 @@ common change has one place to start:
 - the loader's queue replacement;
 - the store's edits, backup copy and legacy import, checkpoint merges and
   settings changes, and session summaries;
-- opening, reordering and the start screen's defaults (`app/source.rs`);
+- opening, reordering and the start screen's defaults, and on Windows
+  following a shortcut (`app/source.rs`);
 - where the window opens (`app/place.rs`) and which character a key
   stands for in shortcuts;
 - the server's range parsing, tokens and ids.

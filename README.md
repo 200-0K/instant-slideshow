@@ -74,7 +74,8 @@ slideshow continued from the start screen keeps its own.
 | `--import FILE` | Import sessions from the old version's `recents.json`. |
 | `--serve` | Start the web view instead of the window (see below). |
 
-You can also drop a folder or file onto the window.
+You can also drop a folder or file onto the window, or a shortcut to one
+on Windows. Of several dropped at once, the first opens.
 
 ### Keys and mouse
 

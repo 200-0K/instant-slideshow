@@ -22,8 +22,10 @@ pub struct Target {
     pub start_file: Option<PathBuf>,
 }
 
-/// Work out what `path` is.
+/// Work out what `path` is: for a Windows shortcut, what it points to.
 pub fn classify(path: &Path) -> Result<Target, String> {
+    #[cfg(windows)]
+    let path = &shortcut_target(path).unwrap_or_else(|| path.to_path_buf());
     let path = lexical(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
     let meta = std::fs::metadata(&path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     if meta.is_dir() {
@@ -38,6 +40,41 @@ pub fn classify(path: &Path) -> Result<Target, String> {
     }
     let folder = path.parent().ok_or("the file has no folder")?.to_path_buf();
     Ok(Target { source: folder, kind: SourceKind::Folder, start_file: Some(path) })
+}
+
+/// The file or folder a shortcut (.lnk) points to; None if `path` is not
+/// one, or it points to something that is not a file (a printer, say).
+/// Explorer hands over the shortcut itself when one is dropped.
+#[cfg(windows)]
+fn shortcut_target(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{Interface, PCWSTR};
+
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+        return None;
+    }
+    let link: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut target = vec![0u16; 32768];
+    // The window's thread has COM already (winit sets it up for drops):
+    // this only counts one more user, undone below.  Before the window
+    // exists, it sets COM up for the call.
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let read = (|| unsafe {
+        let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        shell.cast::<IPersistFile>()?.Load(PCWSTR(link.as_ptr()), STGM_READ)?;
+        shell.GetPath(&mut target, std::ptr::null_mut(), 0)
+    })();
+    if com {
+        unsafe { CoUninitialize() };
+    }
+    read.ok()?;
+    let len = target.iter().position(|&c| c == 0)?;
+    (len > 0).then(|| PathBuf::from(OsString::from_wide(&target[..len])))
 }
 
 /// `path` with "." and ".." worked out from the text, as `absolute` does
@@ -159,6 +196,34 @@ mod tests {
         assert_eq!(lexical(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
         assert_eq!(lexical(Path::new("/a/..")), PathBuf::from("/"));
         assert_eq!(lexical(Path::new("/..")), PathBuf::from("/"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shortcut_opens_what_it_points_to() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile};
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        use windows::core::{Interface, PCWSTR};
+
+        let dir = tempfile::tempdir().unwrap();
+        let photos = dir.path().join("Photos");
+        std::fs::create_dir(&photos).unwrap();
+        let lnk = dir.path().join("Photos.lnk");
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+        let (to, at) = (wide(&photos), wide(&lnk));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            shell.SetPath(PCWSTR(to.as_ptr())).unwrap();
+            shell.cast::<IPersistFile>().unwrap().Save(PCWSTR(at.as_ptr()), true).unwrap();
+        }
+        let t = classify(&lnk).unwrap();
+        // The temporary folder may be spelled in 8.3 names, the target not.
+        assert_eq!(t.source.canonicalize().unwrap(), photos.canonicalize().unwrap());
+        assert_eq!(t.kind, SourceKind::Folder);
+        // Not a shortcut: left as it is.
+        assert_eq!(shortcut_target(&dir.path().join("Photos")), None);
     }
 
     fn folder(sort: Sort, duration: f64, recursive: bool) -> Session {
