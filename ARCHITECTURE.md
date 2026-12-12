@@ -144,7 +144,7 @@ common change has one place to start:
 `cargo test` covers:
 - natural ordering, the ordered index under random inserts and removals,
   and collection orders and filters;
-- the scanner against real temporary trees;
+- the scanner against real temporary trees (links, unreadable folders);
 - list parsing (encodings and code pages, cleaned and relative lines);
 - decoders (orientation in every container, scaled JPEG, size limits,
   animations and their loop lengths, truncated files);

@@ -100,6 +100,10 @@ impl Picker {
             )
             .on_hover_text("Seconds per slide");
             ui.checkbox(&mut st.recursive, "Include subfolders");
+            if cfg!(windows) {
+                ui.checkbox(&mut st.include_cloud_files, "Include online-only files")
+                    .on_hover_text("OneDrive and other cloud files not downloaded yet. Showing one downloads it.");
+            }
         });
         if *st != before {
             out.push(Cmd::SaveSettings);

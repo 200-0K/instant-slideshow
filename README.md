@@ -17,7 +17,8 @@ files or a million. It is written in Rust and draws with OpenGL.
 - **Playback rules.** Each slide shows for its slide time. An animation or a
   video always plays to its end first, then loops until the slide time is up.
   Slides change instantly, with no transition.
-- **Sources.** A folder (with or without subfolders), a list of files
+- **Sources.** A folder (with or without subfolders; links and junctions to
+  folders are followed, each folder once), a list of files
   (`.txt`, `.m3u`, `.m3u8`: one path or `file://` URI per line, `#` lines
   skipped), or one file (its folder plays, starting there).
 - **Orders.** Random (reproducible), Name (natural, like Explorer), Date,
@@ -125,7 +126,7 @@ Besides what the app changes itself, you can edit these settings:
 | `cache_mb` | 384 | Memory for decoded slides. |
 | `animation_budget_mb` | 256 | Animations up to this size are kept whole; longer ones stream. |
 | `include_hidden` | false | Scan hidden files and folders. |
-| `include_cloud_files` | false | Include OneDrive and other files that are not downloaded yet (showing them downloads them). |
+| `include_cloud_files` | false | Include OneDrive and other files that are not downloaded yet (showing them downloads them). On Windows the start screen has a checkbox for it. |
 
 The first run imports the old Python version's `recents.json` if it finds one
 next to the program or in the current folder.

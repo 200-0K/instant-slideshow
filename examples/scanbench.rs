@@ -40,7 +40,7 @@ fn main() {
     }
     let total = t0.elapsed();
     println!(
-        "{:?} {:?}: {} items | first item {:.1} ms | start item {:.1} ms | done {:.0} ms | {:.0} items/s | max apply slice {:.1} ms | RSS {:.0} MB | unreadable {} skipped {}",
+        "{:?} {:?}: {} items | first item {:.1} ms | start item {:.1} ms | done {:.0} ms | {:.0} items/s | max apply slice {:.1} ms | RSS {:.0} MB | unreadable {} online-only {} skipped {}",
         target.file_name().unwrap(),
         sort,
         c.len(),
@@ -51,6 +51,7 @@ fn main() {
         max_slice.as_secs_f64() * 1e3,
         instant_slideshow::app::bench::rss_mb().0,
         c.stats.unreadable_dirs,
+        c.stats.online_only,
         c.stats.skipped
     );
 }

@@ -143,7 +143,7 @@ impl Viewer {
             }
             None if coll.done => (
                 "No images or videos found".to_owned(),
-                coll.stats.failure.clone().unwrap_or_else(|| self.session.source.display().to_string()),
+                coll.stats.why_empty().unwrap_or_else(|| self.session.source.display().to_string()),
             ),
             None => ("Looking for pictures…".to_owned(), self.session.source.display().to_string()),
         };
@@ -248,9 +248,8 @@ impl Viewer {
         if !coll.done {
             s.push_str(" …");
         }
-        let unreadable = coll.stats.unreadable_dirs;
-        if unreadable > 0 {
-            s.push_str(&format!("   {unreadable} folders unreadable"));
+        for note in coll.stats.notes() {
+            s.push_str(&format!("   {note}"));
         }
         if self.failures > 0 {
             s.push_str(&format!("   {} files failed", self.failures));

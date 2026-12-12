@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use serde::{Deserialize, Serialize};
 
 use crate::media::format::{Category, Format, category_of};
+use crate::store::group;
 pub use index::Mask;
 use index::OrderedIndex;
 
@@ -115,10 +116,15 @@ pub enum Msg {
         paths: Vec<(String, i64)>,
     },
     /// A folder that could not be read (permissions, vanished, I/O error).
+    /// Its last batch still follows, empty.
     Unreadable(PathBuf),
-    /// Files left out on purpose: cloud-only placeholders that opening
-    /// would download, or names that are not valid Unicode.
-    Skipped(u32),
+    /// Files left out: online-only placeholders that opening would
+    /// download, and others that cannot be shown (names that are not valid
+    /// Unicode, broken links, unreadable entries).
+    Skipped {
+        online_only: u32,
+        other: u32,
+    },
     /// The source failed as a whole (list file missing, root unreadable).
     Failed(String),
     Done,
@@ -127,9 +133,48 @@ pub enum Msg {
 #[derive(Default, Clone, Debug)]
 pub struct Stats {
     pub unreadable_dirs: u32,
+    /// Files not downloaded yet (see `ScanOptions::include_cloud`).
+    pub online_only: u32,
     pub skipped: u32,
     pub non_media_lines: u32,
     pub failure: Option<String>,
+}
+
+fn count(n: u32, one: &str, many: &str) -> String {
+    format!("{} {}", group(n as usize), if n == 1 { one } else { many })
+}
+
+impl Stats {
+    /// What was left out of the slideshow, for the user: "2 folders
+    /// unreadable", "1,204 not downloaded".
+    pub fn notes(&self) -> Vec<String> {
+        [
+            (self.unreadable_dirs, "folder unreadable", "folders unreadable"),
+            (self.online_only, "not downloaded", "not downloaded"),
+            (self.skipped, "file unreadable", "files unreadable"),
+        ]
+        .into_iter()
+        .filter(|&(n, ..)| n > 0)
+        .map(|(n, one, many)| count(n, one, many))
+        .collect()
+    }
+
+    /// Why a source that has been read to the end shows nothing, when that
+    /// is known.
+    pub fn why_empty(&self) -> Option<String> {
+        if let Some(f) = &self.failure {
+            return Some(f.clone());
+        }
+        if self.online_only > 0 {
+            let files = count(self.online_only, "file is", "files are");
+            return Some(format!("{files} online only. To show them, tick \u{201c}Include online-only files\u{201d} on the start screen."));
+        }
+        if self.non_media_lines > 0 {
+            return Some(format!("{} of the list: no pictures or videos", count(self.non_media_lines, "line", "lines")));
+        }
+        let notes = self.notes();
+        (!notes.is_empty()).then(|| notes.join(", "))
+    }
 }
 
 const INDEXED: u8 = 1;
@@ -403,7 +448,10 @@ impl Collection {
             Msg::Dir(batch) => self.apply_dir(batch),
             Msg::Paths { first_seq, paths } => self.apply_paths(first_seq, paths),
             Msg::Unreadable(_) => self.stats.unreadable_dirs += 1,
-            Msg::Skipped(n) => self.stats.skipped += n,
+            Msg::Skipped { online_only, other } => {
+                self.stats.online_only += online_only;
+                self.stats.skipped += other;
+            }
             Msg::Failed(why) => {
                 self.stats.failure = Some(why);
                 self.done = true;
@@ -1021,6 +1069,20 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_folder_does_not_hold_back_its_siblings() {
+        let (mut c, root) = Collection::for_folder("/r", Sort::Name, 1);
+        c.apply(batch(root, "/r", &[], &[], vec![sub(1, "/r/a", &[0]), sub(2, "/r/b", &[1])]));
+        c.apply(batch(2, "/r/b", &[1], &["1.jpg"], vec![]));
+        assert_eq!(c.start_item(0xff), None, "/r/a is still to come");
+        // What the scanner sends for a folder it cannot read.
+        c.apply(Msg::Unreadable("/r/a".into()));
+        c.apply(batch(1, "/r/a", &[0], &[], vec![]));
+        assert!(!c.done);
+        assert_eq!(c.start_item(0xff).map(|id| c.name(id)), Some("1.jpg"));
+        assert_eq!(c.stats.notes(), ["1 folder unreadable"]);
+    }
+
+    #[test]
     fn a_path_listed_twice_is_not_shown_twice_in_a_row() {
         let paths = ["/p/a.jpg", "/p/b.jpg", "/p/c.jpg", "/p/d.jpg", "/p/b.jpg", "/p/e.jpg", "/p/f.jpg", "/p/g.jpg"];
         let adjacent = (1..=20)
@@ -1034,5 +1096,19 @@ mod tests {
             .count();
         // Every time when both had the same key; now about one seed in four.
         assert!(adjacent < 10, "{adjacent} of 20");
+    }
+
+    #[test]
+    fn says_what_was_left_out() {
+        let mut st = Stats::default();
+        assert_eq!(st.why_empty(), None);
+        st.unreadable_dirs = 2;
+        st.skipped = 1204;
+        assert_eq!(st.notes(), ["2 folders unreadable", "1,204 files unreadable"]);
+        assert_eq!(st.why_empty().as_deref(), Some("2 folders unreadable, 1,204 files unreadable"));
+        st.online_only = 1;
+        assert!(st.why_empty().unwrap().starts_with("1 file is online only."));
+        st.failure = Some("Cannot read /r".into());
+        assert_eq!(st.why_empty().as_deref(), Some("Cannot read /r"));
     }
 }
