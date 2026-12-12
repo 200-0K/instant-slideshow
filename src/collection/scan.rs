@@ -8,8 +8,9 @@
 //! latency, not CPU, dominates directory listing).
 //!
 //! Scanning never opens or stats files except for their modification time
-//! in Date order (free on Windows, one `statx` per file elsewhere): opening
-//! is what is slow under antivirus, and on cloud drives it downloads.
+//! in Date order (free on Windows, one `statx` per file elsewhere) and the
+//! targets of symbolic links: opening is what is slow under antivirus, and
+//! on cloud drives it downloads.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -21,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{DirBatch, FileEntry, Msg, NewDir, Sort, natural};
+use super::{DirBatch, FileEntry, Msg, NewDir, Sort, modified_ns, natural};
 use crate::media::format::Format;
 
 /// Files per message: big enough to amortise channel traffic, small enough
@@ -171,6 +172,10 @@ struct Shared {
     opts: ScanOptions,
     feed: Feed,
     root_id: u32,
+    root: PathBuf,
+    /// Real paths of the trees being read: the root, then each linked folder
+    /// followed (see `Shared::follow`).
+    trees: Mutex<Vec<PathBuf>>,
 }
 
 /// A running scan.  Dropping it cancels the workers (they finish the folder
@@ -202,6 +207,8 @@ pub fn scan_folder(root: &Path, root_id: u32, dir_ids: Arc<AtomicU32>, opts: Sca
         opts,
         feed,
         root_id,
+        root: root.to_path_buf(),
+        trees: Mutex::default(),
     });
     for i in 0..threads {
         let shared = shared.clone();
@@ -249,37 +256,61 @@ fn next_job(sh: &Shared) -> Option<Job> {
     }
 }
 
+/// Whether Windows file attributes mark a file as online-only (OneDrive and
+/// the like): reading it downloads it.
 #[cfg(windows)]
-fn skip_by_attributes(entry: &fs::DirEntry, opts: &ScanOptions) -> Option<bool> {
-    use std::os::windows::fs::MetadataExt;
-    const HIDDEN: u32 = 0x2;
-    const SYSTEM: u32 = 0x4;
+pub fn online_only(attrs: u32) -> bool {
     const OFFLINE: u32 = 0x1000;
     const RECALL_ON_OPEN: u32 = 0x4_0000;
     const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    attrs & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+}
+
+/// Why an entry is left out, if its attributes say so (only Windows has
+/// attributes that do).
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Skip {
+    Hidden,
+    /// Counted: the user may want to know.
+    OnlineOnly,
+    Unreadable,
+}
+
+#[cfg(windows)]
+fn skip_by_attributes(entry: &fs::DirEntry, opts: &ScanOptions) -> Option<Skip> {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN: u32 = 0x2;
+    const SYSTEM: u32 = 0x4;
     // Free on Windows: the attributes come with the directory listing.
-    let attrs = entry.metadata().ok()?.file_attributes();
+    let Ok(meta) = entry.metadata() else { return Some(Skip::Unreadable) };
+    let attrs = meta.file_attributes();
     if !opts.include_hidden && attrs & (HIDDEN | SYSTEM) != 0 {
-        return Some(true);
+        return Some(Skip::Hidden);
     }
-    if !opts.include_cloud && attrs & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0 {
-        return None; // counted as skipped
-    }
-    Some(false)
+    (!opts.include_cloud && online_only(attrs)).then_some(Skip::OnlineOnly)
 }
 
 #[cfg(not(windows))]
-fn skip_by_attributes(_: &fs::DirEntry, _: &ScanOptions) -> Option<bool> {
-    Some(false)
+fn skip_by_attributes(_: &fs::DirEntry, _: &ScanOptions) -> Option<Skip> {
+    None
 }
 
-fn mtime_of(entry: &fs::DirEntry) -> i64 {
-    entry
-        .metadata()
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs() as i64)
+impl Shared {
+    /// Whether to read the folder a link (or junction) leads to.  Not when
+    /// it leads into a tree already being read, or to a folder holding one:
+    /// that is how links make loops and duplicates.
+    fn follow(&self, link: &Path) -> bool {
+        let Ok(target) = fs::canonicalize(link) else { return false };
+        let mut trees = self.trees.lock().expect("scan trees poisoned");
+        if trees.is_empty() {
+            trees.extend(fs::canonicalize(&self.root).ok());
+        }
+        if trees.iter().any(|t| target.starts_with(t) || t.starts_with(&target)) {
+            return false;
+        }
+        trees.push(target);
+        true
+    }
 }
 
 /// Read one folder, send its contents, and return its subfolders as jobs.
@@ -287,12 +318,15 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
     let opts = &sh.opts;
     let rd = match fs::read_dir(&*job.path) {
         Ok(rd) => rd,
-        Err(e) => {
-            sh.feed.send(if job.id == sh.root_id {
-                Msg::Failed(format!("Cannot read {}: {e}", job.path))
-            } else {
-                Msg::Unreadable(PathBuf::from(&*job.path))
-            });
+        Err(e) if job.id == sh.root_id => {
+            sh.feed.send(Msg::Failed(format!("Cannot read {}: {e}", job.path)));
+            return Vec::new();
+        }
+        Err(_) => {
+            sh.feed.send(Msg::Unreadable(PathBuf::from(&*job.path)));
+            // Its (empty) last batch marks it read: until then, nothing that
+            // sorts after it would count as settled.
+            send_batch(sh, job, 0, Vec::new(), Vec::new(), true);
             return Vec::new();
         }
     };
@@ -300,7 +334,7 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
     let mut files: Vec<FileEntry> = Vec::new();
     let mut subdirs: Vec<String> = Vec::new();
     let mut sent = 0u32;
-    let mut skipped = 0u32;
+    let (mut online_only, mut skipped) = (0u32, 0u32);
     for entry in rd {
         if sh.cancel.load(Ordering::Relaxed) {
             return Vec::new();
@@ -317,23 +351,38 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
         if !opts.include_hidden && name.starts_with('.') {
             continue;
         }
-        let Ok(ft) = entry.file_type() else {
+        let Ok(mut ft) = entry.file_type() else {
             skipped += 1;
             continue;
         };
-        if ft.is_symlink() {
-            continue; // links and junctions are not followed: no loops
-        }
         match skip_by_attributes(&entry, opts) {
-            Some(false) => {}
-            Some(true) => continue,
-            None => {
+            None => {}
+            Some(Skip::Hidden) => continue,
+            Some(Skip::OnlineOnly) => {
+                online_only += 1;
+                continue;
+            }
+            Some(Skip::Unreadable) => {
                 skipped += 1;
                 continue;
             }
         }
+        // A link counts as what it leads to; a dangling one cannot be shown.
+        let mut target = None;
+        if ft.is_symlink() {
+            match fs::metadata(entry.path()) {
+                Ok(m) => {
+                    ft = m.file_type();
+                    target = Some(m);
+                }
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            }
+        }
         if ft.is_dir() {
-            if opts.recursive {
+            if opts.recursive && (target.is_none() || sh.follow(&entry.path())) {
                 subdirs.push(name.to_owned());
             }
             continue;
@@ -341,7 +390,11 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
         let Some(format) = Format::from_name(name) else {
             continue;
         };
-        let mtime = if opts.sort == Sort::Date { mtime_of(&entry) } else { 0 };
+        let mtime = match (opts.sort, target) {
+            (Sort::Date, Some(m)) => modified_ns(Ok(m)),
+            (Sort::Date, None) => modified_ns(entry.metadata()),
+            _ => 0,
+        };
         files.push(FileEntry { name: name.to_owned(), format, mtime });
         if streaming && files.len() >= CHUNK {
             let chunk = std::mem::take(&mut files);
@@ -350,8 +403,8 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
             sent += n;
         }
     }
-    if skipped > 0 {
-        sh.feed.send(Msg::Skipped(skipped));
+    if online_only + skipped > 0 {
+        sh.feed.send(Msg::Skipped { online_only, other: skipped });
     }
     if opts.sort == Sort::Name {
         files.sort_by(|a, b| natural::compare(&a.name, &b.name));
@@ -464,5 +517,59 @@ mod tests {
         assert_eq!(names[9], "img9.jpg");
         assert_eq!(names[10], "img10.jpg");
         assert_eq!(names[4999], "img4999.jpg");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_subfolder_is_closed_at_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (locked, open) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir_all(&locked).unwrap();
+        fs::create_dir_all(&open).unwrap();
+        fs::write(open.join("1.jpg"), b"").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&locked).is_ok() {
+            return; // running as root: nothing is unreadable
+        }
+        let (mut c, root_id) = Collection::for_folder(&dir.path().to_string_lossy(), Sort::Name, 7);
+        let (feed, inbox) = channel(Arc::new(|| {}));
+        let _scan = scan_folder(dir.path(), root_id, c.dir_ids(), ScanOptions::new(Sort::Name, true), feed);
+        let mut msgs = Vec::new();
+        inbox.drain_to_end(|m| msgs.push(m));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        // Everything but the end of the scan: 1.jpg must already count as
+        // settled, though it sorts after the folder that failed.
+        for m in msgs.into_iter().filter(|m| !matches!(m, Msg::Done)) {
+            c.apply(m);
+        }
+        assert_eq!(c.stats.unreadable_dirs, 1);
+        assert_eq!(c.start_item(0xff).map(|id| c.name(id)), Some("1.jpg"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_followed_once_and_loops_are_not() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (root, outside) = (dir.path().join("root"), dir.path().join("outside"));
+        fs::create_dir_all(root.join("pics")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("pics/1.jpg"), b"").unwrap();
+        fs::write(outside.join("o.jpg"), b"").unwrap();
+        symlink(outside.join("o.jpg"), root.join("f.jpg")).unwrap();
+        symlink(&outside, root.join("out")).unwrap();
+        symlink(&outside, root.join("out2")).unwrap(); // the same folder again
+        symlink(&root, root.join("loop")).unwrap();
+        symlink(root.join("pics"), root.join("again")).unwrap();
+        symlink(root.join("gone.jpg"), root.join("dangling.jpg")).unwrap();
+        let c = run(&root, Sort::Name, true);
+        let found = rel(&c, &root);
+        // Whichever link to `outside` is read first is followed.
+        assert!(
+            matches!(&found[..], [f, o, p] if f == "f.jpg" && (o == "out/o.jpg" || o == "out2/o.jpg") && p == "pics/1.jpg"),
+            "{found:?}"
+        );
+        assert_eq!(c.stats.skipped, 1, "the dangling link");
     }
 }

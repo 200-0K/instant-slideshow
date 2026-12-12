@@ -130,6 +130,10 @@ impl Picker {
             ui.label(RichText::new("per slide").color(Color32::from_gray(150)));
             ui.add_space(8.0);
             ui.checkbox(&mut st.recursive, "Include subfolders").on_hover_text(TIP);
+            if cfg!(windows) {
+                ui.checkbox(&mut st.include_cloud_files, "Include online-only files")
+                    .on_hover_text("OneDrive and other cloud files not downloaded yet. Showing one downloads it.");
+            }
         });
         // One save when a drag ends, not one per frame of it.
         if *st != before {

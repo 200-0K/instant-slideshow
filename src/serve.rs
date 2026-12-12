@@ -32,7 +32,7 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::collection::{Collection, Sort};
 use crate::media::anim;
-use crate::media::format::Format;
+use crate::media::format::{ALL_CATEGORIES, Format};
 use crate::media::still;
 use crate::store::{self, Session, Settings, SourceKind, Store};
 
@@ -407,6 +407,10 @@ fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
     let mut src = crate::app::source::open(s, settings, Arc::new(|| {}));
     let coll = &mut src.coll;
     src.inbox.drain_to_end(|m| coll.apply(m));
+    // A filter needs GIF, WebP and PNG files filed by what they are.
+    if s.mask() != ALL_CATEGORIES {
+        coll.check_categories_now();
+    }
     Ok(Playlist {
         source: s.source.clone(),
         kind: s.kind,

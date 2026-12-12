@@ -3,8 +3,11 @@
 //! Images are decoded *near* display size rather than at full resolution
 //! and scaled by the GPU: a 24 MP photo is 96 MB as RGBA but 4 MB at 1080p.
 //! JPEG goes further and decodes at 1/2, 1/4 or 1/8 scale inside the DCT,
-//! roughly halving decode time for large photos.  Full resolution is only
-//! decoded when the user zooms past the fit size.
+//! roughly halving decode time for large photos.  Full resolution (as much
+//! as a texture holds) is only decoded when the user zooms past the fit size.
+//!
+//! Every decoder turns its image upright the same way: fit the pixels as
+//! stored, then apply the orientation (EXIF, or the container's own).
 
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -13,8 +16,8 @@ use std::sync::OnceLock;
 use fast_image_resize as fr;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
-use super::exif;
 use super::format::Format;
+use super::{exif, heif};
 
 /// Decoded pixels, rows packed: 1 (gray), 3 (RGB) or 4 (RGBA, straight
 /// alpha) bytes per pixel.  Fewer channels mean less memory and faster
@@ -110,10 +113,17 @@ pub fn fit(size: (u32, u32), bound: (u32, u32), upscale: bool) -> (u32, u32) {
 /// risking the allocation (a 1 GB image would otherwise be attempted).
 pub(crate) const MAX_ALLOC: u64 = 1 << 30;
 
-fn limits() -> Limits {
+pub(crate) fn limits() -> Limits {
     let mut l = Limits::default();
     l.max_alloc = Some(MAX_ALLOC);
     l
+}
+
+/// Refuse a decode that needs more than `MAX_ALLOC` bytes.  A damaged
+/// header can claim 65535x65535 pixels, and a failed allocation aborts the
+/// whole app instead of failing one slide.
+pub(crate) fn check_alloc(bytes: u64, (w, h): (u32, u32)) -> Result<()> {
+    if bytes > MAX_ALLOC { Err(DecodeError(format!("image too large or damaged ({w}x{h})"))) } else { Ok(()) }
 }
 
 /// Decode `path` to fit inside `bound` (physical pixels), or at full
@@ -142,14 +152,15 @@ pub fn decode(path: &Path, format: Format, bound: Option<(u32, u32)>) -> Result<
         Format::Avif => decode_avif(path, bound),
         Format::Jxl => {
             let file = std::fs::File::open(path).map_err(err)?;
-            let dec = jxl_oxide::integration::JxlDecoder::new(BufReader::new(file)).map_err(err)?;
-            from_decoder(dec, bound)
+            let mut dec = jxl_oxide::integration::JxlDecoder::new(BufReader::new(file)).map_err(err)?;
+            dec.set_limits(limits()).map_err(err)?;
+            // Already upright: jxl-oxide applies the codestream's orientation,
+            // which the format makes authoritative.  The Exif copy that
+            // `orientation()` would apply again is only kept for rebuilding
+            // the original JPEG.
+            from_decoder(dec, bound, 1)
         }
-        Format::Raw => {
-            let img = rawler::analyze::extract_preview_pixels(path, &rawler::decoders::RawDecodeParams::default()).map_err(err)?;
-            let full = (img.width(), img.height());
-            Ok(Still { pixels: resize(Pixels::from_dynamic(img), bound)?, full_size: full })
-        }
+        Format::Raw => decode_raw(path, bound),
         Format::Video => Err(DecodeError("not an image".into())),
         _ => {
             register_extra_formats();
@@ -166,16 +177,29 @@ fn register_extra_formats() {
 
 fn generic_from_reader<R: std::io::BufRead + std::io::Seek>(mut reader: ImageReader<R>, bound: Option<(u32, u32)>) -> Result<Still> {
     reader.limits(limits());
-    let dec = reader.into_decoder().map_err(err)?;
-    from_decoder(dec, bound)
+    let mut dec = reader.into_decoder().map_err(err)?;
+    let orientation = dec.orientation().map_or(1, |o| u16::from(o.to_exif()));
+    from_decoder(dec, bound, orientation)
 }
 
-fn from_decoder(mut dec: impl ImageDecoder, bound: Option<(u32, u32)>) -> Result<Still> {
-    let orientation = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(dec).map_err(err)?;
-    img.apply_orientation(orientation);
-    let full = (img.width(), img.height());
-    Ok(Still { pixels: resize(Pixels::from_dynamic(img), bound)?, full_size: full })
+/// Decode the whole image, then fit it and apply the EXIF `orientation`.
+fn from_decoder(dec: impl ImageDecoder, bound: Option<(u32, u32)>, orientation: u16) -> Result<Still> {
+    // image's decoders only check the dimensions against the limits; the
+    // pixel buffer itself is allocated without asking.
+    let stored = dec.dimensions();
+    check_alloc(dec.total_bytes(), stored)?;
+    let img = DynamicImage::from_decoder(dec).map_err(err)?;
+    upright(Pixels::from_dynamic(img), stored, bound, &[orientation])
+}
+
+/// Fit pixels into `bound`, then turn them upright by applying the EXIF
+/// orientations `steps` in order.  `stored` is the full size as stored,
+/// which `px` may already be smaller than (a scaled JPEG decode).
+fn upright(px: Pixels, stored: (u32, u32), bound: Option<(u32, u32)>, steps: &[u16]) -> Result<Still> {
+    let turned = steps.iter().filter(|o| (5..=8).contains(*o)).count() % 2 == 1;
+    let swap = |(w, h): (u32, u32)| if turned { (h, w) } else { (w, h) };
+    let px = resize(px, bound.map(swap))?;
+    Ok(Still { pixels: steps.iter().fold(px, |p, &o| orient(p, o)), full_size: swap(stored) })
 }
 
 /// Downscale to fit `bound` (never up: the GPU does that for free).
@@ -205,30 +229,54 @@ pub fn resize(p: Pixels, bound: Option<(u32, u32)>) -> Result<Pixels> {
 fn decode_jpeg(data: &[u8], bound: Option<(u32, u32)>) -> Result<Still> {
     let meta = exif::read_jpeg_meta(data);
     let mut dec = jpeg_decoder::Decoder::new(data);
+    dec.set_max_decoding_buffer_size(MAX_ALLOC as usize);
     dec.read_info().map_err(err)?;
     let info = dec.info().ok_or_else(|| err("no JPEG header"))?;
-    let channels = match info.pixel_format {
+    let channels: u8 = match info.pixel_format {
         jpeg_decoder::PixelFormat::L8 => 1,
         jpeg_decoder::PixelFormat::RGB24 => 3,
         other => return Err(DecodeError(format!("unsupported JPEG pixel format {other:?}"))),
     };
-    let swaps = meta.orientation >= 5;
     let stored = (u32::from(info.width), u32::from(info.height));
-    let upright = if swaps { (stored.1, stored.0) } else { stored };
+    // Progressive and lossless JPEGs hold every sample (two bytes each) at
+    // full size, however small the output.
+    let samples = match info.coding_process {
+        jpeg_decoder::CodingProcess::DctSequential => 0,
+        jpeg_decoder::CodingProcess::DctProgressive => coefficients(data).unwrap_or(u64::MAX),
+        jpeg_decoder::CodingProcess::Lossless => u64::from(stored.0) * u64::from(stored.1) * u64::from(channels),
+    };
+    check_alloc(samples.saturating_mul(2), stored)?;
     let (w, h) = match bound {
         Some(bound) => {
             // The target in stored (pre-rotation) pixels.
-            let (tw, th) = fit(upright, bound, false);
-            let (tw, th) = if swaps { (th, tw) } else { (tw, th) };
+            let swaps = (5..=8).contains(&meta.orientation);
+            let (tw, th) = fit(stored, if swaps { (bound.1, bound.0) } else { bound }, false);
             let (sw, sh) = dec.scale(u16::try_from(tw).unwrap_or(u16::MAX), u16::try_from(th).unwrap_or(u16::MAX)).map_err(err)?;
             (u32::from(sw), u32::from(sh))
         }
         None => stored,
     };
     let data = dec.decode().map_err(err)?;
-    let px = Pixels { width: w, height: h, channels, data };
-    let px = resize(px, bound.map(|b| if swaps { (b.1, b.0) } else { b }))?;
-    Ok(Still { pixels: orient(px, meta.orientation), full_size: upright })
+    upright(Pixels { width: w, height: h, channels, data }, stored, bound, &[meta.orientation])
+}
+
+/// How many DCT coefficients a progressive decode of this JPEG keeps: 64
+/// per block of every component, its subsampling included, read from the
+/// frame header.
+fn coefficients(jpeg: &[u8]) -> Option<u64> {
+    let is_frame = |m: u8| matches!(m, 0xC0..=0xCF) && !matches!(m, 0xC4 | 0xC8 | 0xCC);
+    let (_, _, sof) = exif::segments(jpeg).find(|s| is_frame(s.0))?;
+    let be = |at: usize| Some(u64::from(u16::from_be_bytes([*sof.get(at)?, *sof.get(at + 1)?])));
+    let (h, w) = (be(1)?, be(3)?);
+    let sampling: Vec<(u64, u64)> = sof
+        .get(6..6 + 3 * usize::from(*sof.get(5)?))?
+        .chunks(3)
+        .map(|c| (u64::from(c[1] >> 4).max(1), u64::from(c[1] & 15).max(1)))
+        .collect();
+    let (hmax, vmax) = (sampling.iter().map(|s| s.0).max()?, sampling.iter().map(|s| s.1).max()?);
+    // Blocks come in whole MCUs, as the decoder allocates them.
+    let mcus = w.div_ceil(hmax * 8) * h.div_ceil(vmax * 8);
+    Some(sampling.iter().map(|(sh, sv)| mcus * sh * sv * 64).sum())
 }
 
 /// The embedded EXIF preview of a JPEG, read from the first bytes of the
@@ -298,6 +346,7 @@ fn decode_webp(data: &[u8], bound: Option<(u32, u32)>) -> Result<Still> {
         let full = (cfg.input.width as u32, cfg.input.height as u32);
         let alpha = cfg.input.has_alpha != 0;
         let (tw, th) = bound.map_or(full, |b| fit(full, b, false));
+        check_alloc(u64::from(tw) * u64::from(th) * 4, full)?;
         if (tw, th) != full {
             cfg.options.use_scaling = 1;
             cfg.options.scaled_width = tw as i32;
@@ -333,11 +382,7 @@ fn decode_svg(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
     let tree = usvg::Tree::from_data(&data, &opt, &resolvers).map_err(err)?;
     let size = tree.size();
     let full = (size.width().ceil() as u32, size.height().ceil() as u32);
-    // Vector art is rendered at the size it is shown, upscaling included.
-    let (w, h) = match bound {
-        Some(b) => fit(full, b, true),
-        None => full,
-    };
+    let (w, h) = svg_render_size(full, bound);
     let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or_else(|| err("SVG has no area"))?;
     let t = tiny_skia::Transform::from_scale(w as f32 / size.width(), h as f32 / size.height());
     resvg::render(&tree, t, &mut pixmap.as_mut());
@@ -352,8 +397,44 @@ fn decode_svg(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
     Ok(Still { pixels: Pixels { width: w, height: h, channels: 4, data }, full_size: full })
 }
 
+/// Vector art is rendered at the size it is shown, upscaling included, but
+/// never past the decode budget: the declared size can be anything.
+fn svg_render_size(full: (u32, u32), bound: Option<(u32, u32)>) -> (u32, u32) {
+    let (w, h) = match bound {
+        Some(b) => fit(full, b, true),
+        None => full,
+    };
+    let bytes = u64::from(w) * u64::from(h) * 4;
+    if bytes <= MAX_ALLOC {
+        return (w, h);
+    }
+    let r = (MAX_ALLOC as f64 / bytes as f64).sqrt();
+    (((f64::from(w) * r) as u32).max(1), ((f64::from(h) * r) as u32).max(1))
+}
+
+/// Camera raw, through the preview JPEG it embeds (or, without one, the
+/// developed sensor data).  Neither is upright: the orientation is in the
+/// raw file's own tags.
+fn decode_raw(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
+    let params = rawler::decoders::RawDecodeParams::default();
+    let src = rawler::rawsource::RawSource::new(path).map_err(err)?;
+    let dec = rawler::get_decoder(&src).map_err(err)?;
+    let img = match dec.preview_image(&src, &params).map_err(err)? {
+        Some(img) => img,
+        None => rawler::analyze::extract_full_pixels(path, &params).map_err(err)?,
+    };
+    let orientation = dec.raw_metadata(&src, &params).ok().and_then(|m| m.exif.orientation).unwrap_or(1);
+    let px = Pixels::from_dynamic(img);
+    let stored = (px.width, px.height);
+    upright(px, stored, bound, &[orientation])
+}
+
 fn decode_avif(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
     let data = std::fs::read(path).map_err(err)?;
+    // The AV1 decoder allocates whatever size the stream claims.
+    let av1 = avif_parse::read_avif(&mut &data[..]).and_then(|a| a.primary_item_metadata()).map_err(err)?;
+    let claimed = (av1.max_frame_width.get(), av1.max_frame_height.get());
+    check_alloc(u64::from(claimed.0) * u64::from(claimed.1) * 4, claimed)?;
     let img = avif_decode::Decoder::from_avif(&data).map_err(err)?.to_image().map_err(err)?;
     let px = match img {
         avif_decode::Image::Rgb8(i) => {
@@ -383,8 +464,10 @@ fn decode_avif(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
             Pixels { width: w, height: h, channels: 1, data: i.pixels().map(|p| (p.value() >> 8) as u8).collect() }
         }
     };
-    let full = (px.width, px.height);
-    Ok(Still { pixels: resize(px, bound)?, full_size: full })
+    let stored = (px.width, px.height);
+    // The decoder ignores the container's rotation and mirroring, which is
+    // where converters put a phone photo's orientation.
+    upright(px, stored, bound, &heif::transforms(&data))
 }
 
 #[cfg(test)]
@@ -439,5 +522,74 @@ mod tests {
         assert_eq!((small.pixels.width, small.pixels.height), (8, 16));
         // Left edge of the stored image (dark) is now the top.
         assert!(small.pixels.data[0] < small.pixels.data[small.pixels.data.len() - 3]);
+    }
+
+    /// Whether the pixel at (x, y) is the fixtures' red corner marker.
+    fn red(p: &Pixels, x: u32, y: u32) -> bool {
+        let i = ((y * p.width + x) * u32::from(p.channels)) as usize;
+        p.data[i] > 200 && p.data[i + 1] < 60
+    }
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    }
+
+    #[test]
+    fn jpeg_xl_is_not_turned_twice() {
+        // A 40x20 JPEG with orientation 6 (marker top left), transcoded
+        // losslessly: the codestream and an Exif copy both say 6.
+        let s = decode(&fixture("orient6.jxl"), Format::Jxl, Some((100, 100))).unwrap();
+        let p = &s.pixels;
+        assert_eq!(((p.width, p.height), s.full_size), ((20, 40), (20, 40)));
+        assert!(red(p, p.width - 2, 1), "the marker is top right");
+    }
+
+    #[test]
+    fn avif_rotation_and_mirror_are_applied() {
+        // Stored 40x20 with the marker top left, plus irot 3 then imir 0:
+        // EXIF orientation 7, which puts the marker bottom right.
+        let s = decode(&fixture("orient7.avif"), Format::Avif, Some((10, 10))).unwrap();
+        assert_eq!(((s.pixels.width, s.pixels.height), s.full_size), ((5, 10), (20, 40)));
+        let s = decode(&fixture("orient7.avif"), Format::Avif, None).unwrap();
+        let p = &s.pixels;
+        assert!(red(p, p.width - 2, p.height - 2) && !red(p, 1, 1));
+    }
+
+    #[test]
+    fn huge_claims_are_refused_not_allocated() {
+        let dir = tempfile::tempdir().unwrap();
+        let too_large = |r: Result<Still>| matches!(r, Err(DecodeError(e)) if e.contains("too large"));
+        // 60000x60000 RGB is 10.8 GB.
+        let ppm = dir.path().join("huge.ppm");
+        std::fs::write(&ppm, b"P6\n60000 60000\n255\n\x01\x02\x03").unwrap();
+        assert!(too_large(decode(&ppm, Format::Pnm, Some((1920, 1080)))));
+        // A progressive JPEG keeps full-size coefficients however small the
+        // decode: claim 65535x65535 in its frame header.
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image::RgbImage::new(8, 8)).unwrap();
+        let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        jpeg[sof + 1] = 0xC2;
+        jpeg[sof + 5..sof + 9].copy_from_slice(&[0xFF; 4]);
+        assert!(too_large(decode_jpeg(&jpeg, Some((1920, 1080)))));
+        let path = dir.path().join("huge.jpg");
+        std::fs::write(&path, &jpeg).unwrap();
+        assert!(decode(&path, Format::Jpeg, Some((1920, 1080))).is_err());
+    }
+
+    #[test]
+    fn progressive_jpeg_memory_counts_subsampled_blocks() {
+        // 100x60, 4:2:0: 7x4 MCUs of four luma blocks and one block each
+        // of the two chroma components.
+        let sof = [0xFF, 0xD8, 0xFF, 0xC2, 0, 17, 8, 0, 60, 0, 100, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1];
+        assert_eq!(coefficients(&sof), Some(28 * 6 * 64));
+        assert_eq!(coefficients(&sof[..12]), None);
+    }
+
+    #[test]
+    fn svg_render_size_stays_within_budget() {
+        assert_eq!(svg_render_size((24, 24), Some((1920, 1080))), (1080, 1080));
+        let (w, h) = svg_render_size((200_000, 100_000), None);
+        assert!(u64::from(w) * u64::from(h) * 4 <= MAX_ALLOC);
+        assert_eq!(w / h, 2);
     }
 }

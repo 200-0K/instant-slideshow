@@ -245,7 +245,9 @@ impl Viewer {
             let coll = &mut self.src.coll;
             self.src.inbox.drain(DRAIN_BUDGET, |m| coll.apply(m));
         }
-        let grew = (self.src.coll.len(), self.src.coll.done) != before;
+        // A filter needs GIF, WebP and PNG files filed by what they are.
+        let refiled = self.nav.mask != ALL_CATEGORIES && self.src.coll.check_categories(&self.wake);
+        let grew = (self.src.coll.len(), self.src.coll.done) != before || refiled;
         if grew {
             self.dirty = true; // the position counter
             self.grew_at = now;
@@ -597,24 +599,25 @@ impl Viewer {
     }
 
     /// What decode the current slide still needs at the current zoom and
-    /// turn, if what is cached is not sharp enough.
+    /// turn, if what is cached is not sharp enough.  Never more than a
+    /// texture holds.
     fn wanted(&self, id: u32) -> Option<Want> {
         let zoom = self.view.zoom.max(1.0);
+        let max = self.max_texture;
         let bound = turned(self.bound, self.view.turns);
-        let target = ((bound.0 as f32 * zoom) as u32, (bound.1 as f32 * zoom) as u32);
+        let target = (((bound.0 as f32 * zoom) as u32).min(max), ((bound.1 as f32 * zoom) as u32).min(max));
+        // Vector art is rendered at the size shown; pixels are never upscaled.
+        let vector = self.src.coll.format(id) == Format::Svg;
         if let Some(e) = self.cache.peek(id) {
-            let need = fit(e.full_size, target, false);
+            let need = fit(e.full_size, target, vector);
             let have = e.img.size();
             if have.0 + 2 >= need.0 && have.1 + 2 >= need.1 {
                 return None;
             }
         }
-        let max = self.max_texture;
-        Some(if zoom > 1.01 {
-            if target.0 >= max || target.1 >= max { Want::Fit(max, max) } else { Want::Full }
-        } else {
-            Want::Fit(bound.0, bound.1)
-        })
+        // Zoomed pixels are decoded as large as a texture allows, once,
+        // rather than again at every zoom step.
+        Some(if zoom > 1.01 && !vector { Want::Fit(max, max) } else { Want::Fit(target.0, target.1) })
     }
 
     fn on_decoded(&mut self, done: loader::Done, gfx: Option<&mut Gfx>) {
@@ -624,6 +627,8 @@ impl Viewer {
         match done.output {
             Output::Still(s) => {
                 self.failed_files.remove(&id);
+                // A decode settles whether a GIF, WebP or PNG animates.
+                self.dirty |= self.src.coll.set_category(id, Category::Image);
                 let mut img = Img::Cpu(s.pixels);
                 if let Some(gfx) = gfx {
                     img.upload(gfx, true);
@@ -648,6 +653,7 @@ impl Viewer {
             }
             Output::Anim(stream) => {
                 self.failed_files.remove(&id);
+                self.dirty |= self.src.coll.set_category(id, Category::Animation);
                 if self.keep.contains(&id) && !self.players.contains_key(&id) {
                     self.players.insert(id, AnimPlayer::new(stream));
                 }

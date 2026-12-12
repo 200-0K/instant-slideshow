@@ -12,6 +12,7 @@ default-run = "instant-slideshow"
 arboard = "3.7"
 base64 = "0.23"
 avif-decode = { version = "3.0.0", default-features = false }
+avif-parse = "2.1.0"
 clap = { version = "4.6", features = ["derive"] }
 dirs = "7.0.0"
 egui = { version = "0.38", features = ["default_fonts"] }

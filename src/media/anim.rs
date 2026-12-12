@@ -22,10 +22,10 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread;
 use std::time::Duration;
 
-use image::{AnimationDecoder, Frames};
+use image::{AnimationDecoder, Frames, ImageDecoder};
 
 use super::format::Format;
-use super::still::{Pixels, resize};
+use super::still::{self, Pixels, resize};
 
 /// GIF stores delays in centiseconds, and browsers treat anything under
 /// 20 ms as "unspecified" and use 100 ms.  WebP and APNG store honest
@@ -239,17 +239,37 @@ enum Source {
     Webp(WebpAnim),
 }
 
+/// Refuse a canvas over the decode budget before anything allocates it: a
+/// damaged header can claim 65535x65535, and a failed allocation aborts.
+fn check_canvas((w, h): (u32, u32)) -> Result<(), String> {
+    still::check_alloc(u64::from(w) * u64::from(h) * 4, (w, h)).map_err(|e| e.0)
+}
+
+/// Frames from one of the image crate's decoders, within the decode budget.
+fn image_frames<D: ImageDecoder + AnimationDecoder<'static>>(mut dec: D) -> Result<Source, String> {
+    check_canvas(dec.dimensions())?;
+    dec.set_limits(still::limits()).map_err(|e| e.to_string())?;
+    Ok(Source::Image(dec.into_frames()))
+}
+
 impl Source {
     fn open(path: &Path, format: Format) -> Result<Source, String> {
         let e = |e: image::ImageError| e.to_string();
-        if format == Format::Webp {
-            return WebpAnim::new(std::fs::read(path).map_err(|e| e.to_string())?).map(Source::Webp);
+        let reader = || File::open(path).map(BufReader::new).map_err(|e| e.to_string());
+        match format {
+            Format::Webp => WebpAnim::new(std::fs::read(path).map_err(|e| e.to_string())?).map(Source::Webp).or_else(|why| {
+                // libwebp refuses a file that is cut short; the pure-Rust
+                // decoder plays the frames before the damage.
+                let dec = image::codecs::webp::WebPDecoder::new(reader()?).map_err(|_| why.clone())?;
+                image_frames(dec).map_err(|_| why)
+            }),
+            Format::Gif => image_frames(image::codecs::gif::GifDecoder::new(reader()?).map_err(e)?),
+            _ => {
+                let png = image::codecs::png::PngDecoder::with_limits(reader()?, still::limits()).map_err(e)?;
+                check_canvas(png.dimensions())?;
+                Ok(Source::Image(png.apng().map_err(e)?.into_frames()))
+            }
         }
-        let r = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
-        Ok(Source::Image(match format {
-            Format::Gif => image::codecs::gif::GifDecoder::new(r).map_err(e)?.into_frames(),
-            _ => image::codecs::png::PngDecoder::new(r).map_err(e)?.apng().map_err(e)?.into_frames(),
-        }))
     }
 
     fn next(&mut self) -> Option<Result<RawFrame, String>> {
@@ -297,9 +317,9 @@ impl WebpAnim {
             let mut info = std::mem::zeroed::<w::WebPAnimInfo>();
             w::WebPAnimDecoderGetInfo(dec, &mut info);
             let (width, height) = (info.canvas_width, info.canvas_height);
-            if u64::from(width) * u64::from(height) * 4 > super::still::MAX_ALLOC {
+            if let Err(e) = check_canvas((width, height)) {
                 w::WebPAnimDecoderDelete(dec);
-                return Err(format!("animation canvas too large ({width}x{height})"));
+                return Err(e);
             }
             Ok(WebpAnim { dec, width, height, last_ts: 0, _data: data })
         }
@@ -546,5 +566,30 @@ mod tests {
         let frames: Vec<&Frame> = msgs.iter().filter_map(|m| if let Msg::Frame(f) = m { Some(f) } else { None }).collect();
         assert_eq!(frames.len(), 3);
         assert!(frames.iter().all(|f| (f.pixels.width, f.pixels.height, f.delay_ms) == (16, 12, 40)));
+    }
+
+    #[test]
+    fn truncated_webp_keeps_the_frames_before_the_damage() {
+        let data = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/anim3.webp")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cut.webp");
+        std::fs::write(&p, &data[..data.len() - 40]).unwrap();
+        let msgs = collect(&start(&p, Format::Webp, (100, 100), 1 << 20, None), usize::MAX);
+        let frames = msgs.iter().filter(|m| matches!(m, Msg::Frame(_))).count();
+        assert!(frames >= 1, "{} messages", msgs.len());
+        assert!(matches!(msgs.last(), Some(Msg::LoopEnd { frames: n }) if *n == frames));
+    }
+
+    #[test]
+    fn huge_canvas_is_refused_before_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("huge.gif");
+        write_gif(&p, 2, 50);
+        // Claim a 60000x60000 logical screen for the two 8x8 frames.
+        let mut data = std::fs::read(&p).unwrap();
+        data[6..10].copy_from_slice(&[0x60, 0xea, 0x60, 0xea]);
+        std::fs::write(&p, data).unwrap();
+        let msgs = collect(&start(&p, Format::Gif, (100, 100), 1 << 20, None), usize::MAX);
+        assert!(matches!(&msgs[..], [Msg::Error(e)] if e.contains("too large")), "{} messages", msgs.len());
     }
 }

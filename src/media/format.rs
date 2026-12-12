@@ -35,8 +35,9 @@ pub enum Format {
 pub enum Category {
     Image = 0,
     Video = 1,
-    /// GIF, WebP and APNG: the formats that may be animated.  Whether a
-    /// given file actually is only shows once it is decoded.
+    /// Animated GIF, WebP and PNG.  Until a file's headers are read (see
+    /// `collection::probe`) or it is decoded, GIF and WebP are guessed to
+    /// animate and PNG not to, unless named `.apng`.
     Animation = 2,
 }
 

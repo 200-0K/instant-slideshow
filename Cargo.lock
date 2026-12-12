@@ -1914,6 +1914,7 @@ version = "2.0.0"
 dependencies = [
  "arboard",
  "avif-decode",
+ "avif-parse",
  "base64",
  "clap",
  "dirs",

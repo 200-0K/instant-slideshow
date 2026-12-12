@@ -14,10 +14,12 @@ src/
     natural.rs       natural ("Explorer") path ordering
     scan.rs          progressive parallel folder scan  ──┐  Msg batches
     listfile.rs      .txt / .m3u list reader           ──┘  over a channel
+    probe.rs         which GIF / WebP / PNG files animate, while filtering
   media/             turning files into pixels
     format.rs        type by extension (scanning never opens files)
     still.rs         still decoders, decoded near screen size
     exif.rs          orientation + embedded JPEG thumbnail
+    heif.rs          AVIF rotation and mirroring (irot / imir)
     anim.rs          GIF / WebP / APNG frame streams, loop length
     loader.rs        decode worker pool with a replace-on-request queue
     mpv.rs           libmpv bindings, loaded at run time
@@ -56,7 +58,10 @@ the first slide is known once the folders on the way down to it have been
 read. For the other orders, the saved position (the file path) is registered
 up front and shown at once. Scanning never opens files, because opening is
 what is slow under antivirus and what downloads cloud placeholders. The file
-type comes from the extension, and the decoder checks the contents.
+type comes from the extension, and the decoder checks the contents. The
+one exception is the media filter: whether a GIF, WebP or PNG animates is in
+its headers, so while a filter is on, `collection/probe.rs` reads them on a
+thread of its own and refiles what the extension guessed wrong.
 
 **The event loop sleeps.** `App::about_to_wait` gathers the next moment
 anything changes on its own and sleeps until then, or until input or a
@@ -72,7 +77,10 @@ request *replaces*: when the user flicks through a thousand slides, only the
 latest wishes are decoded. JPEGs decode at 1/2, 1/4 or 1/8 scale inside the
 DCT when the screen is smaller, and the GPU does the final scaling. The
 embedded EXIF thumbnail has its own lane, so a blurry preview appears within
-milliseconds while the full decode runs.
+milliseconds while the full decode runs. Zooming in asks for at most what
+a texture holds, and every decoder refuses an image whose claimed size
+would need more than the decode budget, before allocating it: a damaged or
+hostile file costs one slide, not the app.
 
 **Bounded memory.**
 - Decoded stills go into a least-recently-used cache with a byte budget
@@ -178,9 +186,10 @@ common change has one place to start:
 `cargo test` covers:
 - natural ordering, the ordered index under random inserts and removals,
   and collection orders and filters;
-- the scanner against real temporary trees;
-- list parsing (encodings, cleaned and relative lines);
-- decoders (orientation, scaled JPEG, animations and their loop lengths);
+- the scanner against real temporary trees (links, unreadable folders);
+- list parsing (encodings and code pages, cleaned and relative lines);
+- decoders (orientation in every container, scaled JPEG, size limits,
+  animations and their loop lengths, truncated files);
 - the loader's queue replacement;
 - the store's edits, backup copy and legacy import, checkpoint merges and
   settings changes, and session summaries;

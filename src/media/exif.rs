@@ -11,34 +11,34 @@ pub struct JpegMeta {
     pub thumbnail: Option<std::ops::Range<usize>>,
 }
 
+/// The marker segments of a JPEG before its image data, as (marker, offset
+/// of the body, body).
+pub(super) fn segments(jpeg: &[u8]) -> impl Iterator<Item = (u8, usize, &[u8])> {
+    let mut pos = if jpeg.starts_with(&[0xFF, 0xD8]) { 2 } else { jpeg.len() };
+    std::iter::from_fn(move || {
+        while pos + 4 <= jpeg.len() && jpeg[pos] == 0xFF {
+            let marker = jpeg[pos + 1];
+            if marker == 0xFF {
+                pos += 1; // fill byte
+                continue;
+            }
+            if marker == 0xDA || marker == 0xD9 {
+                return None; // image data starts
+            }
+            let len = u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]) as usize;
+            let body = pos + 4;
+            // `get`: a damaged length can put the end before the start.
+            let seg = jpeg.get(body..(pos + 2 + len).min(jpeg.len())).unwrap_or_default();
+            pos += 2 + len;
+            return Some((marker, body, seg));
+        }
+        None
+    })
+}
+
 /// Locate the EXIF block ("Exif\0\0" + TIFF data) in JPEG bytes.
 fn exif_block(jpeg: &[u8]) -> Option<(usize, &[u8])> {
-    if jpeg.get(..2)? != [0xFF, 0xD8] {
-        return None;
-    }
-    let mut pos = 2;
-    while pos + 4 <= jpeg.len() {
-        if jpeg[pos] != 0xFF {
-            return None;
-        }
-        let marker = jpeg[pos + 1];
-        if marker == 0xFF {
-            pos += 1; // fill byte
-            continue;
-        }
-        if marker == 0xDA || marker == 0xD9 {
-            return None; // image data starts: no EXIF before it
-        }
-        let len = u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]) as usize;
-        let body = pos + 4;
-        let end = (pos + 2 + len).min(jpeg.len());
-        if marker == 0xE1 && jpeg.get(body..body + 6) == Some(b"Exif\0\0") {
-            // `get`: a damaged length can put the end before the start.
-            return jpeg.get(body + 6..end).map(|tiff| (body + 6, tiff));
-        }
-        pos = pos + 2 + len;
-    }
-    None
+    segments(jpeg).filter(|s| s.0 == 0xE1).find_map(|(_, at, body)| body.strip_prefix(b"Exif\0\0").map(|tiff| (at + 6, tiff)))
 }
 
 struct Tiff<'a> {
