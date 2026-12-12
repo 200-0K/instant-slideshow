@@ -176,7 +176,7 @@ fn route(shared: &Shared, req: &mut Request, path: &str, query: &Args) -> Result
                     let restart = p == "/api/restart";
                     shared.store.edit(|st| {
                         if restart {
-                            st.find_mut(&s.source, s.sort).map(Session::restart);
+                            st.touch(&s.source, s.sort).map(Session::restart);
                         } else {
                             st.remove(&s.source, s.sort);
                         }
@@ -795,11 +795,12 @@ fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let duration = args.0.get("duration").and_then(Value::as_f64);
     let mut found = false;
     shared.store.edit(|st| {
-        if let Some(x) = st.find_mut(&s.source, s.sort) {
+        // Watching makes it the most recent, as in the window: Continue and
+        // --last resume the slideshow watched last, wherever that was.
+        if let Some(x) = st.touch(&s.source, s.sort) {
             x.last_path = Some(path);
             x.last_index = Some(i);
             x.total = Some(total);
-            x.last_used = store::now();
             if let Some(d) = duration {
                 x.duration = store::clamp_duration(d);
             }
