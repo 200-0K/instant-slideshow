@@ -26,9 +26,9 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, Touch, TouchPhase, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, Touch, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, WindowAttributes, WindowId};
 
 use crate::collection::Sort;
@@ -629,20 +629,22 @@ impl App {
         }
     }
 
-    fn on_key(&mut self, key: &Key, repeat: bool, event_loop: &ActiveEventLoop) {
-        log::debug!("key {key:?} {:?} repeat={repeat}", self.modifiers);
+    fn on_key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+        let (key, repeat) = (&event.logical_key, event.repeat);
+        log::debug!("key {key:?} at {:?} {:?} repeat={repeat}", event.physical_key, self.modifiers);
         let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
         let shift = self.modifiers.shift_key();
-        let cmd = match key {
-            Key::Named(NamedKey::F11) => Some(Cmd::Fullscreen),
-            Key::Named(NamedKey::Escape) => {
+        let ch = shortcut_char(key, event.physical_key);
+        let cmd = match (key, ch) {
+            (Key::Named(NamedKey::F11), _) => Some(Cmd::Fullscreen),
+            (Key::Named(NamedKey::Escape), _) => {
                 if !repeat && let Some(c) = self.escape() {
                     self.run(c, event_loop);
                 }
                 return;
             }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("o") => Some(Cmd::Picker),
-            Key::Character(c) if ctrl && (c.eq_ignore_ascii_case("q") || c.eq_ignore_ascii_case("w")) => Some(Cmd::Close),
+            (_, Some('o')) if ctrl => Some(Cmd::Picker),
+            (_, Some('q' | 'w')) if ctrl => Some(Cmd::Close),
             _ => None,
         };
         if let Some(c) = cmd {
@@ -672,28 +674,27 @@ impl App {
             Key::Named(NamedKey::PageUp) => Some(Action::Skip(-100)),
             Key::Named(NamedKey::PageDown) => Some(Action::Skip(100)),
             Key::Named(NamedKey::Delete) if !repeat => Some(Action::Delete),
-            Key::Character(c) => match (c.to_lowercase().as_str(), ctrl) {
-                ("c", true) => Some(Action::Copy),
-                ("z", true) => Some(Action::Undo),
-                ("0", true) => Some(Action::ZoomReset),
-                ("=" | "+", _) => Some(Action::Zoom(1.25, None)),
-                ("-" | "_", _) => Some(Action::Zoom(0.8, None)),
-                ("f", false) if !repeat => {
+            _ => match (ch, ctrl) {
+                (Some('c'), true) => Some(Action::Copy),
+                (Some('z'), true) => Some(Action::Undo),
+                (Some('0'), true) => Some(Action::ZoomReset),
+                (Some('=' | '+'), _) => Some(Action::Zoom(1.25, None)),
+                (Some('-' | '_'), _) => Some(Action::Zoom(0.8, None)),
+                (Some('f'), false) if !repeat => {
                     self.run(Cmd::Fullscreen, event_loop);
                     None
                 }
-                ("r", false) => Some(Action::Rotate(if shift { -1 } else { 1 })),
-                ("m", false) => Some(Action::Mute),
-                ("[", false) => Some(Action::Duration(-1)),
-                ("]", false) => Some(Action::Duration(1)),
-                ("g", false) if !repeat => Some(Action::ToggleScrubber),
-                ("1", false) => Some(Action::Filter(1)),
-                ("2", false) => Some(Action::Filter(2)),
-                ("3", false) => Some(Action::Filter(4)),
-                ("0", false) => Some(Action::Filter(7)),
+                (Some('r'), false) => Some(Action::Rotate(if shift { -1 } else { 1 })),
+                (Some('m'), false) => Some(Action::Mute),
+                (Some('['), false) => Some(Action::Duration(-1)),
+                (Some(']'), false) => Some(Action::Duration(1)),
+                (Some('g'), false) if !repeat => Some(Action::ToggleScrubber),
+                (Some('1'), false) => Some(Action::Filter(1)),
+                (Some('2'), false) => Some(Action::Filter(2)),
+                (Some('3'), false) => Some(Action::Filter(4)),
+                (Some('0'), false) => Some(Action::Filter(7)),
                 _ => None,
             },
-            _ => None,
         };
         if let Some(a) = action {
             self.run(Cmd::View(a), event_loop);
@@ -937,6 +938,44 @@ fn resize_icon(d: ResizeDirection) -> CursorIcon {
     }
 }
 
+/// The character a key stands for in shortcuts.  Mostly the one it types,
+/// so on QWERTZ or AZERTY the key labelled Z is Z.  But the digit row is
+/// always its digits (AZERTY types & é " à there without Shift), and a key
+/// that types no Latin character (Russian, Greek, Arabic, Hebrew layouts)
+/// is the letter at its place on a US keyboard, as in other programs.
+fn shortcut_char(key: &Key, place: PhysicalKey) -> Option<char> {
+    let Key::Character(s) = key else { return None };
+    let mut chars = s.chars().flat_map(char::to_lowercase);
+    let typed = chars.next().filter(|_| chars.next().is_none());
+    let at = key_place(place);
+    match typed {
+        _ if at.is_some_and(|c| c.is_ascii_digit()) => at,
+        Some(c) if c.is_ascii() => Some(c),
+        _ => at,
+    }
+}
+
+/// What a key types on a US keyboard: letters, digits, - = [ ].
+fn key_place(key: PhysicalKey) -> Option<char> {
+    use KeyCode as K;
+    #[rustfmt::skip]
+    const LETTERS: [KeyCode; 26] = [
+        K::KeyA, K::KeyB, K::KeyC, K::KeyD, K::KeyE, K::KeyF, K::KeyG, K::KeyH, K::KeyI, K::KeyJ, K::KeyK, K::KeyL, K::KeyM,
+        K::KeyN, K::KeyO, K::KeyP, K::KeyQ, K::KeyR, K::KeyS, K::KeyT, K::KeyU, K::KeyV, K::KeyW, K::KeyX, K::KeyY, K::KeyZ,
+    ];
+    const DIGITS: [KeyCode; 10] =
+        [K::Digit0, K::Digit1, K::Digit2, K::Digit3, K::Digit4, K::Digit5, K::Digit6, K::Digit7, K::Digit8, K::Digit9];
+    let PhysicalKey::Code(code) = key else { return None };
+    let nth = |keys: &[KeyCode], first: u8| keys.iter().position(|&k| k == code).map(|i| char::from(first + i as u8));
+    nth(&LETTERS, b'a').or_else(|| nth(&DIGITS, b'0')).or(match code {
+        K::Minus => Some('-'),
+        K::Equal => Some('='),
+        K::BracketLeft => Some('['),
+        K::BracketRight => Some(']'),
+        _ => None,
+    })
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
         if let Some(b) = &mut self.bench {
@@ -1001,7 +1040,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
                 if event.state == ElementState::Pressed && (!consumed || self.keys_are_ours()) =>
             {
-                self.on_key(&event.logical_key, event.repeat, event_loop);
+                self.on_key(&event, event_loop);
             }
             WindowEvent::CursorMoved { position, .. } => self.on_mouse_moved(position),
             WindowEvent::CursorLeft { .. } => self.cursor = None,
@@ -1129,6 +1168,52 @@ pub fn parse_sort(s: &str) -> Result<Sort, String> {
 
 #[cfg(test)]
 mod tests {
+    use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+
+    fn shortcut(typed: &str, place: KeyCode) -> Option<char> {
+        super::shortcut_char(&Key::Character(typed.into()), PhysicalKey::Code(place))
+    }
+
+    #[test]
+    fn shortcuts_follow_the_layout_where_it_types_latin() {
+        assert_eq!(shortcut("c", KeyCode::KeyC), Some('c'));
+        assert_eq!(shortcut("F", KeyCode::KeyF), Some('f'));
+        // AZERTY: Z sits where US has W, and Ctrl+Z must not quit.
+        assert_eq!(shortcut("z", KeyCode::KeyW), Some('z'));
+        assert_eq!(shortcut("a", KeyCode::KeyQ), Some('a'));
+        // QWERTZ: Z sits where US has Y.
+        assert_eq!(shortcut("z", KeyCode::KeyY), Some('z'));
+        assert_eq!(shortcut("+", KeyCode::NumpadAdd), Some('+'));
+        assert_eq!(shortcut("]", KeyCode::BracketRight), Some(']'));
+    }
+
+    #[test]
+    fn shortcuts_use_the_place_where_the_layout_types_other_scripts() {
+        assert_eq!(shortcut("с", KeyCode::KeyC), Some('c')); // Russian
+        assert_eq!(shortcut("я", KeyCode::KeyZ), Some('z'));
+        assert_eq!(shortcut("ق", KeyCode::KeyF), Some('f')); // Arabic
+        assert_eq!(shortcut("х", KeyCode::BracketLeft), Some('['));
+        assert_eq!(shortcut("ς", KeyCode::KeyW), Some('w')); // Greek
+        assert_eq!(shortcut("ש", KeyCode::KeyA), Some('a')); // Hebrew
+        assert_eq!(shortcut("ё", KeyCode::Backquote), None); // no shortcut there
+    }
+
+    #[test]
+    fn the_digit_row_is_digits_on_any_layout() {
+        // AZERTY types & é " à there without Shift.
+        assert_eq!(shortcut("&", KeyCode::Digit1), Some('1'));
+        assert_eq!(shortcut("é", KeyCode::Digit2), Some('2'));
+        assert_eq!(shortcut("\"", KeyCode::Digit3), Some('3'));
+        assert_eq!(shortcut("à", KeyCode::Digit0), Some('0'));
+        assert_eq!(shortcut("1", KeyCode::Numpad1), Some('1'));
+    }
+
+    #[test]
+    fn named_keys_are_no_characters() {
+        let place = PhysicalKey::Code(KeyCode::Numpad4);
+        assert_eq!(super::shortcut_char(&Key::Named(NamedKey::ArrowLeft), place), None);
+    }
+
     #[test]
     fn dialog_globs_take_both_cases() {
         assert_eq!(super::any_case("jpg"), "[jJ][pP][gG]");
