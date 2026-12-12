@@ -405,6 +405,8 @@ struct Playlist {
     deletes: u32,
     /// Animations' loop lengths, read once.
     holds: HashMap<u32, u64>,
+    /// A rescan is under way (see `with_playlist`).
+    rebuilding: bool,
 }
 
 /// One position of a playlist, looked up.
@@ -488,11 +490,15 @@ fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
         generation: getrandom::u64().expect("the system random number generator"),
         deletes: 0,
         holds: HashMap::new(),
+        rebuilding: false,
     })
 }
 
-/// Run `f` on the session's playlist, built first if need be (or rebuilt,
-/// when `refresh` and its source changed).
+/// Run `f` on the session's playlist, built first if need be.  With
+/// `refresh`, one whose source may have changed is rescanned in the
+/// background: a big folder takes a while, and until the new playlist is
+/// swapped in the old one serves.  The new version then makes clients
+/// reload, staying on the file they show.
 fn with_playlist<T>(
     shared: &Shared,
     s: &Session,
@@ -515,9 +521,19 @@ fn with_playlist<T>(
         slot
     };
     let mut p = lock_slot(&slot);
-    if p.as_ref().is_none_or(|p| refresh && p.stale()) {
-        *p = None;
-        *p = Some(build(s, settings)?);
+    match p.as_mut() {
+        None => *p = Some(build(s, settings)?),
+        Some(old) if refresh && !old.rebuilding && old.stale() => {
+            old.rebuilding = true;
+            let (slot, s, settings) = (slot.clone(), s.clone(), settings.clone());
+            std::thread::spawn(move || {
+                let fresh = build(&s, &settings);
+                // A failed scan (the source is gone) drops the playlist, so
+                // the next request builds it again and reports why.
+                *lock_slot(&slot) = fresh.ok();
+            });
+        }
+        Some(_) => {}
     }
     f(p.as_mut().expect("built above"))
 }
@@ -565,6 +581,7 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
                 "name": s.name(),
                 "sort": s.sort,
                 "meta": s.summary(),
+                "kind": s.kind,
                 "details": details,
                 "exists": exists,
             })
@@ -575,7 +592,14 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
 
 fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
-    let (total, index, version) = with_playlist(shared, &s, &settings, true, |p| Ok((p.total(), p.resume(&s), p.version())))?;
+    // A reload after the mapping changed names the slide on screen (`i`, and
+    // its file as `at`), so it stays on that file rather than its position.
+    let anchor = if args.0.contains_key("i") {
+        Session { last_path: args.str("at").map(PathBuf::from), last_index: Some(args.index()?), ..s.clone() }
+    } else {
+        s.clone()
+    };
+    let (total, index, version) = with_playlist(shared, &s, &settings, true, |p| Ok((p.total(), p.resume(&anchor), p.version())))?;
     Ok(json_reply(
         200,
         &json!({

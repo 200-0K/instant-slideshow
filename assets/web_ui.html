@@ -132,6 +132,7 @@
   .row-name { font-size: 14px; }
   .row-meta { font-size: 11px; color: var(--dim); }
   .row.missing .row-name { color: var(--missing); }
+  .row.opening .row-meta { color: var(--accent); }
   .row-icon {
     flex: none;
     width: 22px;
@@ -453,6 +454,7 @@
       row.classList.toggle('missing', !item.exists);
       row.querySelector('.row-name').textContent = item.name;
       row.querySelector('.row-meta').textContent = item.meta;
+      item.row = row;
       // A missing list can only be tidied away, as on the desktop.
       row.querySelector('.row-main').onclick = () => (item.exists ? openViewer(item) : removeRecent(item));
       row.querySelector('.restart').onclick = () => (item.exists ? restartRecent(item) : removeRecent(item));
@@ -506,7 +508,8 @@
     loadRecents();
   }
 
-  setInterval(() => { if (!viewerOpen && !document.hidden) loadRecents(); }, 20000);
+  // Not while a slideshow opens: its row shows that it is opening.
+  setInterval(() => { if (!viewerOpen && !opening && !document.hidden) loadRecents(); }, 20000);
 
   // ---------- viewer ----------
 
@@ -559,14 +562,19 @@
 
   let reloading = null;
 
-  // Re-read the playlist after a 409, keeping the position.  Several
-  // in-flight requests can hit the same 409, so one reload serves them all.
+  // Re-read the playlist after a 409, staying on the file on screen: another
+  // device's delete or a rescan may have moved it to another position.
+  // Several in-flight requests can hit the same 409, so one reload serves
+  // them all.
   function reloadPlaylist() {
     if (!reloading) {
-      reloading = getJSON(playlistUrl(state.id, state.sort))
+      const id = state.id;
+      const shown = state.items.get(state.index);
+      reloading = getJSON(playlistUrl(id, state.sort) + '&i=' + state.index +
+                          (shown ? '&at=' + encodeURIComponent(shown.path) : ''))
         .then((data) => {
-          if (!applyPlaylist(data.total, data.version,
-                             Math.min(state.index, data.total - 1), false)) closeViewer();
+          if (!viewerOpen || state.id !== id) return;
+          if (!applyPlaylist(data.total, data.version, data.index, false)) closeViewer();
         })
         .catch((e) => showBanner('Could not reload the slideshow: ' + e.message, true))
         .finally(() => { reloading = null; });
@@ -574,10 +582,34 @@
     return reloading;
   }
 
+  // Opening can take a while: the PC reads a folder to its end first, and
+  // rescans one opened more than a few minutes ago in the background.  The
+  // row says what is going on meanwhile.
+  function showOpening(item) {
+    const meta = item.row && item.row.querySelector('.row-meta');
+    els.continueBtn.disabled = true;
+    if (meta) {
+      item.row.classList.add('opening');
+      meta.textContent = 'Opening...';
+    }
+    const slow = setTimeout(() => {
+      if (meta) meta.textContent = 'Still reading the ' + (item.kind === 'list' ? 'list' : 'folder') + ' on the PC...';
+    }, 8000);
+    return () => {
+      clearTimeout(slow);
+      els.continueBtn.disabled = !latest;
+      if (meta) {
+        item.row.classList.remove('opening');
+        meta.textContent = item.meta;
+      }
+    };
+  }
+
   let opening = false;
   async function openViewer(item) {
     if (viewerOpen || opening) return;     // a double click opens it once
     opening = true;
+    const opened = showOpening(item);
     try {
       const data = await getJSON(playlistUrl(item.id, item.sort));
       if (!data.total) {
@@ -602,6 +634,7 @@
       showBanner('Could not open slideshow: ' + e.message, true);
     } finally {
       opening = false;
+      opened();
     }
   }
 
@@ -804,8 +837,8 @@
     } catch (e) {
       if (e.status === 409 && stillOpen()) {
         await reloadPlaylist();    // already started by getJSON; this waits for it
-        showBanner('The list changed on the PC, so nothing was deleted. ' +
-                   'It has been reloaded - check the image and try again.');
+        showBanner('The slideshow changed (a file was deleted or added elsewhere), so ' +
+                   'nothing was deleted. Check the picture and try again.');
       } else {
         showBanner('Delete failed: ' + e.message, true);
       }
@@ -929,7 +962,7 @@
   window.addEventListener('pagehide', () => flushSession(true));
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flushSession(true);
-    else if (!viewerOpen) loadRecents();
+    else if (!viewerOpen && !opening) loadRecents();
   });
 
   // ---------- boot ----------

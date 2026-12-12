@@ -100,7 +100,11 @@ so positions mean the same file in both.
 - **Version check.** Each playlist has a `version` that changes whenever the
   position-to-file mapping changes, for example after a delete. A delete that
   carries a stale version gets 409, rather than trashing whatever now sits
-  at that position.
+  at that position. The page then reloads the playlist, naming the file it
+  shows, and stays on that file.
+- **Rescans.** A folder opened again after five minutes, or a list file
+  that changed, is read again in the background; the old playlist serves
+  until the new one is swapped in.
 - **Access.** Every API call needs the token, given as `?k=`, the
   `X-Auth-Token` header or the cookie the page sets. Tokens are compared in
   constant time. Changes (POST) must carry a JSON body and must not come
