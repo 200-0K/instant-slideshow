@@ -78,7 +78,7 @@ pub fn open(session: &Session, settings: &Settings, wake: Wake) -> Source {
         }
         SourceKind::List => {
             let coll = Collection::for_list(session.sort, session.seed);
-            (coll, None, Some(listfile::read_list(session.source.clone(), feed)))
+            (coll, None, Some(listfile::read_list(session.source.clone(), session.sort, feed)))
         }
     };
     let start = session.last_path.as_deref().filter(|p| p.is_file()).and_then(|p| coll.preregister(p));

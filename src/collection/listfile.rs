@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use super::scan::Feed;
-use super::Msg;
+use super::{Msg, Sort, modified_ns};
+use crate::media::format::Format;
 
 const CHUNK: usize = 1024;
 
@@ -145,7 +146,7 @@ impl Drop for ListRead {
 
 /// In Date order each file's modification time is read here too, so the
 /// UI thread never waits on a slow or unreachable drive.
-pub fn read_list(path: PathBuf, feed: Feed) -> ListRead {
+pub fn read_list(path: PathBuf, sort: Sort, feed: Feed) -> ListRead {
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     thread::Builder::new()
@@ -166,7 +167,9 @@ pub fn read_list(path: PathBuf, feed: Feed) -> ListRead {
                 if flag.load(Ordering::Acquire) {
                     return;
                 }
-                chunk.push(p);
+                let dated = sort == Sort::Date && Format::from_name(&p).is_some();
+                let mtime = if dated { modified_ns(std::fs::metadata(&p)) } else { 0 };
+                chunk.push((p, mtime));
                 if chunk.len() == CHUNK {
                     let n = chunk.len() as u32;
                     if !feed.send(Msg::Paths { first_seq, paths: std::mem::take(&mut chunk) }) {
@@ -226,6 +229,27 @@ mod tests {
     fn windows_code_pages_decode() {
         assert_eq!(codepage::decode(850, b"Caf\x82.jpg"), "Café.jpg");
         assert_eq!(codepage::decode(1252, b"caf\xe9.jpg"), "café.jpg");
+    }
+
+    #[test]
+    fn date_order_has_times_to_the_nanosecond() {
+        use crate::collection::{Collection, scan};
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // All within one second: whole seconds would leave them in name order.
+        for (name, ms) in [("a.jpg", 500), ("b.jpg", 900), ("c.jpg", 100)] {
+            let f = std::fs::File::create(dir.path().join(name)).unwrap();
+            f.set_modified(t0 + Duration::from_millis(ms)).unwrap();
+        }
+        let list = dir.path().join("list.txt");
+        std::fs::write(&list, "a.jpg\nb.jpg\nc.jpg\n").unwrap();
+        let mut c = Collection::for_list(Sort::Date, 0);
+        let (feed, inbox) = scan::channel(Arc::new(|| {}));
+        let _read = read_list(list, Sort::Date, feed);
+        inbox.drain_to_end(|m| c.apply(m));
+        let names: Vec<_> = (0..c.count(0xff)).map(|k| c.name(c.at_rank(k, 0xff).unwrap()).to_owned()).collect();
+        assert_eq!(names, ["b.jpg", "a.jpg", "c.jpg"]);
     }
 
     #[test]

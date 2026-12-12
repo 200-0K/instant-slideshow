@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{DirBatch, FileEntry, Msg, NewDir, Sort, natural};
+use super::{DirBatch, FileEntry, Msg, NewDir, Sort, modified_ns, natural};
 use crate::media::format::Format;
 
 /// Files per message: big enough to amortise channel traffic, small enough
@@ -273,15 +273,6 @@ fn skip_by_attributes(_: &fs::DirEntry, _: &ScanOptions) -> Option<bool> {
     Some(false)
 }
 
-fn mtime_of(entry: &fs::DirEntry) -> i64 {
-    entry
-        .metadata()
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs() as i64)
-}
-
 /// Read one folder, send its contents, and return its subfolders as jobs.
 fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
     let opts = &sh.opts;
@@ -341,7 +332,7 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
         let Some(format) = Format::from_name(name) else {
             continue;
         };
-        let mtime = if opts.sort == Sort::Date { mtime_of(&entry) } else { 0 };
+        let mtime = if opts.sort == Sort::Date { modified_ns(entry.metadata()) } else { 0 };
         files.push(FileEntry { name: name.to_owned(), format, mtime });
         if streaming && files.len() >= CHUNK {
             let chunk = std::mem::take(&mut files);

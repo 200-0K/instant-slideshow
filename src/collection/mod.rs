@@ -14,7 +14,8 @@
 //!   its subfolders.  The scanner walks folders in this same order, so the
 //!   first items are final as soon as the folders before them are read
 //!   ("settled", see `Collection::is_settled`).
-//! * `Date` - newest modification time first; final once the scan ends.
+//! * `Date` - newest modification time first (ties in name order); final
+//!   once the scan ends.
 //! * `Native` - list file order, or the order the file system returns
 //!   folder entries in (the fastest: nothing is sorted).
 
@@ -75,7 +76,7 @@ impl Sort {
 pub struct FileEntry {
     pub name: String,
     pub format: Format,
-    /// Modification time (seconds since the epoch); 0 when not needed.
+    /// Modification time (nanoseconds since the epoch); 0 when not needed.
     pub mtime: i64,
 }
 
@@ -107,10 +108,11 @@ pub struct DirBatch {
 #[derive(Debug)]
 pub enum Msg {
     Dir(DirBatch),
-    /// Absolute paths from a list file, in list order from line `first_seq`.
+    /// Absolute paths from a list file, in list order from line `first_seq`,
+    /// each with its modification time (0 when not needed).
     Paths {
         first_seq: u32,
-        paths: Vec<String>,
+        paths: Vec<(String, i64)>,
     },
     /// A folder that could not be read (permissions, vanished, I/O error).
     Unreadable(PathBuf),
@@ -179,13 +181,21 @@ impl Store {
         let (x, y) = (&self.items[a as usize], &self.items[b as usize]);
         let by_order = match self.sort {
             Sort::Random => x.hash.cmp(&y.hash),
-            Sort::Date => y.mtime.cmp(&x.mtime),
-            Sort::Name if x.dir == y.dir => natural::compare(self.name(a), self.name(b)),
-            Sort::Name => natural::compare(&self.dir(a).path, &self.dir(b).path),
+            // Equal times (a burst, an unzipped folder) must not fall back
+            // to the order the scan happened to deliver them in.
+            Sort::Date => y.mtime.cmp(&x.mtime).then_with(|| self.by_path(a, b)),
+            Sort::Name => self.by_path(a, b),
             Sort::Native if self.list_mode || x.dir == y.dir => x.seq.cmp(&y.seq),
             Sort::Native => self.dir(a).seqpath.cmp(&self.dir(b).seqpath),
         };
         by_order.then(a.cmp(&b))
+    }
+
+    /// Natural order of the full path: by folder, then by name.
+    fn by_path(&self, a: u32, b: u32) -> Ordering {
+        let same_dir = self.items[a as usize].dir == self.items[b as usize].dir;
+        let dirs = if same_dir { Ordering::Equal } else { natural::compare(&self.dir(a).path, &self.dir(b).path) };
+        dirs.then_with(|| natural::compare(self.name(a), self.name(b)))
     }
 }
 
@@ -364,7 +374,7 @@ impl Collection {
         let name = path.file_name()?.to_str()?;
         let dir_path = path.parent()?.to_str()?;
         let format = Format::from_name(name)?;
-        let mtime = if self.st.sort == Sort::Date { file_mtime(path) } else { 0 };
+        let mtime = if self.st.sort == Sort::Date { modified_ns(std::fs::metadata(path)) } else { 0 };
         let dir = self.alloc_dir();
         self.set_dir(dir, dir_path.into(), Box::new([]));
         let id = self.push_item(dir, dir_path, name, format, UNSEEN, mtime)?;
@@ -456,8 +466,8 @@ impl Collection {
         }
     }
 
-    fn apply_paths(&mut self, first_seq: u32, paths: Vec<String>) {
-        for (k, path) in paths.into_iter().enumerate() {
+    fn apply_paths(&mut self, first_seq: u32, paths: Vec<(String, i64)>) {
+        for (k, (path, mtime)) in paths.into_iter().enumerate() {
             let seq = first_seq + k as u32;
             let split = path.rfind(['/', '\\']).map(|i| {
                 // A drive's root keeps its separator: "C:" alone means that
@@ -499,25 +509,37 @@ impl Collection {
                     it.dir = dir;
                     id
                 }
-                None => {
-                    let mtime = if self.st.sort == Sort::Date { file_mtime(Path::new(&path)) } else { 0 };
-                    match self.push_item(dir, dir_path, name, format, seq, mtime) {
-                        Some(id) => id,
-                        None => {
-                            self.stats.skipped += 1;
-                            continue;
-                        }
+                None => match self.push_item(dir, dir_path, name, format, seq, mtime) {
+                    Some(id) => id,
+                    None => {
+                        self.stats.skipped += 1;
+                        continue;
                     }
-                }
+                },
             };
-            let it = &mut self.st.items[id as usize];
-            if it.flags & DELETED != 0 {
+            if self.st.items[id as usize].flags & DELETED != 0 {
                 continue;
             }
+            if self.st.sort == Sort::Random {
+                self.key_apart(id, seq);
+            }
+            let it = &mut self.st.items[id as usize];
             it.flags |= INDEXED;
             let cat = it.cat;
             let st = &self.st;
             self.index.insert(id, cat, |a, b| st.cmp(a, b));
+        }
+    }
+
+    /// A path listed twice has the same Random key twice, so it would play
+    /// twice in a row: a later copy gets a key of its own, from its line.
+    /// The first keeps the plain path key, so resuming finds it as before.
+    fn key_apart(&mut self, id: u32, seq: u32) {
+        let st = &self.st;
+        let hash = st.items[id as usize].hash;
+        let around = self.index.around(|x| st.cmp(x, id) == Ordering::Less);
+        if around.into_iter().flatten().any(|x| st.items[x as usize].hash == hash) {
+            self.st.items[id as usize].hash = hash ^ xxhash_rust::xxh3::xxh3_64_with_seed(&seq.to_le_bytes(), self.seed);
         }
     }
 
@@ -683,12 +705,13 @@ impl Collection {
     }
 }
 
-fn file_mtime(path: &Path) -> i64 {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
+/// Modification time in nanoseconds since the epoch, 0 if unknown.  Whole
+/// seconds would tie photos taken in the same second.
+pub(crate) fn modified_ns(meta: std::io::Result<std::fs::Metadata>) -> i64 {
+    meta.and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs() as i64)
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
 }
 
 /// Where the user is in a collection, and how they got there.
@@ -836,6 +859,11 @@ mod tests {
         NewDir { id, path: path.into(), seqpath: seqpath.into() }
     }
 
+    /// A list file's lines, from its first.
+    fn lines(paths: &[&str]) -> Msg {
+        Msg::Paths { first_seq: 0, paths: paths.iter().map(|p| (p.to_string(), 0)).collect() }
+    }
+
     fn names(c: &Collection) -> Vec<String> {
         (0..c.count(0xff)).map(|k| c.name(c.at_rank(k, 0xff).unwrap()).to_owned()).collect()
     }
@@ -899,10 +927,7 @@ mod tests {
     #[test]
     fn list_files_keep_line_order_and_skip_non_media() {
         let mut c = Collection::for_list(Sort::Native, 0);
-        c.apply(Msg::Paths {
-            first_seq: 0,
-            paths: vec!["/x/2.jpg".into(), "/y/notes.txt".into(), "/x/1.png".into(), "C:\\w\\v.MP4".into()],
-        });
+        c.apply(lines(&["/x/2.jpg", "/y/notes.txt", "/x/1.png", "C:\\w\\v.MP4"]));
         c.apply(Msg::Done);
         assert_eq!(names(&c), ["2.jpg", "1.png", "v.MP4"]);
         assert_eq!(c.stats.non_media_lines, 1);
@@ -915,7 +940,7 @@ mod tests {
         // read; it must still land in its name position.
         let mut c = Collection::for_list(Sort::Name, 0);
         let early = c.preregister(Path::new("/p/c.jpg")).unwrap();
-        c.apply(Msg::Paths { first_seq: 0, paths: vec!["/p/a.jpg".into(), "/p/b.jpg".into(), "/p/c.jpg".into()] });
+        c.apply(lines(&["/p/a.jpg", "/p/b.jpg", "/p/c.jpg"]));
         c.apply(Msg::Done);
         assert_eq!(names(&c), ["a.jpg", "b.jpg", "c.jpg"]);
         assert_eq!(c.rank(early, 0xff), Some(2));
@@ -924,7 +949,7 @@ mod tests {
     #[test]
     fn list_entries_at_a_drive_root_keep_the_root() {
         let mut c = Collection::for_list(Sort::Native, 0);
-        c.apply(Msg::Paths { first_seq: 0, paths: vec!["D:\\photo.jpg".into()] });
+        c.apply(lines(&["D:\\photo.jpg"]));
         c.apply(Msg::Done);
         let id = c.at_rank(0, 0xff).unwrap();
         // On Windows "D:photo.jpg" would mean the drive's current folder.
@@ -934,8 +959,7 @@ mod tests {
     #[test]
     fn navigation_history_filter_delete_and_undo() {
         let mut c = Collection::for_list(Sort::Native, 0);
-        let paths = ["/a/0.jpg", "/a/1.mp4", "/a/2.jpg", "/a/3.jpg"];
-        c.apply(Msg::Paths { first_seq: 0, paths: paths.iter().map(|s| s.to_string()).collect() });
+        c.apply(lines(&["/a/0.jpg", "/a/1.mp4", "/a/2.jpg", "/a/3.jpg"]));
         c.apply(Msg::Done);
         let mut nav = Navigator::new(0xff);
         let n0 = nav.next(&c).unwrap();
@@ -979,20 +1003,36 @@ mod tests {
     }
 
     #[test]
-    fn date_order_newest_first() {
+    fn date_order_newest_first_and_ties_by_name() {
         let (mut c, root) = Collection::for_folder("/r", Sort::Date, 0);
         c.apply(Msg::Dir(DirBatch {
             id: root,
             path: "/r".into(),
             seqpath: Box::new([]),
             first_seq: 0,
-            files: [("old.jpg", 10), ("new.jpg", 30), ("mid.jpg", 20)]
+            files: [("old.jpg", 10), ("new.jpg", 30), ("mid2.jpg", 20), ("mid1.jpg", 20)]
                 .iter()
                 .map(|&(n, t)| FileEntry { name: n.into(), format: Format::Jpeg, mtime: t })
                 .collect(),
             subdirs: vec![],
             last: true,
         }));
-        assert_eq!(names(&c), ["new.jpg", "mid.jpg", "old.jpg"]);
+        assert_eq!(names(&c), ["new.jpg", "mid1.jpg", "mid2.jpg", "old.jpg"]);
+    }
+
+    #[test]
+    fn a_path_listed_twice_is_not_shown_twice_in_a_row() {
+        let paths = ["/p/a.jpg", "/p/b.jpg", "/p/c.jpg", "/p/d.jpg", "/p/b.jpg", "/p/e.jpg", "/p/f.jpg", "/p/g.jpg"];
+        let adjacent = (1..=20)
+            .filter(|&seed| {
+                let mut c = Collection::for_list(Sort::Random, seed);
+                c.apply(lines(&paths));
+                let order = names(&c);
+                assert_eq!(order.len(), 8);
+                order.windows(2).any(|w| w[0] == "b.jpg" && w[1] == "b.jpg")
+            })
+            .count();
+        // Every time when both had the same key; now about one seed in four.
+        assert!(adjacent < 10, "{adjacent} of 20");
     }
 }

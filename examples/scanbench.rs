@@ -15,7 +15,7 @@ fn main() {
     let (mut c, _scan, _list);
     if is_list {
         c = Collection::for_list(sort, 1);
-        _list = Some(listfile::read_list(target.clone(), feed));
+        _list = Some(listfile::read_list(target.clone(), sort, feed));
         _scan = None;
     } else {
         let (col, root) = Collection::for_folder(&target.to_string_lossy(), sort, 1);

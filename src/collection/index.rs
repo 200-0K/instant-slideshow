@@ -93,6 +93,18 @@ impl OrderedIndex {
         unreachable!("position out of range")
     }
 
+    /// The items on either side of the place `partition(before)` names:
+    /// where an item would be inserted.
+    pub fn around(&self, before: impl Fn(u32) -> bool) -> [Option<u32>; 2] {
+        let (b, i) = self.find(before);
+        let at = self.blocks.get(b).map(|blk| blk.ids[i]);
+        let prev = match i.checked_sub(1) {
+            Some(p) => Some(self.blocks[b].ids[p]),
+            None => b.checked_sub(1).and_then(|p| self.blocks[p].ids.last().copied()),
+        };
+        [prev, at]
+    }
+
     pub fn get(&self, pos: usize) -> Option<u32> {
         (pos < self.len).then(|| {
             let (b, i) = self.locate(pos);
@@ -290,6 +302,9 @@ mod tests {
         assert!(!ix.remove(11, cmp));
         assert_eq!(ids(&ix), vec![1, 2, 3, 5, 10, 12, 20]);
         assert_eq!(ix.partition(|x| x < 6), 4);
+        assert_eq!(ix.around(|x| x < 6), [Some(5), Some(10)]);
+        assert_eq!(ix.around(|x| x < 1), [None, Some(1)]);
+        assert_eq!(ix.around(|_| true), [Some(20), None]);
     }
 
     #[test]
@@ -300,6 +315,9 @@ mod tests {
         ix.insert_run(&run, &vec![0; run.len()], cmp);
         ix.insert(5_000, 0, cmp);
         assert!(ix.blocks.iter().all(|b| b.ids.len() <= BLOCK_MAX));
+        // Across a block boundary.
+        let first = ix.blocks[0].ids.len() as u32;
+        assert_eq!(ix.around(|x| x < first), [Some(first - 1), Some(first)]);
         assert_eq!(ix.len(), 10_001);
     }
 }
