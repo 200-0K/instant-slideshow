@@ -10,7 +10,7 @@ mod awake;
 pub mod bench;
 pub mod chrome;
 mod gfx;
-mod ops;
+pub(crate) mod ops;
 mod picker;
 mod place;
 mod slides;
@@ -1257,6 +1257,7 @@ impl ApplicationHandler<UserEvent> for App {
         let mut audio = None;
         if let Screen::Viewer(v) = &mut self.screen {
             v.pump(self.gfx.as_mut(), now);
+            let backlog = v.backlog;
             if v.dirty
                 && let Some(g) = &self.gfx
             {
@@ -1279,7 +1280,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.last_save = now;
                 self.save_place();
             }
-            wake = Some(self.last_save + CHECKPOINT);
+            wake = Some(if backlog { now } else { self.last_save + CHECKPOINT });
         } else {
             if now.duration_since(self.refreshed_at) >= RECENTS_REFRESH {
                 self.refresh_recents();

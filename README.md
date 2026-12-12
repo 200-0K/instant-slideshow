@@ -124,13 +124,23 @@ go back or on. Tap the middle to show the controls, and again to pause.
 instant-slideshow --serve [--port 8765] [--host 0.0.0.0] [--token SECRET]
 ```
 
-The server prints a link such as `http://192.168.1.20:8765/?k=…` (on
-Windows, started from a shortcut, it opens a console window for it; closing
-that window stops the server). Open it on any device on the same network,
-then pick a slideshow:
+The server prints a link such as `http://192.168.1.20:8765/?k=…`; a computer
+on several networks (a VPN, say) gets one per network, named after its
+adapter. On Windows, started from a shortcut, it opens a console window for
+it; closing that window stops the server. Open the link on your phone's
+network, then pick a slideshow:
 
 - Tap the left or right third of the screen, or swipe, to go back or
   forward; tap the middle to pause.
+- The speaker button (or `M`) turns video sound on or off. Browsers start
+  videos with sound only after a tap, so a video may start muted until you
+  tap the speaker.
+- The trash button moves the slide's file to the Recycle Bin or Trash; the
+  message that follows has an Undo button (except on macOS, where it asks
+  first instead).
+- The screen stays on while a slideshow plays. Over the LAN link the page
+  does it by playing a tiny silent video, which may pause music playing in
+  another app.
 - Positions are shared with the desktop app.
 - Formats browsers cannot show (TIFF, PCX, JPEG XL, raw, and so on) are
   converted on the fly.
@@ -140,7 +150,8 @@ then pick a slideshow:
 The link's token is created once and kept in `web_token.txt` next to the
 settings, so bookmarks keep working. Anyone with the link can view, and
 delete, the slideshows in your recent list, so share it only with devices you
-trust. Use `--host 127.0.0.1` to keep it to this computer.
+trust; the addresses of pictures opened from the page do not contain it. Use
+`--host 127.0.0.1` to keep it to this computer.
 
 ### Settings
 

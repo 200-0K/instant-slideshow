@@ -157,6 +157,9 @@ pub struct Viewer {
     /// Video position under the seek bar while it is dragged.
     pub seek_drag: Option<f64>,
     wake: Wake,
+    /// The scan sent more than one turn's budget: come back at once for the
+    /// rest (no new message may come to wake the loop).
+    pub backlog: bool,
 }
 
 impl Viewer {
@@ -203,6 +206,7 @@ impl Viewer {
             audio_changed: false,
             seek_drag: None,
             wake: wake.clone(),
+            backlog: false,
             saved: session.clone(),
             session,
             src,
@@ -243,7 +247,7 @@ impl Viewer {
         let before = (self.src.coll.len(), self.src.coll.done);
         {
             let coll = &mut self.src.coll;
-            self.src.inbox.drain(DRAIN_BUDGET, |m| coll.apply(m));
+            self.backlog = self.src.inbox.drain(DRAIN_BUDGET, |m| coll.apply(m));
         }
         // A filter needs GIF, WebP and PNG files filed by what they are.
         let refiled = self.nav.mask != ALL_CATEGORIES && self.src.coll.check_categories(&self.wake);

@@ -376,6 +376,16 @@ impl State {
     pub fn remove(&mut self, source: &Path, sort: Sort) {
         self.recents.retain(|s| !s.same_as(source, sort));
     }
+
+    /// Make a listed session the most recent, as using it does, and return
+    /// it for changing.
+    pub fn touch(&mut self, source: &Path, sort: Sort) -> Option<&mut Session> {
+        let pos = self.recents.iter().position(|s| s.same_as(source, sort))?;
+        self.recents[..=pos].rotate_right(1);
+        let s = &mut self.recents[0];
+        s.last_used = now();
+        Some(s)
+    }
 }
 
 /// Handle on the state file.
@@ -680,6 +690,21 @@ mod tests {
         stopped(&mut s, "/a/sub/y.jpg");
         s.set_recursive(false);
         assert_eq!(s.last_index, Some(4));
+    }
+
+    #[test]
+    fn touching_a_session_makes_it_the_most_recent() {
+        let mut st = State::default();
+        for p in ["/a", "/b", "/c"] {
+            st.upsert(Session::new(p.into(), SourceKind::Folder, Sort::Name, 5.0, true));
+        }
+        st.recents[2].last_used = 0;
+        st.touch(Path::new("/a"), Sort::Name).unwrap().last_index = Some(3);
+        let order: Vec<_> = st.recents.iter().map(|s| s.source.to_string_lossy().into_owned()).collect();
+        assert_eq!(order, ["/a", "/c", "/b"]);
+        assert_eq!(st.recents[0].last_index, Some(3));
+        assert!(st.recents[0].last_used > 0);
+        assert!(st.touch(Path::new("/a"), Sort::Random).is_none());
     }
 
     #[test]

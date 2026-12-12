@@ -12,24 +12,29 @@
 //!   position → file does; requests that carry a stale version are refused
 //!   (409) instead of acting on whatever file the position names now.
 //! - Formats browsers cannot show (TIFF, PCX, TGA, QOI, JPEG XL, camera raw,
-//!   ...) are converted on the way out.  Videos are served with byte ranges
-//!   so the browser can seek.
+//!   ...) are converted on the way out, a few at a time.  Videos are served
+//!   with byte ranges so the browser can seek.
+//! - Each request runs on a thread of its own, so a client that stops
+//!   reading (a paused video, a phone that left the network) or a decoder
+//!   that panics holds up only that request.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use if_addrs::IfAddr;
 use image::ImageEncoder;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
+use crate::app::ops;
 use crate::collection::{Collection, Sort};
 use crate::media::anim;
 use crate::media::format::{ALL_CATEGORIES, Format};
@@ -39,23 +44,40 @@ use crate::store::{self, Session, Settings, SourceKind, Store};
 pub const DEFAULT_PORT: u16 = 8765;
 const COOKIE: &str = "istk";
 const MAX_BODY: usize = 1 << 20;
-const THREADS: usize = 8;
 const MAX_PLAYLISTS: usize = 8;
+/// How many of the web view's latest deletes can be undone.
+const UNDO_DEPTH: usize = 20;
 /// A folder playlist is rescanned when opened again after this long.
 const FOLDER_REFRESH: Duration = Duration::from_secs(300);
 /// Converted pictures are scaled down to fit this (a phone needs no more).
 const CONVERT_BOUND: (u32, u32) = (3840, 3840);
-const FONT: &[u8] = include_bytes!("../fonts/Noto_Sans/NotoSans-Regular.ttf");
-const FONT_URL: &str = "/fonts/NotoSans-Regular.ttf";
+/// At most this many pictures are converted at once: one decode may take up
+/// to a gigabyte, and every phone preloads its neighbours.
+const CONVERSIONS: usize = 2;
+/// The most a byte range is answered with.  The browser asks for the rest as
+/// it plays, so a video it stops reading (paused, or the phone gone) leaves
+/// little unsent, and no response lasts the whole video.
+const MAX_RANGE: u64 = 8 << 20;
+/// Files the page loads, public like the page itself: (path, body, type).
+const FILES: [(&str, &[u8], &str); 3] = [
+    ("/fonts/NotoSans-Regular.ttf", include_bytes!("../fonts/Noto_Sans/NotoSans-Regular.ttf"), "font/ttf"),
+    // A tiny silent video, played to keep a phone's screen on (see
+    // keepAwake in the page).
+    ("/keepawake.mp4", include_bytes!("../assets/keepawake.mp4"), "video/mp4"),
+    ("/keepawake.webm", include_bytes!("../assets/keepawake.webm"), "video/webm"),
+];
 const FORBIDDEN: &str = "forbidden - open the full URL printed by the server (it contains your token)";
 
-/// The page, with the limits it shares with the desktop filled in.
+/// The page, with its settings filled in: the limits it shares with the
+/// desktop, and what this computer's trash is called and can do.
 static PAGE: LazyLock<String> = LazyLock::new(|| {
     let slot = r#"<script id="config" type="application/json">{}</script>"#;
     let config = json!({
         "default_duration": store::DEFAULT_DURATION,
         "max_duration": store::MAX_DURATION,
         "loader_delay_ms": 300,
+        "can_undo": ops::CAN_RESTORE,
+        "trash": if cfg!(windows) { "Recycle Bin" } else { "trash" },
     });
     include_str!("../assets/web_ui.html").replacen(slot, &slot.replace("{}", &config.to_string()), 1)
 });
@@ -78,32 +100,30 @@ pub fn run(store: Store, opts: Options) -> Result<(), String> {
     };
     let server = Server::http((opts.host.as_str(), opts.port))
         .map_err(|e| format!("Could not listen on {}:{}: {e} (is another copy already serving?)", opts.host, opts.port))?;
-    let host = if opts.host == "0.0.0.0" || opts.host == "::" { lan_address() } else { opts.host.clone() };
+    let links = links(&opts.host, opts.port, &token);
     println!("Instant Slideshow - web view");
     println!("Sessions from: {}\n", store.path().display());
-    println!("Open on your phone (same network):");
-    println!("  http://{host}:{}/?k={token}", opts.port);
+    if links.len() > 1 {
+        println!("Open on your phone, with the address of the network it is on:");
+    } else {
+        println!("Open on your phone (same network):");
+    }
+    for link in links {
+        println!("  {link}");
+    }
     println!("\nToken: {token} ({origin})\nPress Ctrl+C to stop.");
 
-    let shared = Arc::new(Shared { store, token, playlists: Mutex::new(VecDeque::new()) });
-    let server = Arc::new(server);
-    let workers: Vec<_> = (0..THREADS)
-        .map(|i| {
-            let (server, shared) = (server.clone(), shared.clone());
-            std::thread::Builder::new()
-                .name(format!("http-{i}"))
-                .spawn(move || {
-                    while let Ok(req) = server.recv() {
-                        handle(&shared, req);
-                    }
-                })
-                .expect("spawning a server thread")
-        })
-        .collect();
-    for w in workers {
-        let _ = w.join();
+    let shared = Arc::new(Shared { store, token, playlists: Mutex::new(VecDeque::new()), deleted: Mutex::new(VecDeque::new()) });
+    // tiny_http already runs a thread per connection, so this at most
+    // doubles them.  A panic ends only its own request, which tiny_http then
+    // answers with a 500.
+    loop {
+        let req = server.recv().map_err(|e| format!("The server stopped: {e}"))?;
+        let shared = shared.clone();
+        if let Err(e) = std::thread::Builder::new().name("http".into()).spawn(move || handle(&shared, req)) {
+            log::error!("could not start a thread for a request: {e}");
+        }
     }
-    Ok(())
 }
 
 struct Shared {
@@ -113,9 +133,21 @@ struct Shared {
     /// so a slow build or delete holds up only requests for that playlist,
     /// and those wait for its one build instead of each scanning.
     playlists: Mutex<VecDeque<(PlaylistKey, Slot)>>,
+    /// The latest deletes, oldest first, for undo.
+    deleted: Mutex<VecDeque<Deleted>>,
 }
 
 type Slot = Arc<Mutex<Option<Playlist>>>;
+
+/// A file the web view moved to the trash.
+struct Deleted {
+    /// What the page sends back to undo it.
+    undo: u64,
+    key: PlaylistKey,
+    id: u32,
+    path: PathBuf,
+    generation: u64,
+}
 
 /// A failure that maps to one HTTP status.
 struct ApiError(u16, String);
@@ -145,7 +177,6 @@ fn handle(shared: &Shared, mut req: Request) {
 fn route(shared: &Shared, req: &mut Request, path: &str, query: &Args) -> Result<Reply, ApiError> {
     match (req.method(), path) {
         (Method::Get, "/") => Ok(page(shared, query)),
-        (Method::Get, FONT_URL) => Ok(static_reply(FONT, "font/ttf").with_header(header("Cache-Control", "public, max-age=604800"))),
         (Method::Get, p) if p.starts_with("/api/") => {
             authorize(shared, req, query)?;
             match p {
@@ -156,18 +187,26 @@ fn route(shared: &Shared, req: &mut Request, path: &str, query: &Args) -> Result
                 _ => Err(api(404, "not found")),
             }
         }
+        (Method::Get, p) => {
+            let &(_, body, ctype) = FILES.iter().find(|f| f.0 == p).ok_or_else(|| api(404, "not found"))?;
+            // Ranges too: Safari plays no video from a server without them.
+            Ok(ranged(req, Cursor::new(body), body.len() as u64, ctype)?.with_header(header("Cache-Control", "public, max-age=604800")))
+        }
         (Method::Post, p) => {
-            let body = read_body(req)?;
+            // Before the body: a stranger is not read from.
+            same_site_post(req)?;
             authorize(shared, req, query)?;
+            let body = read_body(req)?;
             match p {
                 "/api/delete" => delete(shared, &body),
+                "/api/undo-delete" => undo_delete(shared, &body),
                 "/api/session" => save_position(shared, &body),
                 "/api/restart" | "/api/remove" => {
                     let (s, _) = session(shared, &body)?;
                     let restart = p == "/api/restart";
                     shared.store.edit(|st| {
                         if restart {
-                            st.find_mut(&s.source, s.sort).map(Session::restart);
+                            st.touch(&s.source, s.sort).map(Session::restart);
                         } else {
                             st.remove(&s.source, s.sort);
                         }
@@ -234,6 +273,27 @@ fn authorize(shared: &Shared, req: &Request, query: &Args) -> Result<(), ApiErro
     if candidates.iter().any(|c| same_token(c, &shared.token)) { Ok(()) } else { Err(api(403, FORBIDDEN)) }
 }
 
+/// Refuse a POST that another site's page could have sent with this
+/// browser's cookie.  Pages served from other ports of this computer count
+/// as the same site, so the cookie's SameSite does not stop them.  Requiring
+/// a JSON body does: a page cannot send one to another origin without a
+/// preflight, which this server never approves.
+fn same_site_post(req: &Request) -> Result<(), ApiError> {
+    let host = request_header(req, "Host").unwrap_or_default();
+    if foreign(request_header(req, "Origin").as_deref(), &host, request_header(req, "Sec-Fetch-Site").as_deref()) {
+        return Err(api(403, "requests from other sites are refused"));
+    }
+    let json = request_header(req, "Content-Type").is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("application/json"));
+    if json { Ok(()) } else { Err(api(415, "expected a JSON body (Content-Type: application/json)")) }
+}
+
+/// Whether the browser says a request came from a page of another origin
+/// than `host`.  Tools that send neither header are not browsers.
+fn foreign(origin: Option<&str>, host: &str, fetch_site: Option<&str>) -> bool {
+    let other_origin = origin.is_some_and(|o| !o.split_once("://").is_some_and(|(_, rest)| rest.eq_ignore_ascii_case(host)));
+    other_origin || fetch_site.is_some_and(|s| s != "same-origin" && s != "none")
+}
+
 /// Constant-time comparison, so response timing reveals nothing.
 fn same_token(candidate: &str, token: &str) -> bool {
     let (a, b) = (candidate.as_bytes(), token.as_bytes());
@@ -277,14 +337,54 @@ fn write_private(file: &Path, token: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The address other devices can reach this one on (best effort).
-fn lan_address() -> String {
-    // Connecting a UDP socket sends nothing; it picks the outgoing interface.
-    let ip = UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("8.8.8.8:80").and_then(|()| s.local_addr())).map(|a| a.ip());
-    match ip {
-        Ok(ip @ IpAddr::V4(v4)) if !v4.is_loopback() => ip.to_string(),
-        _ => "<this-computer's-address>".into(),
+/// The links to print: one per address other devices may reach this one on,
+/// each with its network's name when there are several.
+fn links(host: &str, port: u16, token: &str) -> Vec<String> {
+    let link = |host: &str| format!("http://{host}:{port}/?k={token}");
+    if host != "0.0.0.0" && host != "::" {
+        return vec![link(host)];
     }
+    let hosts = by_reach(lan_hosts(), default_route());
+    match hosts.as_slice() {
+        [] => vec![link("<this-computer's-address>")],
+        [(ip, _)] => vec![link(&ip.to_string())],
+        _ => {
+            let width = hosts.iter().map(|(ip, _)| link(&ip.to_string()).len()).max().unwrap_or(0);
+            hosts.iter().map(|(ip, name)| format!("{:width$}   ({name})", link(&ip.to_string()))).collect()
+        }
+    }
+}
+
+/// This computer's IPv4 addresses on networks that are up, with the names
+/// of their adapters.
+fn lan_hosts() -> Vec<(Ipv4Addr, String)> {
+    let all = if_addrs::get_if_addrs().unwrap_or_default();
+    all.into_iter()
+        .filter_map(|i| match i.addr {
+            // Point-to-point links are VPN tunnels and the like, which a
+            // phone on the same Wi-Fi cannot reach.
+            IfAddr::V4(ref a) if i.is_oper_up() && !i.is_p2p() && !a.ip.is_loopback() && !a.ip.is_link_local() => Some((a.ip, i.name)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The address of the network the default route uses.  Connecting a UDP
+/// socket sends nothing; it only picks the interface.
+fn default_route() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
+}
+
+/// The likeliest to work first: the default route's network (usually the
+/// Wi-Fi or Ethernet, unless a VPN holds it), then private networks.
+fn by_reach(mut hosts: Vec<(Ipv4Addr, String)>, default: Option<Ipv4Addr>) -> Vec<(Ipv4Addr, String)> {
+    hosts.sort_by_key(|(ip, _)| (Some(*ip) != default, !ip.is_private()));
+    hosts
 }
 
 // --- Sessions and playlists ---------------------------------------------------
@@ -302,13 +402,15 @@ fn decode_id(id: &str) -> Result<PathBuf, ApiError> {
         .ok_or_else(|| api(400, "invalid slideshow id"))
 }
 
-/// The session a request names by `id` and `sort`, and the settings.
+/// The session a request names by `id` and `sort`, and the settings.  A
+/// session no longer listed is 410 Gone, which the page tells apart from a
+/// missing file.
 fn session(shared: &Shared, args: &Args) -> Result<(Session, Settings), ApiError> {
     let id = args.str("id").filter(|s| !s.is_empty()).ok_or_else(|| api(400, "missing \"id\""))?;
     let source = decode_id(id)?;
     let state = shared.store.load();
     let s = state.find_any(&source, args.str("sort").and_then(Sort::parse)).cloned();
-    Ok((s.ok_or_else(|| api(404, "this slideshow is no longer in the recent list"))?, state.settings))
+    Ok((s.ok_or_else(|| api(410, "this slideshow is no longer in the recent list"))?, state.settings))
 }
 
 /// What makes two sessions play the same slides in the same order.
@@ -329,11 +431,15 @@ struct Playlist {
     /// Stamp of the list file when read (lists), or when scanned (folders).
     stamp: Option<SystemTime>,
     built: Instant,
-    /// Unique to this build: with `deletes`, the playlist's version.
+    /// Random, unique to this build: with `changes`, the playlist's version,
+    /// which another site therefore cannot guess.
     generation: u64,
-    deletes: u32,
+    /// Deletes and undos since the build.
+    changes: u32,
     /// Animations' loop lengths, read once.
     holds: HashMap<u32, u64>,
+    /// A rescan is under way (see `with_playlist`).
+    rebuilding: bool,
 }
 
 /// One position of a playlist, looked up.
@@ -346,7 +452,7 @@ struct Slide {
 
 impl Playlist {
     fn version(&self) -> String {
-        format!("{}-{}", self.generation, self.deletes)
+        format!("{:x}-{}", self.generation, self.changes)
     }
 
     fn stale(&self) -> bool {
@@ -402,8 +508,9 @@ fn modified(path: &Path) -> Option<SystemTime> {
 
 /// Read a session's source to the end into a collection.
 fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
-    static GENERATION: AtomicU64 = AtomicU64::new(1);
-    let stamp = modified(&s.source).ok_or_else(|| api(404, format!("{} is gone", s.source.display())))?;
+    let stamp = modified(&s.source).ok_or_else(|| {
+        api(404, format!("{} cannot be found: it was moved or deleted, or its drive is not connected", s.source.display()))
+    })?;
     let mut src = crate::app::source::open(s, settings, Arc::new(|| {}));
     let coll = &mut src.coll;
     src.inbox.drain_to_end(|m| coll.apply(m));
@@ -419,14 +526,18 @@ fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
         coll: src.coll,
         stamp: Some(stamp),
         built: Instant::now(),
-        generation: GENERATION.fetch_add(1, Ordering::Relaxed),
-        deletes: 0,
+        generation: getrandom::u64().expect("the system random number generator"),
+        changes: 0,
         holds: HashMap::new(),
+        rebuilding: false,
     })
 }
 
-/// Run `f` on the session's playlist, built first if need be (or rebuilt,
-/// when `refresh` and its source changed).
+/// Run `f` on the session's playlist, built first if need be.  With
+/// `refresh`, one whose source may have changed is rescanned in the
+/// background: a big folder takes a while, and until the new playlist is
+/// swapped in the old one serves.  The new version then makes clients
+/// reload, staying on the file they show.
 fn with_playlist<T>(
     shared: &Shared,
     s: &Session,
@@ -436,7 +547,7 @@ fn with_playlist<T>(
 ) -> Result<T, ApiError> {
     let key = playlist_key(s);
     let slot = {
-        let mut cache = shared.playlists.lock().unwrap();
+        let mut cache = lock(&shared.playlists);
         let entry = match cache.iter().position(|(k, _)| *k == key) {
             Some(pos) => cache.remove(pos).expect("found above"),
             None => (key, Slot::default()),
@@ -448,12 +559,38 @@ fn with_playlist<T>(
         }
         slot
     };
-    let mut p = slot.lock().unwrap();
-    if p.as_ref().is_none_or(|p| refresh && p.stale()) {
-        *p = None;
-        *p = Some(build(s, settings)?);
+    let mut p = lock_slot(&slot);
+    match p.as_mut() {
+        None => *p = Some(build(s, settings)?),
+        Some(old) if refresh && !old.rebuilding && old.stale() => {
+            old.rebuilding = true;
+            let (slot, s, settings) = (slot.clone(), s.clone(), settings.clone());
+            std::thread::spawn(move || {
+                let fresh = build(&s, &settings);
+                // A failed scan (the source is gone) drops the playlist, so
+                // the next request builds it again and reports why.
+                *lock_slot(&slot) = fresh.ok();
+            });
+        }
+        Some(_) => {}
     }
     f(p.as_mut().expect("built above"))
+}
+
+/// A playlist's slot, locked.  A request that panicked while holding it may
+/// have left the playlist half changed, so it is dropped and built again.
+fn lock_slot(slot: &Slot) -> MutexGuard<'_, Option<Playlist>> {
+    slot.lock().unwrap_or_else(|poisoned| {
+        slot.clear_poison();
+        let mut p = poisoned.into_inner();
+        *p = None;
+        p
+    })
+}
+
+/// Lock a mutex whose data a panic cannot leave half changed.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Slide `i` of the session the request names.
@@ -483,6 +620,7 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
                 "name": s.name(),
                 "sort": s.sort,
                 "meta": s.summary(),
+                "kind": s.kind,
                 "details": details,
                 "exists": exists,
             })
@@ -493,7 +631,14 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
 
 fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
-    let (total, index, version) = with_playlist(shared, &s, &settings, true, |p| Ok((p.total(), p.resume(&s), p.version())))?;
+    // A reload after the mapping changed names the slide on screen (`i`, and
+    // its file as `at`), so it stays on that file rather than its position.
+    let anchor = if args.0.contains_key("i") {
+        Session { last_path: args.str("at").map(PathBuf::from), last_index: Some(args.index()?), ..s.clone() }
+    } else {
+        s.clone()
+    };
+    let (total, index, version) = with_playlist(shared, &s, &settings, true, |p| Ok((p.total(), p.resume(&anchor), p.version())))?;
     Ok(json_reply(
         200,
         &json!({
@@ -518,7 +663,8 @@ fn item(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // outside the playlist's lock: a GIF is read to its end.
     let cached = with_playlist(shared, &s, &settings, false, |p| Ok(p.holds.get(&sl.id).copied()))?;
     let hold = cached.unwrap_or_else(|| {
-        let ms = anim::loop_ms(&sl.path, sl.format).unwrap_or(0);
+        // A decoder bug must cost the loop length, not the request.
+        let ms = std::panic::catch_unwind(|| anim::loop_ms(&sl.path, sl.format)).ok().flatten().unwrap_or(0);
         let _ = with_playlist(shared, &s, &settings, false, |p| Ok(p.holds.insert(sl.id, ms)));
         ms
     });
@@ -559,7 +705,7 @@ fn native_type(path: &Path, format: Format) -> Option<&'static str> {
 fn media(shared: &Shared, req: &Request, args: &Args) -> Result<Reply, ApiError> {
     let (_, _, Slide { path, format, .. }) = slide(shared, args, args.str("v"))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut file = File::open(&path).map_err(|_| api(404, format!("file not found: {name}")))?;
+    let file = File::open(&path).map_err(|_| api(404, format!("file not found: {name}")))?;
     let meta = file.metadata().map_err(|e| api(500, e.to_string()))?;
     let len = meta.len();
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
@@ -574,31 +720,34 @@ fn media(shared: &Shared, req: &Request, args: &Args) -> Result<Reply, ApiError>
     if request_header(req, "If-None-Match").as_deref() == Some(etag.as_str()) {
         return Ok(with_headers(empty_reply(304), cache));
     }
-    let Some(ctype) = native_type(&path, format) else {
-        let (body, ctype) = convert(&path, format).map_err(|e| api(500, format!("could not convert {name}: {e}")))?;
-        return Ok(with_headers(bytes_reply(200, body, ctype), cache));
+    let r = match native_type(&path, format) {
+        Some(ctype) => ranged(req, file, len, ctype)?,
+        None => {
+            let (body, ctype) = convert(&path, format).map_err(|e| api(500, format!("could not convert {name}: {e}")))?;
+            bytes_reply(200, body, ctype)
+        }
     };
-    let (status, start, count) = match request_header(req, "Range").and_then(|r| byte_range(&r, len)) {
-        Some(Err(())) => return Ok(empty_reply(416).with_header(header("Content-Range", &format!("bytes */{len}")))),
-        Some(Ok((a, b))) => (206, a, b - a + 1),
-        None => (200, 0, len),
-    };
-    file.seek(SeekFrom::Start(start)).map_err(|e| api(500, e.to_string()))?;
-    let mut r = Response::new(
-        StatusCode(status),
-        vec![header("Content-Type", ctype), header("Accept-Ranges", "bytes")],
-        Box::new(file.take(count)) as Box<dyn Read + Send>,
-        Some(count as usize),
-        None,
-    );
-    if status == 206 {
-        r = r.with_header(header("Content-Range", &format!("bytes {start}-{}/{len}", start + count - 1)));
-    }
     Ok(with_headers(r, cache))
 }
 
-/// One `bytes=a-b` range within `len`: `None` to send everything (no or an
-/// unsupported range), `Err` when it lies outside the file.
+/// `body`, or the part of it the request's `Range` asks for.
+fn ranged(req: &Request, mut body: impl Read + Seek + Send + 'static, len: u64, ctype: &str) -> Result<Reply, ApiError> {
+    let accept = header("Accept-Ranges", "bytes");
+    let (start, end) = match request_header(req, "Range").and_then(|r| byte_range(&r, len)) {
+        None => return Ok(reply(200, body, len as usize, Some(ctype)).with_header(accept)),
+        Some(Err(())) => return Ok(empty_reply(416).with_header(header("Content-Range", &format!("bytes */{len}")))),
+        Some(Ok(range)) => range,
+    };
+    body.seek(SeekFrom::Start(start)).map_err(|e| api(500, e.to_string()))?;
+    let count = end - start + 1;
+    Ok(reply(206, body.take(count), count as usize, Some(ctype))
+        .with_header(accept)
+        .with_header(header("Content-Range", &format!("bytes {start}-{end}/{len}"))))
+}
+
+/// One `bytes=a-b` range within `len`, cut to `MAX_RANGE`: `None` to send
+/// everything (no or an unsupported range), `Err` when it lies outside the
+/// file.
 fn byte_range(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
     let spec = value.trim().strip_prefix("bytes=")?;
     if spec.contains(',') {
@@ -615,13 +764,18 @@ fn byte_range(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
         let end = if b.is_empty() { len.saturating_sub(1) } else { b.parse::<u64>().ok()?.min(len.saturating_sub(1)) };
         (start < len && start <= end).then_some((start, end))
     };
-    Some(r.ok_or(()))
+    Some(r.map(|(a, b)| (a, b.min(a + MAX_RANGE - 1))).ok_or(()))
 }
 
 /// Decode a picture browsers cannot show and encode it as JPEG (or PNG when
 /// it has transparency).
 fn convert(path: &Path, format: Format) -> Result<(Vec<u8>, &'static str), String> {
-    let px = still::decode(path, format, Some(CONVERT_BOUND)).map_err(|e| e.0)?.pixels;
+    let _turn = Turn::take();
+    // A decoder bug must cost one picture, as in the window.
+    let px = std::panic::catch_unwind(|| still::decode(path, format, Some(CONVERT_BOUND)))
+        .map_err(|_| "the decoder crashed on this file".to_owned())?
+        .map_err(|e| e.0)?
+        .pixels;
     let color = match px.channels {
         1 => image::ExtendedColorType::L8,
         3 => image::ExtendedColorType::Rgb8,
@@ -640,6 +794,28 @@ fn convert(path: &Path, format: Format) -> Result<(Vec<u8>, &'static str), Strin
     Ok((out.into_inner(), ctype))
 }
 
+/// A turn at converting a picture; at most `CONVERSIONS` are out at once.
+struct Turn;
+
+static TURNS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+impl Turn {
+    fn take() -> Turn {
+        let (out, returned) = &TURNS;
+        let mut n = returned.wait_while(lock(out), |n| *n >= CONVERSIONS).unwrap_or_else(PoisonError::into_inner);
+        *n += 1;
+        Turn
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let (out, returned) = &TURNS;
+        *lock(out) -= 1;
+        returned.notify_one();
+    }
+}
+
 fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // The version is required: a missing one never matches, so a delete
     // cannot land on whatever file the position names by now.
@@ -647,11 +823,21 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // Trashed outside the playlist's lock: the Recycle Bin can be slow.
     trash::delete(&sl.path).map_err(|e| api(500, format!("could not delete {}: {e}", sl.path.display())))?;
     log::info!("moved to the trash: {}", sl.path.display());
+    let undo = {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let undo = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut deleted = lock(&shared.deleted);
+        deleted.push_back(Deleted { undo, key: playlist_key(&s), id: sl.id, path: sl.path.clone(), generation: sl.generation });
+        if deleted.len() > UNDO_DEPTH {
+            deleted.pop_front();
+        }
+        undo
+    };
     let i = args.index()?;
     with_playlist(shared, &s, &settings, false, |p| {
         // A playlist rebuilt meanwhile no longer lists the file.
         if p.generation == sl.generation && p.coll.remove(sl.id) {
-            p.deletes += 1;
+            p.changes += 1;
         }
         let total = p.total();
         Ok(json_reply(
@@ -662,8 +848,36 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
                 "index": if i < total { i } else { 0 },
                 "version": p.version(),
                 "path": sl.path.to_string_lossy(),
+                "undo": undo,
             }),
         ))
+    })
+}
+
+/// Bring back a file this server deleted, as the window's Ctrl+Z does.
+/// Only the latest deletes, each once, and into the session it left.
+fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
+    let (s, settings) = session(shared, args)?;
+    let undo = args.0.get("undo").and_then(Value::as_u64).ok_or_else(|| api(400, "missing or invalid \"undo\""))?;
+    let d = {
+        let mut deleted = lock(&shared.deleted);
+        let key = playlist_key(&s);
+        let pos =
+            deleted.iter().position(|d| d.undo == undo && d.key == key).ok_or_else(|| api(404, "that delete can no longer be undone"))?;
+        deleted.remove(pos).expect("found above")
+    };
+    // Outside any lock: the Recycle Bin can be slow.
+    ops::restore(&d.path).map_err(|e| api(500, format!("could not restore {}: {e}", d.path.display())))?;
+    log::info!("restored from the trash: {}", d.path.display());
+    with_playlist(shared, &s, &settings, false, |p| {
+        // Ids name files only within one build: a playlist rebuilt
+        // meanwhile finds the file at its next rescan.
+        let index = (p.generation == d.generation).then(|| {
+            p.coll.restore(d.id);
+            p.changes += 1;
+            p.coll.rank(d.id, p.mask)
+        });
+        Ok(json_reply(200, &json!({ "ok": true, "total": p.total(), "index": index.flatten(), "version": p.version() })))
     })
 }
 
@@ -682,11 +896,12 @@ fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let duration = args.0.get("duration").and_then(Value::as_f64);
     let mut found = false;
     shared.store.edit(|st| {
-        if let Some(x) = st.find_mut(&s.source, s.sort) {
+        // Watching makes it the most recent, as in the window: Continue and
+        // --last resume the slideshow watched last, wherever that was.
+        if let Some(x) = st.touch(&s.source, s.sort) {
             x.last_path = Some(path);
             x.last_index = Some(i);
             x.total = Some(total);
-            x.last_used = store::now();
             if let Some(d) = duration {
                 x.duration = store::clamp_duration(d);
             }
@@ -730,9 +945,12 @@ fn with_headers(mut r: Reply, headers: impl IntoIterator<Item = Header>) -> Repl
     r
 }
 
+/// A reply of `len` bytes.  The length is always sent as Content-Length:
+/// tiny_http would send anything over 32 KB chunked, which hides download
+/// sizes and which strict media players may not accept for a range.
 fn reply(status: u16, body: impl Read + Send + 'static, len: usize, ctype: Option<&str>) -> Reply {
     let headers = ctype.map(|c| header("Content-Type", c)).into_iter().collect();
-    Response::new(StatusCode(status), headers, Box::new(body) as Box<dyn Read + Send>, Some(len), None)
+    Response::new(StatusCode(status), headers, Box::new(body) as Box<dyn Read + Send>, Some(len), None).with_chunked_threshold(usize::MAX)
 }
 
 fn empty_reply(status: u16) -> Reply {
@@ -765,6 +983,53 @@ mod tests {
         assert_eq!(byte_range("bytes=1000-", 1000), Some(Err(())));
         assert_eq!(byte_range("bytes=0-1,5-9", 1000), None);
         assert_eq!(byte_range("items=0-1", 1000), None);
+        // Long ranges are cut, open-ended ones too: the player asks again.
+        let big = 3 * MAX_RANGE;
+        assert_eq!(byte_range("bytes=0-", big), Some(Ok((0, MAX_RANGE - 1))));
+        assert_eq!(byte_range("bytes=5-", big), Some(Ok((5, MAX_RANGE + 4))));
+        assert_eq!(byte_range(&format!("bytes=-{big}"), big), Some(Ok((0, MAX_RANGE - 1))));
+    }
+
+    #[test]
+    fn conversions_take_turns() {
+        use std::sync::atomic::AtomicUsize;
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let _turn = Turn::take();
+                    MOST.fetch_max(NOW.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    NOW.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(MOST.load(Ordering::SeqCst) <= CONVERSIONS);
+    }
+
+    #[test]
+    fn other_sites_are_told_apart() {
+        let host = "192.168.1.20:8765";
+        assert!(!foreign(None, host, None));
+        assert!(!foreign(Some("http://192.168.1.20:8765"), host, Some("same-origin")));
+        assert!(!foreign(Some("HTTP://192.168.1.20:8765"), host, None));
+        assert!(foreign(Some("http://192.168.1.20:3000"), host, None));
+        assert!(foreign(Some("null"), host, None));
+        assert!(foreign(None, host, Some("same-site")));
+        assert!(foreign(None, host, Some("cross-site")));
+    }
+
+    #[test]
+    fn likeliest_address_first() {
+        let host = |s: &str, name: &str| (s.parse::<Ipv4Addr>().unwrap(), name.to_owned());
+        let found = vec![host("8.8.4.4", "public"), host("10.8.0.2", "vpn"), host("192.168.1.20", "wifi")];
+        let names = |v: Vec<(Ipv4Addr, String)>| v.into_iter().map(|(_, n)| n).collect::<Vec<_>>();
+        assert_eq!(names(by_reach(found.clone(), Some("192.168.1.20".parse().unwrap()))), ["wifi", "vpn", "public"]);
+        assert_eq!(names(by_reach(found, None)), ["vpn", "wifi", "public"]);
     }
 
     #[test]
