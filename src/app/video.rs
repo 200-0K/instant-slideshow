@@ -219,13 +219,16 @@ impl Video {
 
     /// Play on as item `id` of a slideshow rebuilt around the same file (in
     /// another order, see `Viewer::adopt`), or with None let go of the file:
-    /// the old slideshow's item numbers mean nothing there.
-    pub fn adopt(&mut self, id: Option<u32>) {
+    /// the old slideshow's item numbers mean nothing there.  `held` is the
+    /// old and new number of the slide held on screen while the file opens,
+    /// whose last frame the front framebuffer may hold.
+    pub fn adopt(&mut self, id: Option<u32>, held: Option<(u32, u32)>) {
+        let renumber = [self.item.zip(id), held];
         if id.is_none() {
             self.stop();
         }
         self.item = id;
-        self.shown = id.filter(|_| self.fresh);
+        self.shown = self.shown.and_then(|s| renumber.into_iter().flatten().find(|&(old, _)| old == s)).map(|(_, new)| new);
     }
 
     /// mpv never pauses or resumes by itself (`keep-open-pause=no`), so

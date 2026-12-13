@@ -70,8 +70,9 @@ A new order or subfolder setting builds the slideshow again, starting at the
 current file as at a saved position. The slide on screen is carried across
 (`Viewer::carry`, `Viewer::adopt`): its picture, animation or playing video
 (or why it cannot be shown), the pause, the slide timer and the zoom, so
-nothing blinks or starts over. Files that failed are carried by path and
-count again as the scan finds them.
+nothing blinks or starts over. While a video still opens, the picture held
+before it is carried too. Files that failed are carried by path and count
+again as the scan finds them.
 
 **The event loop sleeps.** `App::about_to_wait` gathers the next moment
 anything changes on its own and sleeps until then, or until input or a
@@ -264,12 +265,12 @@ common change has one place to start:
 - the loader's queue replacement, one size of a file at a time, and big
   decodes waiting in the queue for the turn by urgency, giving up when no
   longer wanted;
-- the viewer keeping its slide, or its failure, across a rebuild, failed
-  sharper decodes, vector zoom steps, which files count as failed and a
-  held seek bar keeping the slide (`app/viewer.rs`), where a seek in a
-  video lands and when one that stopped at its end counts as ended
-  (`app/video.rs`), and an animation waiting for its decoder
-  (`app/slides.rs`);
+- the viewer keeping its slide, or its failure, across a rebuild, and the
+  picture held before a video that opens, failed sharper decodes, vector
+  zoom steps, which files count as failed and a held seek bar keeping the
+  slide (`app/viewer.rs`), where a seek in a video lands and when one that
+  stopped at its end counts as ended (`app/video.rs`), and an animation
+  waiting for its decoder (`app/slides.rs`);
 - a double-click leaving the slide, its clock and its pause as they were,
   and a single click stepping back once, after the double-click time
   (`app/mod.rs`);

@@ -84,15 +84,29 @@ pub struct Carry {
     /// Its picture, or why it has none.
     known: Known,
     player: Option<AnimPlayer>,
+    /// The slide before, while it stays on screen until the current one
+    /// has a picture (see `HOLD_FOR_VIDEO`).
+    held: Option<Held>,
     video: Option<Result<Video, String>>,
     paused: bool,
     paused_elapsed: Duration,
     shown_at: Option<Instant>,
+    nav_at: Instant,
     view: View,
     /// The files that failed, and when, for the count of failed files.
     failed: Vec<(PathBuf, Instant)>,
     /// The decodes that came back, which `known` holds the outcome of.
     tried: Vec<Want>,
+}
+
+/// A slide held on screen while the next opens, carried to a rebuilt
+/// slideshow: its old item number, its file, and its picture (a video's
+/// last frame stays with the player).
+struct Held {
+    id: u32,
+    path: PathBuf,
+    known: Known,
+    player: Option<AnimPlayer>,
 }
 
 /// Deletes that can be undone, at most.
@@ -251,14 +265,24 @@ impl Viewer {
     /// `adopt`); this one is about to be left.
     pub fn carry(&mut self) -> Carry {
         let id = self.nav.current;
+        let known = id.map(|id| self.cache.take(id)).unwrap_or_default();
+        let player = id.and_then(|id| self.players.remove(&id));
+        let held = self.last_drawn.filter(|_| id.is_some_and(|id| !self.has_picture(id))).map(|h| Held {
+            id: h,
+            path: self.src.coll.path(h),
+            known: self.cache.take(h),
+            player: self.players.remove(&h),
+        });
         Carry {
             slide: id.map(|id| (id, self.src.coll.path(id))),
-            known: id.map(|id| self.cache.take(id)).unwrap_or_default(),
-            player: id.and_then(|id| self.players.remove(&id)),
+            known,
+            player,
+            held,
             video: self.video.take(),
             paused: self.paused,
             paused_elapsed: self.paused_elapsed,
             shown_at: self.shown_at,
+            nav_at: self.nav_at,
             view: self.view,
             failed: self.failed_files.drain().map(|(id, at)| (self.src.coll.path(id), at)).collect(),
             tried: std::mem::take(&mut self.tried),
@@ -268,7 +292,8 @@ impl Viewer {
     /// Take over from the slideshow this one replaces (in another order,
     /// with or without subfolders).  If it starts on the same file, that
     /// file stays on screen as it was: no blank frame, a video plays on from
-    /// where it was, and its slide time goes on.  It stays paused if it was.
+    /// where it was, and its slide time goes on; while it opens, the slide
+    /// before stays up as it would have.  It stays paused if it was.
     pub fn adopt(&mut self, c: Carry) {
         self.paused = c.paused;
         self.try_start();
@@ -277,12 +302,26 @@ impl Viewer {
             (Some((id, path)), Some((old, was))) if path == was => Some((*id, *old)),
             _ => None,
         };
+        // A file's number in this slideshow, which joins it when the scan
+        // finds it there (if it does).
+        let renumber = |coll: &mut crate::collection::Collection, path: &Path| match &start {
+            Some((id, p)) if p == path => Some(*id),
+            _ => coll.preregister(path),
+        };
+        // The slide held on screen, unless the slideshow starts elsewhere.
+        let (held, gone) = match c.held {
+            Some(h) if same.is_some() => match renumber(&mut self.src.coll, &h.path) {
+                Some(id) => (Some((id, h)), None),
+                None => (None, Some(h)),
+            },
+            h => (None, h),
+        };
         // Files that failed still count, under this slideshow's numbers:
         // each one joins it when the scan finds it (see `counter`).
         for (path, at) in c.failed {
-            let id = match &start {
-                Some((id, p)) if *p == path => Some(*id),
-                _ => self.src.coll.preregister(&path),
+            let id = match &held {
+                Some((id, h)) if h.path == path => Some(*id),
+                _ => renumber(&mut self.src.coll, &path),
             };
             if let Some(id) = id {
                 self.failed_files.insert(id, at);
@@ -290,7 +329,14 @@ impl Viewer {
         }
         self.video = c.video;
         if let Some(Ok(v)) = &mut self.video {
-            v.adopt(same.filter(|&(_, old)| v.item == Some(old)).map(|(id, _)| id));
+            let item = same.filter(|&(_, old)| v.item == Some(old)).map(|(id, _)| id);
+            v.adopt(item, held.as_ref().map(|(id, h)| (h.id, *id)));
+        }
+        if let Some(h) = gone {
+            h.known.bury(&mut self.graveyard);
+            if let Some(p) = h.player {
+                p.bury(&mut self.graveyard);
+            }
         }
         let Some((id, _)) = same else {
             // It starts elsewhere: what was on screen goes.
@@ -304,7 +350,15 @@ impl Viewer {
         if let Some(p) = c.player {
             self.players.insert(id, p);
         }
+        if let Some((h, held)) = held {
+            self.cache.put(h, held.known, &[id, h], &mut self.graveyard);
+            if let Some(p) = held.player {
+                self.players.insert(h, p);
+            }
+            self.last_drawn = Some(h);
+        }
         self.shown_at = c.shown_at;
+        self.nav_at = c.nav_at;
         self.paused_elapsed = c.paused_elapsed;
         self.view = c.view;
         self.tried = c.tried;
@@ -388,6 +442,8 @@ impl Viewer {
         {
             self.shown_at = Some(now - self.paused_elapsed.min(self.duration()));
             self.paused_elapsed = Duration::ZERO;
+            // The slide held until now may let go of its frames (see `plan`).
+            self.plan_needed = true;
             self.dirty = true;
         }
 
@@ -728,7 +784,10 @@ impl Viewer {
         }
         self.loader.request(jobs);
 
-        let stale: Vec<u32> = self.players.keys().copied().filter(|id| !keep.contains(id)).collect();
+        // The slide held on screen while this one opens keeps its frames
+        // until this one has a picture (from wherever it was, see `adopt`).
+        let held = self.last_drawn.filter(|_| !self.has_picture(cur));
+        let stale: Vec<u32> = self.players.keys().copied().filter(|&id| !keep.contains(&id) && Some(id) != held).collect();
         for id in stale {
             if let Some(p) = self.players.remove(&id) {
                 p.bury(&mut self.graveyard);
@@ -1361,6 +1420,71 @@ pub mod tests {
         v.seek_drag = Some(1.0);
         v.apply(Action::Next);
         assert_eq!((name(&v).as_str(), v.seek_drag), ("c.png", None));
+    }
+
+    #[test]
+    fn a_rebuilt_slideshow_holds_the_slide_before_a_video_that_opens() {
+        let dir = folder();
+        std::fs::write(dir.path().join("d.mp4"), [0u8; 64]).unwrap();
+        let mut v = viewer(dir.path(), Sort::Name, "c.png");
+        let c = shown(&mut v);
+        scanned(&mut v);
+        v.last_drawn = Some(c); // on screen
+        // A video comes next and opens (in a test it never does).
+        v.apply(Action::Next);
+        assert_eq!(name(&v), "d.mp4");
+        let nav_at = v.nav_at;
+
+        // In another order the picture before stays up, for what is left
+        // of its time.
+        let mut w = viewer(dir.path(), Sort::Random, "d.mp4");
+        w.adopt(v.carry());
+        let held = w.last_drawn.expect("a slide held");
+        assert_eq!(file_name(&w.src.coll.path(held)), "c.png");
+        assert!(w.cache.contains(held) && w.nav_at == nav_at);
+
+        // Starting elsewhere, nothing is held.
+        let mut x = viewer(dir.path(), Sort::Name, "a.png");
+        x.adopt(w.carry());
+        assert_eq!(x.last_drawn, None);
+    }
+
+    #[test]
+    fn an_animation_held_before_a_video_keeps_its_frames_until_the_video_shows() {
+        let dir = folder();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/anim3.webp");
+        std::fs::copy(fixture, dir.path().join("0.webp")).unwrap();
+        for name in ["d.mp4", "e.png", "f.png"] {
+            std::fs::copy(dir.path().join("a.png"), dir.path().join(name)).unwrap();
+        }
+        let open = |recursive, at: &str| {
+            let mut s = Session::new(dir.path().to_path_buf(), SourceKind::Folder, Sort::Name, 5.0, recursive);
+            s.last_path = Some(dir.path().join(at));
+            Viewer::new(s, &Settings::default(), Arc::new(|| {}), (64, 64))
+        };
+        let mut v = open(false, "0.webp");
+        let anim = shown(&mut v);
+        scanned(&mut v);
+        assert!(v.players.contains_key(&anim));
+        v.last_drawn = Some(anim); // on screen
+        // Far from it, to a video: the animation is no neighbour of it, but
+        // stays on screen while the video opens.
+        v.apply(Action::JumpRank(4));
+        assert_eq!(name(&v), "d.mp4");
+        v.pump(None, Instant::now());
+        assert!(v.players.contains_key(&anim));
+
+        // So it does in the slideshow rebuilt with subfolders.
+        let mut w = open(true, "d.mp4");
+        w.adopt(v.carry());
+        let held = w.last_drawn.expect("a slide held");
+        assert_eq!(file_name(&w.src.coll.path(held)), "0.webp");
+        scanned(&mut w);
+        assert!(w.players.contains_key(&held));
+        // Once the video shows (here: why it cannot), it lets go.
+        w.video = Some(Err("libmpv was not found".into()));
+        w.pump(None, Instant::now());
+        assert!(!w.players.contains_key(&held));
     }
 
     #[test]
