@@ -973,10 +973,13 @@
   // The page's own pauses are told apart: its pause button sets
   // state.paused first, a video that ends is ended, one being replaced or
   // removed is not ready or hidden, and one paused while the page is in the
-  // background plays again when it returns (see visibilitychange).
+  // background plays again when it returns (see visibilitychange).  A video
+  // that failed (its download was cut off) is paused by the browser; the
+  // slide is loaded again or explained instead (see loadMedia), and the
+  // show goes on.
   els.slideVid.addEventListener('pause', () => {
     const v = els.slideVid;
-    if (!viewerOpen || v.hidden || v.ended || !state.ready || document.hidden || state.paused) return;
+    if (!viewerOpen || v.hidden || v.ended || v.error || !state.ready || document.hidden || state.paused) return;
     setPaused(true);
   });
   els.slideVid.addEventListener('play', () => {
