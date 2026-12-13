@@ -370,9 +370,12 @@ fn latest(path: &Path) -> Result<trash::TrashItem, RestoreError> {
         .ok_or_else(RestoreError::gone)
 }
 
-/// The Recycle Bin moves the file back itself, time and all.
+/// The Recycle Bin moves the file back itself, time and all, but only into
+/// a folder that is there: its own, gone meanwhile, is made again first, as
+/// Explorer's Restore does.
 #[cfg(target_os = "windows")]
 fn put_back(item: trash::TrashItem, _: Option<SystemTime>) -> Result<(), RestoreError> {
+    std::fs::create_dir_all(&item.original_parent).map_err(io_failure)?;
     trash::os_limited::restore_all([item]).map_err(failure)
 }
 
@@ -467,7 +470,7 @@ fn copy_back(from: &Path, to: &Path, info: &Path, modified: Option<SystemTime>) 
 
 /// A file system error, said without its path: the message follows the
 /// file's name, and a path in the trash would only make it long.
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "android"))))]
 fn io_failure(e: std::io::Error) -> RestoreError {
     RestoreError::failed(e.to_string())
 }
@@ -488,13 +491,43 @@ pub(crate) fn reason(e: &trash::Error) -> String {
         trash::Error::RestoreCollision { .. } => TAKEN.into(),
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
         trash::Error::FileSystem { source, .. } => source.to_string(),
-        // Windows' reasons come as "windows error: " and the system's text.
+        // Windows' reasons come as "windows error: " and the system's text,
+        // after its path for an item the shell skipped.
         trash::Error::Os { description, .. } | trash::Error::Unknown { description } => {
-            description.strip_prefix("windows error: ").unwrap_or(description).trim().to_owned()
+            without_item_path(description.strip_prefix("windows error: ").unwrap_or(description)).trim().to_owned()
         }
-        trash::Error::CanonicalizePath { .. } | trash::Error::CouldNotAccess { .. } => "its folder cannot be reached".into(),
+        // The file's folder, whose real path the system did not give (a
+        // folder that is gone took its file along, which callers tell
+        // first): unreachable, not ready, or on a drive that cannot say.
+        // The crate drops the system's reason, so it is asked again.
+        trash::Error::CanonicalizePath { original } if original.is_absolute() => {
+            std::fs::canonicalize(original).err().map_or_else(|| "its folder cannot be reached".into(), |e| e.to_string())
+        }
+        // The home trash's, from an XDG_DATA_HOME that is not absolute.
+        trash::Error::CanonicalizePath { .. } => "the trash cannot be found".into(),
+        // The working folder, for a path that is not absolute.
+        trash::Error::CouldNotAccess { .. } => "its folder cannot be reached".into(),
         _ => "the trash refused it".into(),
     }
+}
+
+/// The reason the trash crate gives for an item the Windows shell skipped,
+/// without the item's path in front (`C:\…\a.jpg: `, `\\nas\…: `, or just
+/// `: ` when it had none): the reason follows the file's name.  Other text
+/// stays as it is.
+fn without_item_path(s: &str) -> &str {
+    let b = s.as_bytes();
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let from = if s.starts_with(": ") {
+        0
+    } else if drive || s.starts_with(r"\\") {
+        2
+    } else {
+        return s;
+    };
+    // Windows names cannot hold ':', so the first ": " past a drive's ends
+    // the path.
+    s[from..].find(": ").map_or(s, |i| &s[from + i + 2..])
 }
 
 /// The keys the trash may know `path` by: as the slideshow spells it, and
@@ -559,14 +592,32 @@ mod tests {
     #[test]
     fn trash_errors_are_said_plainly_without_paths() {
         let os = |code: u32, description: &str| trash::Error::Os { code: code as i32, description: description.into() };
-        let in_use = "windows error: The process cannot access the file because it is being used by another process. (0x80070020)\r\n";
-        assert_eq!(
-            reason(&os(0x8007_0020, in_use)),
-            "The process cannot access the file because it is being used by another process. (0x80070020)"
-        );
+        let in_use = "The process cannot access the file because it is being used by another process. (0x80070020)";
+        // An item the shell skipped, named as the trash crate names it: by
+        // its path on a drive, on a share or past the length limit, or by
+        // none when the shell gave none.
+        for item in [r"C:\Users\a\Pictures\a.jpg", r"\\nas\share\a.jpg", r"\\?\C:\Users\a\Pictures\a.jpg", ""] {
+            assert_eq!(reason(&os(0x8007_0020, &format!("windows error: {item}: {in_use}"))), in_use);
+        }
+        let denied = r"windows error: \\nas\share\a.jpg: Access is denied. (0x80070005)";
+        assert_eq!(reason(&os(0x8007_0005, denied)), "Access is denied. (0x80070005)");
+        let busy = "windows error: : the source is in use by another process (0x80270021)";
+        assert_eq!(reason(&os(0x8027_0021, busy)), "the source is in use by another process (0x80270021)");
+        // An error for no item in particular: the system's text alone.
+        assert_eq!(reason(&os(0x8007_0020, &format!("windows error: {in_use}\r\n"))), in_use);
+        assert_eq!(reason(&os(0x8007_0005, "windows error: Access is denied.")), "Access is denied.");
         assert_eq!(reason(&os(0x8027_0036, "windows error: x")), "this drive has no Recycle Bin");
-        assert_eq!(reason(&trash::Error::CanonicalizePath { original: "/photos".into() }), "its folder cannot be reached");
         assert_eq!(reason(&trash::Error::TargetedRoot), "the trash refused it");
+        // A folder whose real path the system did not give: its reason, as
+        // the crate drops it; one reached by now cannot say.
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("Photos");
+        let canonicalize = |original: &Path| reason(&trash::Error::CanonicalizePath { original: original.into() });
+        assert_eq!(canonicalize(&missing), std::fs::canonicalize(&missing).unwrap_err().to_string());
+        assert_eq!(canonicalize(dir.path()), "its folder cannot be reached");
+        // The home trash's, found from a relative XDG_DATA_HOME.
+        assert_eq!(canonicalize(Path::new("")), "the trash cannot be found");
+        assert_eq!(reason(&trash::Error::CouldNotAccess { target: "[Current working directory]".into() }), "its folder cannot be reached");
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
         {
             let denied = trash::Error::FileSystem { path: "/photos/a.jpg".into(), source: std::io::Error::from_raw_os_error(libc::EACCES) };

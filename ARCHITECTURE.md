@@ -210,9 +210,12 @@ so positions mean the same file in both.
   at the top of its mount, tried first) or the home one, so `ops::delete`
   removes whatever a failed delete still left in either. The disk's trash
   is looked for in each folder above the file's real path, rather than on
-  every mount, which may be asleep. A failure is told by its reason alone,
-  after the file's name, never the trash crate's own text, which repeats
-  the paths; the log has it all.
+  every mount, which may be asleep. On Windows a restore first makes the
+  file's folder again if it was removed, as Explorer's Restore and the
+  trash crate on Linux do. A failure is told by its reason alone, after the
+  file's name, never the trash crate's own text, which repeats the paths
+  (on Windows it puts the file's path before the system's reason); the log
+  has it all.
 - **Rescans.** A folder opened again after five minutes, or a list file
   that changed, is read again in the background; the old playlist serves
   until the new one is swapped in. A rescan that finds the same files in
@@ -311,7 +314,7 @@ common change has one place to start:
   own time, and a failed restore leaving nothing behind; a delete the
   file's folder refuses (or its sticky bit) never reaching the trash, what
   a failed delete left in the home trash or the disk's own removed, and
-  trash errors said plainly (`app/ops.rs`);
+  trash errors said plainly, without Windows' item paths (`app/ops.rs`);
 - the server's range parsing, tokens and ids, deletes and undos across
   rescans, failed undos kept for another try, which rescans are swapped
   in, and a big conversion waiting for its turn without a place.
