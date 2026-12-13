@@ -153,11 +153,13 @@ folder it is in):
 - The trash button moves the slide's file to the Recycle Bin or Trash; the
   message that follows has an Undo button, and after an undo, one for the
   delete before (except on macOS, where it asks first instead). An undo
-  that fails while the file is still in the trash offers Retry.
+  that fails while the file is still in the trash offers Retry. A file
+  that was already gone (deleted on the PC, say) just leaves the slideshow.
 - The screen stays on while a slideshow plays. Over the LAN link the page
   does it by playing a tiny silent video, which may pause music playing in
   another app.
-- Positions are shared with the desktop app.
+- Positions are shared with the desktop app. A slide deleted from another
+  phone or browser drops out within a few seconds.
 - Formats browsers cannot show (TIFF, PCX, JPEG XL, raw, and so on) are
   converted on the fly.
 - Videos play in the browser if it supports their format: MP4 and WebM

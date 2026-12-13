@@ -554,18 +554,20 @@ impl Playlist {
         Ok(sl)
     }
 
-    /// Finish a delete begun by `take`: a failed one puts the slide back.  A
-    /// rescan swapped in meanwhile may list the file again, having read its
-    /// folder before the file left; there it is found by path and taken out.
-    /// Returns the build and id the file left, for undo.
-    fn finish_delete(&mut self, sl: &Slide, trashed: bool) -> (u64, u32) {
+    /// Finish a delete begun by `take`: unless its file `left` (for the
+    /// trash, or before, deleted or moved by another program), the slide
+    /// goes back.  A rescan swapped in meanwhile may list the file again,
+    /// having read its folder before the file left; there it is found by
+    /// path and taken out.  Returns the build and id the file left, for
+    /// undo.
+    fn finish_delete(&mut self, sl: &Slide, left: bool) -> (u64, u32) {
         self.settled += 1;
         if self.generation == sl.generation {
-            if !trashed {
+            if !left {
                 self.coll.restore(sl.id);
                 self.changes += 1;
             }
-        } else if trashed && let Some((_, id)) = self.search(self.is(&sl.path)) {
+        } else if left && let Some((_, id)) = self.search(self.is(&sl.path)) {
             self.coll.remove(id);
             self.changes += 1;
             return (self.generation, id);
@@ -801,13 +803,9 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
 
 fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
-    // A reload after the mapping changed names the slide on screen (`i`, and
-    // its file as `at`), so it stays on that file rather than its position.
-    let anchor = if args.0.contains_key("i") {
-        Session { last_path: args.str("at").map(PathBuf::from), last_index: Some(args.index()?), ..s.clone() }
-    } else {
-        s.clone()
-    };
+    // A reload after the mapping changed names the slide on screen, so it
+    // stays on that file rather than its position.
+    let anchor = if args.0.contains_key("i") { on_screen(&s, args)? } else { s.clone() };
     let (total, index, version) = with_playlist(shared, &s, &settings, true, |p| Ok((p.total(), p.resume(&anchor), p.version())))?;
     Ok(json_reply(
         200,
@@ -824,6 +822,12 @@ fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
             "meta": s.summary(),
         }),
     ))
+}
+
+/// The slide a page has on screen, as session `s` resumed there: its
+/// position `i`, and its file `at`, which a delete elsewhere does not move.
+fn on_screen(s: &Session, args: &Args) -> Result<Session, ApiError> {
+    Ok(Session { last_path: args.str("at").map(PathBuf::from), last_index: Some(args.index()?), ..s.clone() })
 }
 
 fn item(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
@@ -1016,27 +1020,38 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let sl = with_playlist(shared, &s, &settings, false, |p| p.take(i, args.str("v").unwrap_or("")))?;
     // Trashed outside the playlist's lock: the Recycle Bin can be slow.
     let trashed = ops::delete(&sl.path);
-    let finished = with_playlist(shared, &s, &settings, false, |p| Ok((p.finish_delete(&sl, trashed.is_ok()), p.total(), p.version())));
-    // The reason alone, as the page puts the file's name before it.
-    trashed.map_err(|e| {
-        log::warn!("could not delete {}: {e}", sl.path.display());
-        api(500, ops::reason(&e))
-    })?;
-    log::info!("moved to the trash: {}", sl.path.display());
-    // Remembered even if the playlist is gone by now: the file is in the
-    // trash all the same.
-    let (generation, id) = finished.as_ref().map_or((sl.generation, sl.id), |f| f.0);
-    let undo = {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let undo = NEXT.fetch_add(1, Ordering::Relaxed);
-        remember(&shared.deleted, Deleted { undo, key: playlist_key(&s), id, path: sl.path.clone(), generation });
-        undo
+    // A file another program deleted or moved meanwhile leaves the
+    // slideshow all the same, with nothing to undo, as in the window.
+    let gone = trashed.is_err() && ops::gone(&sl.path);
+    let finished =
+        with_playlist(shared, &s, &settings, false, |p| Ok((p.finish_delete(&sl, trashed.is_ok() || gone), p.total(), p.version())));
+    let undo = match &trashed {
+        Ok(()) => {
+            log::info!("moved to the trash: {}", sl.path.display());
+            // Remembered even if the playlist is gone by now: the file is in
+            // the trash all the same.
+            let (generation, id) = finished.as_ref().map_or((sl.generation, sl.id), |f| f.0);
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let undo = NEXT.fetch_add(1, Ordering::Relaxed);
+            remember(&shared.deleted, Deleted { undo, key: playlist_key(&s), id, path: sl.path.clone(), generation });
+            Some(undo)
+        }
+        Err(e) => {
+            log::warn!("could not delete {}: {e}", sl.path.display());
+            if !gone {
+                // The reason alone, as the page puts the file's name before
+                // it.  Answered here, as `handle` would log an error again.
+                return Ok(json_reply(500, &json!({ "error": ops::reason(e) })));
+            }
+            None
+        }
     };
     let (_, total, version) = finished?;
     Ok(json_reply(
         200,
         &json!({
             "ok": true,
+            "gone": gone,
             "total": total,
             "index": if i < total { i } else { 0 },
             "version": version,
@@ -1060,13 +1075,15 @@ fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
         deleted.remove(pos).expect("found above")
     };
     // Outside any lock: the Recycle Bin can be slow.  The error is the
-    // reason alone, as the page puts the file's name before it.
+    // reason alone, as the page puts the file's name before it.  `restore`
+    // has logged it with the path, so it is answered here rather than as
+    // an error, which `handle` would log again.
     if let Err(e) = ops::restore(&d.path) {
         if !e.retry {
             return Err(api(404, e.message));
         }
         remember(&shared.deleted, d);
-        return Err(api(500, e.message));
+        return Ok(json_reply(500, &json!({ "error": e.message })));
     }
     log::info!("restored from the trash: {}", d.path.display());
     with_playlist(shared, &s, &settings, false, |p| {
@@ -1076,16 +1093,20 @@ fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
 }
 
 /// Checkpoint the web viewer's position (and duration) into the session.
+/// The page names the file it shows (`at`) besides its position (`i`), as
+/// its numbering may be behind another device's delete: the file is saved
+/// where it is now, or the position if it is not listed.  The answer's
+/// version tells the page whether its numbering is behind.
 fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
-    let i = args.index()?;
-    let (path, i, total) = with_playlist(shared, &s, &settings, false, |p| {
+    let anchor = on_screen(&s, args)?;
+    let (path, i, total, version) = with_playlist(shared, &s, &settings, false, |p| {
         let total = p.total();
         if total == 0 {
             return Err(api(404, "the slideshow is empty"));
         }
-        let i = i.min(total - 1);
-        Ok((p.at(i, None)?.path, i, total))
+        let i = p.resume(&anchor);
+        Ok((p.at(i, None)?.path, i, total, p.version()))
     })?;
     let duration = args.0.get("duration").and_then(Value::as_f64);
     let mut found = false;
@@ -1102,7 +1123,7 @@ fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
             found = true;
         }
     });
-    Ok(json_reply(200, &json!({ "ok": found, "index": i, "total": total })))
+    Ok(json_reply(200, &json!({ "ok": found, "index": i, "total": total, "version": version })))
 }
 
 // --- HTTP helpers ----------------------------------------------------------------
@@ -1410,6 +1431,86 @@ mod tests {
         remember(&kept, Deleted { undo: 99, ..deleted(&sl, (1, 0)) });
         remember(&kept, taken);
         assert_eq!(undos(), [&all[1..], &[99]].concat());
+    }
+
+    /// A server whose one slideshow is `files`, in name order, in a folder
+    /// of `dir`; and that folder.
+    fn serving(dir: &Path, files: &[&str]) -> (Shared, PathBuf) {
+        let photos = dir.join("photos");
+        std::fs::create_dir(&photos).unwrap();
+        for f in files {
+            std::fs::write(photos.join(f), b"picture").unwrap();
+        }
+        let store = Store::new(dir.join("cfg").join("state.json"));
+        store.edit(|st| st.upsert(Session::new(photos.clone(), SourceKind::Folder, Sort::Name, 5.0, false)));
+        (Shared { store, token: String::new(), playlists: Mutex::default(), deleted: Mutex::default() }, photos)
+    }
+
+    /// An API call's status and JSON answer.
+    fn call(api: fn(&Shared, &Args) -> Result<Reply, ApiError>, shared: &Shared, args: Value) -> (u16, Value) {
+        let Value::Object(args) = args else { panic!("arguments are an object") };
+        match api(shared, &Args(args)) {
+            Ok(r) => {
+                let status = r.status_code().0;
+                (status, serde_json::from_reader(r.into_reader()).unwrap())
+            }
+            Err(ApiError(status, msg)) => (status, json!({ "error": msg })),
+        }
+    }
+
+    #[test]
+    fn a_file_already_gone_leaves_without_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg", "c.jpg"]);
+        let id = encode_id(&photos);
+        let (_, before) = call(playlist_info, &shared, json!({ "id": id, "sort": "name" }));
+        // Another program removed the files, here with their folder, so the
+        // trash is not asked.
+        std::fs::remove_dir_all(&photos).unwrap();
+        let (status, gone) = call(delete, &shared, json!({ "id": id, "sort": "name", "i": 1, "v": before["version"] }));
+        assert_eq!(status, 200, "{gone}");
+        assert_eq!((&gone["gone"], &gone["undo"], &gone["total"], &gone["index"]), (&json!(true), &Value::Null, &json!(2), &json!(1)));
+        assert_ne!(gone["version"], before["version"]);
+        assert!(lock(&shared.deleted).is_empty(), "nothing to undo");
+        // Out of the slideshow, so it is not shown on every loop.
+        let (_, after) = call(playlist_info, &shared, json!({ "id": id, "sort": "name" }));
+        assert_eq!((&after["total"], &after["version"]), (&json!(2), &gone["version"]));
+    }
+
+    #[test]
+    fn a_save_keeps_the_file_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+        let args = |more: Value| {
+            let mut args = json!({ "id": encode_id(&photos), "sort": "name" });
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            args
+        };
+        let (_, before) = call(playlist_info, &shared, args(json!({})));
+        // Another device deletes b.jpg.
+        let (s, settings) = session(&shared, &Args(args(json!({})).as_object().unwrap().clone())).ok().unwrap();
+        let v = before["version"].as_str().unwrap();
+        with_playlist(&shared, &s, &settings, false, |p| {
+            let sl = p.take(1, v)?;
+            p.finish_delete(&sl, true);
+            Ok(())
+        })
+        .ok()
+        .unwrap();
+        // A page that has every slide asks for nothing that would tell it:
+        // it shows c.jpg as the third slide still.  Its save keeps c.jpg,
+        // now the second, and tells it that its numbering is behind.
+        let (_, saved) = call(save_position, &shared, args(json!({ "i": 2, "at": photos.join("c.jpg") })));
+        assert_eq!(saved["index"], json!(1));
+        assert_ne!(saved["version"], before["version"]);
+        let session = |st: &store::State| st.find(&photos, Sort::Name).map(|s| (s.last_path.clone(), s.last_index, s.total));
+        assert_eq!(session(&shared.store.load()), Some((Some(photos.join("c.jpg")), Some(1), Some(3))));
+        // A file no longer listed, or none named: the position stands in.
+        for at in [Some(photos.join("b.jpg")), None] {
+            let (_, saved) = call(save_position, &shared, args(json!({ "i": 2, "at": at })));
+            assert_eq!(saved["index"], json!(2));
+            assert_eq!(session(&shared.store.load()), Some((Some(photos.join("d.jpg")), Some(2), Some(3))));
+        }
     }
 
     #[test]

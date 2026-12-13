@@ -213,9 +213,17 @@ so positions mean the same file in both.
   carries a stale version gets 409, rather than trashing whatever now sits
   at that position; the slide leaves the playlist before its file goes to
   the trash, so a second delete of it gets 409 too. The page then reloads
-  the playlist, naming the file it shows, and stays on that file. A file id
-  holds until the playlist is built again, so a delete or undo elsewhere
-  does not cut off a video that is playing.
+  the playlist, naming the file it shows, and stays on that file. A page
+  that already has every slide's details asks for nothing that could get a
+  409, so its position saves, which go out at least every few seconds
+  while the slides move on, are answered with the version, and a new one
+  makes it reload the same way. A save names the file on screen, which is
+  saved wherever it now is. A file id holds until the playlist is built
+  again, so a delete or undo elsewhere does not cut off a video that is
+  playing.
+- **Gone files.** A file that is no longer there to delete (another program
+  deleted or moved it) leaves the playlist with nothing to undo, as in the
+  window.
 - **Undo.** The server remembers its 20 latest deletes. Undo names one of
   them, so a client cannot restore anything else from the trash. The page
   keeps them too, and after an undo offers the one before. An undo that
@@ -228,10 +236,17 @@ so positions mean the same file in both.
   the time `ops::delete` noted before the delete. Such a copy into the home
   trash stays there, without its record, when the file then cannot be
   removed, so `ops::delete` first checks that the file's folder lets it go
-  (write and search rights, and the sticky bit), and removes whatever a
-  failed delete still left in the home trash. A failure is told by its
-  reason alone, after the file's name, never the trash crate's own text,
-  which repeats the paths; the log has it all.
+  (write and search rights, and the sticky bit). A failed rename leaves the
+  empty file that claimed the name, in the disk's own trash (`.Trash-$uid`
+  at the top of its mount, tried first) or the home one, so `ops::delete`
+  removes whatever a failed delete still left in either. The disk's trash
+  is looked for in each folder above the file's real path, rather than on
+  every mount, which may be asleep. On Windows a restore first makes the
+  file's folder again if it was removed, as Explorer's Restore and the
+  trash crate on Linux do. A failure is told by its reason alone, after the
+  file's name, never the trash crate's own text, which repeats the paths
+  (on Windows it puts the file's path before the system's reason); the log
+  has it all, once.
 - **Rescans.** A folder opened again after five minutes, or a list file
   that changed, is read again in the background; the old playlist serves
   until the new one is swapped in. A rescan that finds the same files in
@@ -334,11 +349,12 @@ common change has one place to start:
 - restoring from a trash on another filesystem or mount, with the file's
   own time, and a failed restore leaving nothing behind; a delete the
   file's folder refuses (or its sticky bit) never reaching the trash, what
-  a failed delete left in the trash removed, and trash errors said plainly
-  (`app/ops.rs`);
+  a failed delete left in the home trash or the disk's own removed, and
+  trash errors said plainly, without Windows' item paths (`app/ops.rs`);
 - the server's range parsing, tokens and ids, deletes and undos across
-  rescans, failed undos kept for another try, which rescans are swapped
-  in, and a big conversion waiting for its turn without a place.
+  rescans, a delete of a file already gone, position saves keeping the
+  file on screen, failed undos kept for another try, which rescans are
+  swapped in, and a big conversion waiting for its turn without a place.
 
 The window and the web page are checked by driving the real program. See
 BENCHMARKS.md for the scripted runs, which double as end-to-end tests.
