@@ -403,7 +403,14 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
             None => {}
             Some(Skip::Hidden) => continue,
             Some(Skip::OnlineOnly) => {
-                online_only += 1;
+                // Counted only where ticking "Include online-only files"
+                // would show more: a picture or video, or a subfolder the
+                // session reads.  Other subfolders are left out either way.
+                match (ft.is_dir(), opts.recursive) {
+                    (true, true) => online_only += 1,
+                    (true, false) => left_out += 1,
+                    (false, _) => online_only += u32::from(Format::from_name(name).is_some()),
+                }
                 continue;
             }
             Some(Skip::Unreadable) => {
@@ -694,6 +701,44 @@ mod tests {
             assert_listed_once(&dir.path().join("r7"), include_hidden, &["s.jpg", "t.jpg", "x.jpg"]);
             assert_listed_once(&dir.path().join("r8"), include_hidden, &["s.jpg", "t.jpg", "x.jpg"]);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_files_do_not_hide_that_subfolders_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        make(dir.path(), &["s1/x.jpg"], &[("a.jpg", "gone.jpg"), ("b.jpg", "gone.jpg")]);
+        let c = run(dir.path(), Sort::Name, false);
+        assert_eq!(c.count(0xff), 0);
+        let why = c.stats.why_empty().unwrap();
+        assert_eq!(why, "Subfolders are left out: see Include subfolders in the menu\n2 files unreadable");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn online_only_counts_what_including_it_would_show() {
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+        use windows::core::PCWSTR;
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["a.jpg", "b.mp4", "notes.txt", "pics/x.jpg"] {
+            fs::create_dir_all(dir.path().join(f).parent().unwrap()).unwrap();
+            fs::write(dir.path().join(f), b"").unwrap();
+        }
+        for p in ["a.jpg", "b.mp4", "notes.txt", "pics"] {
+            let p = dir.path().join(p);
+            let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+            let set = unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_OFFLINE) };
+            if set.is_err() || fs::symlink_metadata(&p).unwrap().file_attributes() & FILE_ATTRIBUTE_OFFLINE.0 == 0 {
+                return; // a file system that does not keep the attribute
+            }
+        }
+        // Not notes.txt, which would not show either way; nor the folder
+        // without subfolders, which is left out either way.
+        let st = run(dir.path(), Sort::Name, true).stats;
+        assert_eq!((st.online_only, st.folders_left_out), (3, 0));
+        let st = run(dir.path(), Sort::Name, false).stats;
+        assert_eq!((st.online_only, st.folders_left_out), (2, 1));
     }
 
     #[test]

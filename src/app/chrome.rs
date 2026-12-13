@@ -181,7 +181,11 @@ impl Viewer {
         };
         let p = ui.painter();
         p.text(rect.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, title, FontId::proportional(20.0), Color32::from_gray(220));
-        p.text(rect.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, detail, FontId::proportional(14.0), Color32::from_gray(140));
+        // The detail may say several things, one a line, each centred.
+        let mut at = rect.center() + vec2(0.0, 16.0);
+        for line in detail.lines() {
+            at.y += p.text(at, Align2::CENTER_CENTER, line, FontId::proportional(14.0), Color32::from_gray(140)).height();
+        }
     }
 
     fn top_bar(&mut self, ctx: &egui::Context, rect: Rect, alpha: f32, out: &mut Vec<Cmd>, win: WinState) {
