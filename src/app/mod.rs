@@ -82,9 +82,9 @@ pub enum Launch {
     Picker,
     /// The start screen, saying why what was asked cannot open.
     Error(String),
-    /// A slideshow, already scanning and decoding, and a note to show over
-    /// it.
-    Show(Session, Option<String>),
+    /// A slideshow, already scanning and decoding, the file it starts at
+    /// (see `source::start`) and a note to show over it.
+    Show(Session, Option<source::StartFile>, Option<String>),
 }
 
 /// Options from the command line.
@@ -360,7 +360,7 @@ impl App {
         match launch {
             Launch::Picker => {}
             Launch::Error(e) => self.picker.error = Some(e),
-            Launch::Show(session, note) => self.show_noted(session, note),
+            Launch::Show(session, start, note) => self.show_noted(session, start, note),
         }
     }
 
@@ -379,10 +379,11 @@ impl App {
         self.state.settings.screen.unwrap_or((1920, 1080))
     }
 
-    fn show(&mut self, session: Session) {
+    /// Play `session`, from `start` (its file, known to be there) if given.
+    fn show(&mut self, session: Session, start: Option<source::StartFile>) {
         self.leave_viewer();
         let bound = self.bound();
-        let mut v = Viewer::new(session.clone(), &self.state.settings, self.wake.clone(), bound);
+        let mut v = Viewer::new(session.clone(), start, &self.state.settings, self.wake.clone(), bound);
         v.undo = std::mem::take(&mut self.undo);
         self.state.upsert(session.clone());
         self.saver.save(move |st| st.upsert(session));
@@ -392,8 +393,8 @@ impl App {
         self.redraw();
     }
 
-    fn show_noted(&mut self, session: Session, note: Option<String>) {
-        self.show(session);
+    fn show_noted(&mut self, session: Session, start: Option<source::StartFile>, note: Option<String>) {
+        self.show(session, start);
         if let Some(note) = note
             && let Screen::Viewer(v) = &mut self.screen
         {
@@ -420,11 +421,7 @@ impl App {
     /// screen's settings say.
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
         match first_playable(&paths) {
-            Ok((t, note)) => {
-                self.reload_recents();
-                let s = source::open_session(&t, &self.state, None);
-                self.show_noted(s, note);
-            }
+            Ok((t, note)) => self.open(&t, note),
             Err(e) => {
                 if let Screen::Viewer(v) = &mut self.screen {
                     v.toast(e);
@@ -434,6 +431,14 @@ impl App {
                 self.redraw();
             }
         }
+    }
+
+    /// Play `t`, a folder or file the user opened, with `note` over it.
+    fn open(&mut self, t: &source::Target, note: Option<String>) {
+        self.reload_recents();
+        let s = source::open_session(t, &self.state, None);
+        let start = source::start_opened(t, &s);
+        self.show_noted(s, start, note);
     }
 
     /// Save the slideshow's position and free its textures.
@@ -490,15 +495,16 @@ impl App {
         let Some(row) = self.state.recents.get(i).cloned() else { return };
         self.reload_recents();
         let mut s = self.state.find(&row.source, row.sort).cloned().unwrap_or(row);
-        if let Some(why) = source::unavailable(&s.source) {
-            self.picker.error = Some(why);
-            self.redraw();
-            return;
-        }
         if restart {
             s.restart();
         }
-        self.show(s);
+        match source::check(&s) {
+            Ok(start) => self.show(s, start),
+            Err(why) => {
+                self.picker.error = Some(why);
+                self.redraw();
+            }
+        }
     }
 
     /// Play the slideshow on screen in another order, from the picture on
@@ -527,8 +533,11 @@ impl App {
     /// Play the slideshow on screen as `s` instead: a new collection, but the
     /// slide on screen stays as it is (see `Viewer::adopt`).
     fn replay(&mut self, s: Session) {
+        // The slide on screen was there a moment ago.
+        let shown = self.viewer().and_then(|v| v.current().map(|id| v.src.coll.path(id)));
+        let start = if shown.is_some() && shown == s.last_path { source::start_seen(&s) } else { source::start(&s) };
         let carry = self.viewer().map(Viewer::carry);
-        self.show(s);
+        self.show(s, start);
         if let (Some(c), Screen::Viewer(v)) = (carry, &mut self.screen) {
             v.adopt(c);
         }

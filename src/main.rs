@@ -129,7 +129,8 @@ fn run(started: Instant) {
             Ok((target, note)) => {
                 let mut s = source::open_session(&target, &state, cli.sort);
                 apply_cli(&cli, &mut s);
-                Launch::Show(s, note)
+                let start = source::start_opened(&target, &s);
+                Launch::Show(s, start, note)
             }
             // A script learns from the exit code; "Open with" or a stale
             // shortcut gets the start screen saying why.
@@ -150,7 +151,8 @@ fn run(started: Instant) {
                     _ => last.clone(),
                 };
                 apply_cli(&cli, &mut s);
-                Launch::Show(s, None)
+                let start = source::start(&s);
+                Launch::Show(s, start, None)
             }
             None => Launch::Picker,
         }

@@ -58,17 +58,22 @@ seconds (a stalled network share).
 The scanner reads folders in the session's own walk order. For Name order,
 the first slide is known once the folders on the way down to it have been
 read. For the other orders, the saved position (the file path) is registered
-up front and shown at once. Scanning never opens files, because opening is
-what is slow under antivirus and what downloads cloud placeholders. The file
-type comes from the extension, and the decoder checks the contents. The
-one exception is the media filter: whether a GIF, WebP or PNG animates is in
-its headers, so while a filter shows images or animations but not both,
-`collection/probe.rs` reads them on a thread of its own and refiles what the
-extension guessed wrong (the web view, which needs the whole playlist at
-once, reads them eight at a time). For the same reason camcorder `.mod`
-and `.ts` files are left out: Go modules, tracker music and TypeScript
-share those names, and only opening a file tells them apart (a cold scan
-of 48,000 TypeScript files took 70 ms, and 1 s when it looked inside each).
+up front and shown at once. Whether it and its folder are still there is
+asked on a thread of their own, for 1.5 s at most, so a sleeping or
+unplugged drive does not freeze the window: without an answer, a slideshow
+resumes at its saved place in the order instead, and a file just opened, or
+the slide on screen when the order changes, shows all the same. Scanning
+never opens files, because opening is what is slow under antivirus and what
+downloads cloud placeholders. The file type comes from the extension, and
+the decoder checks the contents. The one exception is the media filter:
+whether a GIF, WebP or PNG animates is in its headers, so while a filter
+shows images or animations but not both, `collection/probe.rs` reads them on
+a thread of its own and refiles what the extension guessed wrong (the web
+view, which needs the whole playlist at once, reads them eight at a time).
+For the same reason camcorder `.mod` and `.ts` files are left out: Go
+modules, tracker music and TypeScript share those names, and only opening a
+file tells them apart (a cold scan of 48,000 TypeScript files took 70 ms,
+and 1 s when it looked inside each).
 
 A new order or subfolder setting builds the slideshow again, starting at the
 current file as at a saved position. The slide on screen is carried across
@@ -361,8 +366,9 @@ common change has one place to start:
   only when both clicks are on it (`app/picker.rs`);
 - the store's edits, backup copy and legacy import, checkpoint merges and
   settings changes, and session summaries;
-- opening, reordering and the start screen's defaults, and on Windows
-  following a shortcut (`app/source.rs`);
+- opening, reordering and the start screen's defaults, the start file and
+  folder checked within a time limit, and on Windows following a shortcut
+  (`app/source.rs`);
 - several paths on the command line, of which the first that plays opens,
   and `--last` and `--serve` refusing them (`main.rs`), and why libmpv did
   not load (`media/mpv.rs`);

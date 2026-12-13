@@ -651,7 +651,7 @@ fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
     let stamp = modified(&s.source).ok_or_else(|| {
         api(404, format!("{} cannot be found: it was moved or deleted, or its drive is not connected", s.source.display()))
     })?;
-    let mut src = crate::app::source::open(s, settings, Arc::new(|| {}));
+    let mut src = crate::app::source::open(s, crate::app::source::start_file(s), settings, Arc::new(|| {}));
     let coll = &mut src.coll;
     src.inbox.drain_to_end(|m| coll.apply(m));
     // A filter needs GIF, WebP and PNG files filed by what they are.

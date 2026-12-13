@@ -205,8 +205,10 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn new(mut session: Session, settings: &Settings, wake: Wake, bound: (u32, u32)) -> Viewer {
-        let src = source::open(&session, settings, wake.clone());
+    /// Play `session`, showing `start` (its file, known to be there) at
+    /// once.
+    pub fn new(mut session: Session, start: Option<source::StartFile>, settings: &Settings, wake: Wake, bound: (u32, u32)) -> Viewer {
+        let src = source::open(&session, start, settings, wake.clone());
         let resume_rank = if src.start.is_none() && session.last_path.is_some() { session.last_index } else { None };
         let mask = session.mask();
         session.filter = mask;
@@ -303,10 +305,11 @@ impl Viewer {
             _ => None,
         };
         // A file's number in this slideshow, which joins it when the scan
-        // finds it there (if it does).
+        // finds it there (if it does), with its time.  Until then it is
+        // no slide of this one, so its place in the order does not matter.
         let renumber = |coll: &mut crate::collection::Collection, path: &Path| match &start {
             Some((id, p)) if p == path => Some(*id),
-            _ => coll.preregister(path),
+            _ => coll.preregister(path, 0),
         };
         // The slide held on screen, unless the slideshow starts elsewhere.
         let (held, gone) = match c.held {
@@ -1276,7 +1279,8 @@ pub mod tests {
     pub fn viewer(dir: &Path, sort: Sort, at: &str) -> Viewer {
         let mut s = Session::new(dir.to_path_buf(), SourceKind::Folder, sort, 5.0, false);
         s.last_path = Some(dir.join(at));
-        Viewer::new(s, &Settings::default(), Arc::new(|| {}), (64, 64))
+        let start = source::start_file(&s);
+        Viewer::new(s, start, &Settings::default(), Arc::new(|| {}), (64, 64))
     }
 
     /// Run the viewer's turns until its slide is on screen.
@@ -1358,7 +1362,8 @@ pub mod tests {
         let open = |sort, recursive, at: &str| {
             let mut s = Session::new(dir.path().to_path_buf(), SourceKind::Folder, sort, 5.0, recursive);
             s.last_path = Some(dir.path().join(at));
-            Viewer::new(s, &Settings::default(), Arc::new(|| {}), (64, 64))
+            let start = source::start_file(&s);
+            Viewer::new(s, start, &Settings::default(), Arc::new(|| {}), (64, 64))
         };
         let mut v = open(Sort::Name, true, "sub/d.png");
         shown(&mut v);
@@ -1527,7 +1532,8 @@ pub mod tests {
         let open = |recursive, at: &str| {
             let mut s = Session::new(dir.path().to_path_buf(), SourceKind::Folder, Sort::Name, 5.0, recursive);
             s.last_path = Some(dir.path().join(at));
-            Viewer::new(s, &Settings::default(), Arc::new(|| {}), (64, 64))
+            let start = source::start_file(&s);
+            Viewer::new(s, start, &Settings::default(), Arc::new(|| {}), (64, 64))
         };
         let mut v = open(false, "0.webp");
         let anim = shown(&mut v);

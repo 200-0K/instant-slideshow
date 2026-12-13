@@ -448,12 +448,14 @@ impl Collection {
 
     /// Make a file known before the source finds it, so it can be shown at
     /// once (the file a session resumes at, or the one the user opened).
-    /// It joins the order when the scan reaches it, keeping this id.
-    pub fn preregister(&mut self, path: &Path) -> Option<u32> {
+    /// It joins the order when the scan reaches it, keeping this id; until
+    /// then Date order places it by `mtime`, which the caller read (0 if it
+    /// does not matter, or is not known).  Nothing here asks the drive: the
+    /// window's thread calls this.
+    pub fn preregister(&mut self, path: &Path, mtime: i64) -> Option<u32> {
         let name = path.file_name()?.to_str()?;
         let dir_path = path.parent()?.to_str()?;
         let format = Format::from_name(name)?;
-        let mtime = if self.st.sort == Sort::Date { modified_ns(std::fs::metadata(path)) } else { 0 };
         let dir = self.alloc_dir();
         self.set_dir(dir, dir_path.into(), Box::new([]));
         let id = self.push_item(dir, dir_path, name, format, UNSEEN, mtime)?;
@@ -590,6 +592,9 @@ impl Collection {
                     let it = &mut self.st.items[id as usize];
                     it.seq = seq;
                     it.dir = dir;
+                    if mtime != 0 {
+                        it.mtime = mtime;
+                    }
                     id
                 }
                 None => match self.push_item(dir, dir_path, name, format, seq, mtime) {
@@ -1049,7 +1054,7 @@ mod tests {
     #[test]
     fn preregistered_item_keeps_its_id_when_found() {
         let (mut c, root) = Collection::for_folder("/r", Sort::Name, 1);
-        let id = c.preregister(Path::new("/r/b.jpg")).unwrap();
+        let id = c.preregister(Path::new("/r/b.jpg"), 0).unwrap();
         assert!(!c.is_indexed(id));
         // Before discovery its neighbours are found by key.
         c.apply(batch(root, "/r", &[], &["a.jpg", "b.jpg", "c.jpg"], vec![]));
@@ -1074,11 +1079,24 @@ mod tests {
         // The file a session resumes at is registered before the list is
         // read; it must still land in its name position.
         let mut c = Collection::for_list(Sort::Name, 0);
-        let early = c.preregister(Path::new("/p/c.jpg")).unwrap();
+        let early = c.preregister(Path::new("/p/c.jpg"), 0).unwrap();
         c.apply(lines(&["/p/a.jpg", "/p/b.jpg", "/p/c.jpg"]));
         c.apply(Msg::Done);
         assert_eq!(names(&c), ["a.jpg", "b.jpg", "c.jpg"]);
         assert_eq!(c.rank(early, 0xff), Some(2));
+    }
+
+    #[test]
+    fn resumed_list_entry_takes_its_time_from_the_list_reader() {
+        // Registered before its time was known, as when the drive was slow
+        // to say: the reader's time places it, newest first.
+        let mut c = Collection::for_list(Sort::Date, 0);
+        let early = c.preregister(Path::new("/p/c.jpg"), 0).unwrap();
+        let dated = [("/p/a.jpg", 3), ("/p/b.jpg", 1), ("/p/c.jpg", 2)];
+        c.apply(Msg::Paths { first_seq: 0, paths: dated.iter().map(|&(p, t)| (p.to_owned(), t)).collect() });
+        c.apply(Msg::Done);
+        assert_eq!(names(&c), ["a.jpg", "c.jpg", "b.jpg"]);
+        assert_eq!(c.rank(early, 0xff), Some(1));
     }
 
     #[test]
