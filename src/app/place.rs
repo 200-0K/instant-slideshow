@@ -13,6 +13,9 @@ use crate::store::WindowPlace;
 /// A monitor's rectangle and scale factor.
 pub type Monitor = (PhysicalPosition<i32>, PhysicalSize<u32>, f64);
 
+/// The window is never smaller than this.
+pub const MIN_SIZE: PhysicalSize<u32> = PhysicalSize::new(360, 240);
+
 /// A window with no saved place opens this big (in points), but no bigger
 /// than this share of its monitor, so it clears the taskbar.
 const FIRST_SIZE: (f64, f64) = (1280.0, 800.0);
@@ -59,6 +62,24 @@ fn centred((at, size, scale): Monitor) -> WindowPlace {
         height,
         fullscreen: false,
         maximized: false,
+    }
+}
+
+/// The size the window opens at in `p`.
+pub fn size(p: &WindowPlace) -> PhysicalSize<u32> {
+    PhysicalSize::new(p.width.max(MIN_SIZE.width), p.height.max(MIN_SIZE.height))
+}
+
+/// Put a new window back at its saved size and place, before it goes
+/// fullscreen or maximised, so leaving those returns there.  Windows makes
+/// it on the main monitor and only then moves it to the saved place,
+/// keeping its size in points: on a monitor of another scale it would open
+/// larger or smaller at every start.
+#[cfg(windows)]
+pub fn reapply(window: &Window, p: &WindowPlace) {
+    if window.inner_size() != size(p) {
+        let _ = window.request_inner_size(size(p));
+        window.set_outer_position(PhysicalPosition::new(p.x, p.y));
     }
 }
 

@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, Touch, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -610,11 +610,9 @@ impl App {
             .with_window_icon(window_icon())
             .with_decorations(false)
             .with_visible(false)
-            .with_min_inner_size(PhysicalSize::new(360, 240));
+            .with_min_inner_size(place::MIN_SIZE);
         attrs = match place {
-            Some(p) => {
-                attrs.with_inner_size(PhysicalSize::new(p.width.max(360), p.height.max(240))).with_position(PhysicalPosition::new(p.x, p.y))
-            }
+            Some(p) => attrs.with_inner_size(place::size(&p)).with_position(PhysicalPosition::new(p.x, p.y)),
             None => attrs.with_inner_size(LogicalSize::new(1280.0, 800.0)),
         };
         #[cfg(windows)]
@@ -632,6 +630,10 @@ impl App {
         };
         gfx.egui.set_visuals(egui::Visuals::dark());
         gfx.window.set_ime_allowed(false);
+        #[cfg(windows)]
+        if let Some(p) = &place {
+            place::reapply(&gfx.window, p);
+        }
         let (fullscreen, maximized) = place.map_or((false, false), |p| (p.fullscreen, p.maximized));
         if fullscreen {
             gfx.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
