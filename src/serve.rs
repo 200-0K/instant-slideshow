@@ -998,7 +998,7 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // cannot land on whatever file the position names by now.
     let sl = with_playlist(shared, &s, &settings, false, |p| p.take(i, args.str("v").unwrap_or("")))?;
     // Trashed outside the playlist's lock: the Recycle Bin can be slow.
-    let trashed = trash::delete(&sl.path);
+    let trashed = ops::delete(&sl.path);
     let finished = with_playlist(shared, &s, &settings, false, |p| Ok((p.finish_delete(&sl, trashed.is_ok()), p.total(), p.version())));
     trashed.map_err(|e| api(500, format!("could not delete {}: {e}", sl.path.display())))?;
     log::info!("moved to the trash: {}", sl.path.display());

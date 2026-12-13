@@ -5,8 +5,11 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
+use std::time::SystemTime;
 
+use super::viewer::MAX_UNDO;
 use crate::collection::path_key;
 use crate::media::format::Format;
 use crate::media::loader::Wake;
@@ -100,7 +103,7 @@ pub const CAN_RESTORE: bool = cfg!(any(target_os = "windows", all(unix, not(targ
 
 fn handle(req: Request, clipboard: &mut Option<arboard::Clipboard>) -> Reply {
     match req {
-        Request::Delete { id, path } => match trash::delete(&path) {
+        Request::Delete { id, path } => match delete(&path) {
             Ok(()) => Reply::Deleted { path },
             Err(e) => match refusal(&e) {
                 Some(why) => Reply::Refused { id, path, why },
@@ -162,39 +165,93 @@ impl std::fmt::Display for RestoreError {
 /// What a restore says when another file already has the name.
 const TAKEN: &str = "a file with that name is already there";
 
+/// When the files this process moved to the trash were last modified,
+/// newest last, for `restore` to give back: Linux's trash keeps the time
+/// when it moves a file, but not when it copies one to another filesystem.
+/// One list for every slideshow's ops thread, as deletes stay undoable in
+/// the next slideshow.
+static MODIFIED: Mutex<Vec<(PathBuf, SystemTime)>> = Mutex::new(Vec::new());
+
+/// Move a file to the trash, noting its time for `restore`.
+pub(crate) fn delete(path: &Path) -> Result<(), trash::Error> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    trash::delete(path)?;
+    if let Some(t) = modified {
+        keep_modified(path, t);
+    }
+    Ok(())
+}
+
+/// Note `t` as `path`'s time before its latest delete, for as many deletes
+/// as the window can undo.
+fn keep_modified(path: &Path, t: SystemTime) {
+    let mut kept = MODIFIED.lock().unwrap_or_else(PoisonError::into_inner);
+    kept.push((path.to_path_buf(), t));
+    let over = kept.len().saturating_sub(MAX_UNDO);
+    kept.drain(..over);
+}
+
+/// `path`'s time before its latest delete, if noted, which is then
+/// forgotten.
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "android"))))]
+fn take_modified(path: &Path) -> Option<SystemTime> {
+    let mut kept = MODIFIED.lock().unwrap_or_else(PoisonError::into_inner);
+    let at = kept.iter().rposition(|(p, _)| p == path)?;
+    Some(kept.remove(at).1)
+}
+
+/// Bring back the latest delete of `path`, with the time it had before.
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "android"))))]
 pub(crate) fn restore(path: &Path) -> Result<(), RestoreError> {
-    let items = trash::os_limited::list().map_err(failure)?;
+    let modified = take_modified(path);
+    let restored = latest(path).and_then(|item| put_back(item, modified));
+    if let Err(e) = &restored {
+        // Still in the trash: the next try gives the time back too.
+        if let Some(t) = modified.filter(|_| e.retry) {
+            keep_modified(path, t);
+        }
+    }
+    restored
+}
+
+/// The trash's item for the most recent deletion of `path`, the one to
+/// bring back.
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "android"))))]
+fn latest(path: &Path) -> Result<trash::TrashItem, RestoreError> {
     let keys = trash_keys(path);
-    // The most recent deletion of that path is the one to bring back.
-    let item = items
+    let items = trash::os_limited::list().map_err(failure)?;
+    items
         .into_iter()
         .filter(|i| keys.contains(&path_key(&i.original_path().to_string_lossy())))
         .max_by_key(|i| i.time_deleted)
-        .ok_or_else(RestoreError::gone)?;
-    put_back(item)
+        .ok_or_else(RestoreError::gone)
 }
 
-/// The Recycle Bin moves the file back itself.
+/// The Recycle Bin moves the file back itself, time and all.
 #[cfg(target_os = "windows")]
-fn put_back(item: trash::TrashItem) -> Result<(), RestoreError> {
+fn put_back(item: trash::TrashItem, _: Option<SystemTime>) -> Result<(), RestoreError> {
     trash::os_limited::restore_all([item]).map_err(failure)
 }
 
 /// The trash crate moves a file back by renaming it, which cannot cross
 /// filesystems or mount points, yet a volume without a trash of its own (a
 /// disk or NAS mounted where the user cannot write) has its files copied
-/// to the home trash.  Those are copied back.  A failed restore leaves
-/// nothing under the file's name, so it can be tried again.
+/// to the home trash.  Those are copied back, with `modified`, their time
+/// before the delete.  A failed restore leaves nothing under the file's
+/// name, so it can be tried again.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-fn put_back(item: trash::TrashItem) -> Result<(), RestoreError> {
-    put_back_by(item, |item| trash::os_limited::restore_all([item]))
+fn put_back(item: trash::TrashItem, modified: Option<SystemTime>) -> Result<(), RestoreError> {
+    put_back_by(item, modified, |item| trash::os_limited::restore_all([item]))
 }
 
 /// `put_back`, moving the file with `restore_all`: the trash crate's, or in
 /// tests one that fails as it can.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-fn put_back_by(item: trash::TrashItem, restore_all: impl FnOnce(trash::TrashItem) -> Result<(), trash::Error>) -> Result<(), RestoreError> {
+fn put_back_by(
+    item: trash::TrashItem,
+    modified: Option<SystemTime>,
+    restore_all: impl FnOnce(trash::TrashItem) -> Result<(), trash::Error>,
+) -> Result<(), RestoreError> {
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
     // The trash keeps the file in `files`, beside `info` with its record,
@@ -211,7 +268,7 @@ fn put_back_by(item: trash::TrashItem, restore_all: impl FnOnce(trash::TrashItem
     std::fs::create_dir_all(&item.original_parent).map_err(|e| io_failure(&item.original_parent, e))?;
     let folder = std::fs::metadata(&item.original_parent).map_err(|e| io_failure(&item.original_parent, e))?;
     if meta.is_file() && meta.dev() != folder.dev() {
-        return copy_back(&trashed, &to, &info);
+        return copy_back(&trashed, &to, &info, modified);
     }
     // `restore_all` claims the name with an empty file before it renames
     // the trashed file over it, and leaves that file if the rename fails.
@@ -227,7 +284,7 @@ fn put_back_by(item: trash::TrashItem, restore_all: impl FnOnce(trash::TrashItem
     // device number, yet a rename cannot cross from one to the other.
     let crossed = matches!(&e, trash::Error::FileSystem { source, .. } if source.kind() == ErrorKind::CrossesDevices);
     if cleared && crossed && meta.is_file() {
-        return copy_back(&trashed, &to, &info);
+        return copy_back(&trashed, &to, &info, modified);
     }
     Err(failure(e))
 }
@@ -236,18 +293,19 @@ fn put_back_by(item: trash::TrashItem, restore_all: impl FnOnce(trash::TrashItem
 /// and its record out of the trash, as a move would.  A copy cut short is
 /// removed.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-fn copy_back(from: &Path, to: &Path, info: &Path) -> Result<(), RestoreError> {
+fn copy_back(from: &Path, to: &Path, info: &Path, modified: Option<SystemTime>) -> Result<(), RestoreError> {
     let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(to).map_err(|e| match e.kind() {
         std::io::ErrorKind::AlreadyExists => RestoreError::failed(TAKEN),
         _ => io_failure(to, e),
     })?;
     let copied = std::fs::File::open(from).and_then(|mut file| {
         std::io::copy(&mut file, &mut out)?;
-        // Its mode and time as the trash kept them, where this filesystem
-        // can keep them.
+        // Its mode as the trash kept it, and its time from before the
+        // delete (the trash's copy has the time it was made), where this
+        // filesystem can keep them.
         let meta = file.metadata()?;
         let _ = out.set_permissions(meta.permissions());
-        let _ = meta.modified().and_then(|t| out.set_modified(t));
+        let _ = modified.map_or_else(|| meta.modified(), Ok).and_then(|t| out.set_modified(t));
         // On disk before the trash's copy goes.
         out.sync_all()
     });
@@ -389,26 +447,43 @@ mod tests {
     }
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    fn modified(path: &Path) -> SystemTime {
+        std::fs::metadata(path).and_then(|m| m.modified()).unwrap()
+    }
+
+    /// 2020-05-01, long before the trash's copy was made.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    const BEFORE: u64 = 1_588_334_400;
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     #[test]
     fn a_file_trashed_across_filesystems_is_copied_back() {
         let Some((trash, photos)) = trash_elsewhere() else { return };
         let (trash, photos) = (trash.path(), photos.path());
+        // The trash's copy has the time it was made; the file's own, noted
+        // at the delete, is the one it gets back.
         std::fs::write(trash.join("files/a.jpg"), b"picture").unwrap();
-        assert!(put_back(trashed(trash, photos, "a.jpg")).is_ok());
+        assert!(put_back(trashed(trash, photos, "a.jpg"), Some(at(BEFORE))).is_ok());
         assert_eq!(std::fs::read(photos.join("a.jpg")).unwrap(), b"picture");
+        assert_eq!(modified(&photos.join("a.jpg")), at(BEFORE));
         assert!(!trash.join("files/a.jpg").exists());
         assert!(!trash.join("info/a.jpg.trashinfo").exists());
 
         // Another file has the name: it stays, and so does the trash's copy.
         std::fs::write(trash.join("files/b.jpg"), b"picture").unwrap();
         std::fs::write(photos.join("b.jpg"), b"other").unwrap();
-        let e = put_back(trashed(trash, photos, "b.jpg")).err().unwrap();
+        let e = put_back(trashed(trash, photos, "b.jpg"), None).err().unwrap();
         assert_eq!((e.message.as_str(), e.retry), (TAKEN, true));
         assert_eq!(std::fs::read(photos.join("b.jpg")).unwrap(), b"other");
         assert!(trash.join("files/b.jpg").exists());
 
         // Emptied from the trash meanwhile: no use trying again.
-        assert!(!put_back(trashed(trash, photos, "c.jpg")).err().unwrap().retry);
+        assert!(!put_back(trashed(trash, photos, "c.jpg"), None).err().unwrap().retry);
     }
 
     /// Two mounts of one filesystem (a bind mount) have the same device
@@ -428,8 +503,9 @@ mod tests {
         };
         std::fs::write(trash.join("files/a.jpg"), b"picture").unwrap();
         let crossed = fail(std::io::ErrorKind::CrossesDevices);
-        assert!(put_back_by(trashed(trash, photos, "a.jpg"), crossed).is_ok());
+        assert!(put_back_by(trashed(trash, photos, "a.jpg"), Some(at(BEFORE)), crossed).is_ok());
         assert_eq!(std::fs::read(photos.join("a.jpg")).unwrap(), b"picture");
+        assert_eq!(modified(&photos.join("a.jpg")), at(BEFORE));
         assert!(!trash.join("files/a.jpg").exists());
         assert!(!trash.join("info/a.jpg.trashinfo").exists());
 
@@ -437,7 +513,7 @@ mod tests {
         // the file stays in the trash.
         std::fs::write(trash.join("files/b.jpg"), b"picture").unwrap();
         let denied = fail(std::io::ErrorKind::PermissionDenied);
-        let e = put_back_by(trashed(trash, photos, "b.jpg"), denied).err().unwrap();
+        let e = put_back_by(trashed(trash, photos, "b.jpg"), None, denied).err().unwrap();
         assert!(e.retry);
         assert!(photos.join("b.jpg").symlink_metadata().is_err());
         assert!(trash.join("files/b.jpg").exists());
@@ -450,14 +526,33 @@ mod tests {
         let (trash, photos) = (trash.path(), photos.path());
         // A copy cut short (a folder cannot be read as a file).
         std::fs::create_dir(trash.join("files/a.jpg")).unwrap();
-        let e = copy_back(&trash.join("files/a.jpg"), &photos.join("a.jpg"), &trash.join("info/a.jpg.trashinfo")).err().unwrap();
+        let e = copy_back(&trash.join("files/a.jpg"), &photos.join("a.jpg"), &trash.join("info/a.jpg.trashinfo"), None).err().unwrap();
         assert!(e.retry);
         assert!(!photos.join("a.jpg").exists());
         // A rename across filesystems, which the trash crate tries for
         // anything but a file: its empty stand-in goes.
         std::os::unix::fs::symlink("/nowhere", trash.join("files/b.jpg")).unwrap();
-        assert!(put_back(trashed(trash, photos, "b.jpg")).err().unwrap().retry);
+        assert!(put_back(trashed(trash, photos, "b.jpg"), None).err().unwrap().retry);
         assert!(photos.join("b.jpg").symlink_metadata().is_err());
         assert!(trash.join("files/b.jpg").symlink_metadata().is_ok());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn a_time_noted_at_a_delete_is_given_back_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.jpg"), dir.path().join("b.jpg"));
+        keep_modified(&a, at(1));
+        keep_modified(&b, at(2));
+        keep_modified(&a, at(3));
+        // The latest delete of a path first.
+        assert_eq!(take_modified(&a), Some(at(3)));
+        assert_eq!(take_modified(&a), Some(at(1)));
+        assert_eq!(take_modified(&a), None);
+        // Kept for as many deletes as can be undone.
+        for i in 0..MAX_UNDO {
+            keep_modified(&dir.path().join(i.to_string()), at(4));
+        }
+        assert_eq!(take_modified(&b), None);
     }
 }
