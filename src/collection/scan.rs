@@ -360,7 +360,7 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
     let mut files: Vec<FileEntry> = Vec::new();
     let mut subdirs: Vec<String> = Vec::new();
     let mut sent = 0u32;
-    let (mut online_only, mut skipped) = (0u32, 0u32);
+    let (mut online_only, mut skipped, mut left_out) = (0u32, 0u32, 0u32);
     for entry in rd {
         if sh.cancel.load(Ordering::Relaxed) {
             return Vec::new();
@@ -409,6 +409,7 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
         }
         if ft.is_dir() {
             if !opts.recursive {
+                left_out += 1;
                 continue;
             }
             let read = match target {
@@ -436,8 +437,8 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
             sent += n;
         }
     }
-    if online_only + skipped > 0 {
-        sh.feed.send(Msg::Skipped { online_only, other: skipped });
+    if online_only + skipped + left_out > 0 {
+        sh.feed.send(Msg::Skipped { online_only, other: skipped, folders: left_out });
     }
     if opts.sort == Sort::Name {
         files.sort_by(|a, b| natural::compare(&a.name, &b.name));
@@ -640,5 +641,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn subfolders_left_out_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        assert_eq!(run(dir.path(), Sort::Name, false).stats.folders_left_out, 2, "sub10 and sub2; not .hidden");
+        assert_eq!(run(dir.path(), Sort::Name, true).stats.folders_left_out, 0);
     }
 }

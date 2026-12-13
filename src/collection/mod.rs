@@ -123,10 +123,12 @@ pub enum Msg {
     Unreadable(PathBuf),
     /// Files left out: online-only placeholders that opening would
     /// download, and others that cannot be shown (names that are not valid
-    /// Unicode, broken links, unreadable entries).
+    /// Unicode, broken links, unreadable entries).  `folders` counts the
+    /// subfolders not read because the session leaves subfolders out.
     Skipped {
         online_only: u32,
         other: u32,
+        folders: u32,
     },
     /// The source failed as a whole (list file missing, root unreadable).
     Failed(String),
@@ -140,6 +142,8 @@ pub struct Stats {
     pub online_only: u32,
     pub skipped: u32,
     pub non_media_lines: u32,
+    /// Subfolders not read, because the session leaves them out.
+    pub folders_left_out: u32,
     pub failure: Option<String>,
 }
 
@@ -176,7 +180,10 @@ impl Stats {
             return Some(format!("{} of the list: no pictures or videos", count(self.non_media_lines, "line", "lines")));
         }
         let notes = self.notes();
-        (!notes.is_empty()).then(|| notes.join(", "))
+        if !notes.is_empty() {
+            return Some(notes.join(", "));
+        }
+        (self.folders_left_out > 0).then(|| "Subfolders are left out: see Include subfolders in the menu".to_owned())
     }
 }
 
@@ -466,9 +473,10 @@ impl Collection {
             Msg::Dir(batch) => self.apply_dir(batch),
             Msg::Paths { first_seq, paths } => self.apply_paths(first_seq, paths),
             Msg::Unreadable(_) => self.stats.unreadable_dirs += 1,
-            Msg::Skipped { online_only, other } => {
+            Msg::Skipped { online_only, other, folders } => {
                 self.stats.online_only += online_only;
                 self.stats.skipped += other;
+                self.stats.folders_left_out += folders;
             }
             Msg::Failed(why) => {
                 self.stats.failure = Some(why);
@@ -1278,6 +1286,10 @@ mod tests {
     fn says_what_was_left_out() {
         let mut st = Stats::default();
         assert_eq!(st.why_empty(), None);
+        // Left-out subfolders explain an empty folder only when nothing
+        // else does.
+        st.folders_left_out = 3;
+        assert!(st.why_empty().unwrap().starts_with("Subfolders are left out"));
         st.unreadable_dirs = 2;
         st.skipped = 1204;
         assert_eq!(st.notes(), ["2 folders unreadable", "1,204 files unreadable"]);
