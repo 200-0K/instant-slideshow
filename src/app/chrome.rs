@@ -1,10 +1,13 @@
 //! Drawing the viewer: the slide itself, and the chrome that fades in over
 //! it while the mouse moves.
 
+use std::sync::Arc;
 use std::time::Instant;
 
+use egui::text::LayoutJob;
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Mesh, Order, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, Vec2, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, FontId, Galley, Id, Layout, Mesh, Order, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, Vec2,
+    pos2, vec2,
 };
 
 use crate::collection::Sort;
@@ -22,6 +25,8 @@ const SCRUBBER_HEIGHT: f32 = 64.0;
 const ACCENT: Color32 = Color32::from_rgb(90, 160, 255);
 /// A top bar narrower than this leaves the order and filter to the menu.
 const COMPACT_BAR: f32 = 640.0;
+/// Room kept between a message and the window's sides and foot.
+const MESSAGE_MARGIN: f32 = 12.0;
 
 /// Window state the chrome reflects.
 #[derive(Clone, Copy, Default)]
@@ -180,11 +185,8 @@ impl Viewer {
             None => ("Looking for pictures…".to_owned(), self.session.source.display().to_string()),
         };
         let p = ui.painter();
-        p.text(rect.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, title, FontId::proportional(20.0), Color32::from_gray(220));
-        // The detail may say several things, one a line, each centred.
-        let mut at = rect.center() + vec2(0.0, 16.0);
-        for line in detail.lines() {
-            at.y += p.text(at, Align2::CENTER_CENTER, line, FontId::proportional(14.0), Color32::from_gray(140)).height();
+        for (at, galley) in message_layout(p, rect, title, detail) {
+            p.galley(at, galley, Color32::PLACEHOLDER);
         }
     }
 
@@ -515,6 +517,30 @@ impl Viewer {
     }
 }
 
+/// A message's title and detail laid out in `rect`, and where each goes.
+/// Both wrap to the window, every row centred.  A one-line title sits just
+/// above the middle and a longer one grows upwards; the detail (which may
+/// say several things, one a line) starts just below and grows downwards,
+/// so neither ever covers the other.  What does not fit before the top bar
+/// or the foot of the window ends in "…".
+fn message_layout(p: &egui::Painter, rect: Rect, title: String, detail: String) -> [(Pos2, Arc<Galley>); 2] {
+    let width = (rect.width() - 2.0 * MESSAGE_MARGIN).max(48.0);
+    let block = |text: String, size: f32, grey: u8, room: f32| {
+        let font = FontId::proportional(size);
+        let rows = room / p.fonts_mut(|f| f.row_height(&font));
+        let mut job = LayoutJob::simple(text, font, Color32::from_gray(grey), width);
+        // The rows are centred on x = 0.
+        job.halign = Align::Center;
+        job.wrap.max_rows = (rows as usize).max(1);
+        p.layout_job(job)
+    };
+    let mid = rect.center();
+    let below = mid.y + 8.0;
+    let title = block(title, 20.0, 220, mid.y - rect.top() - BAR_HEIGHT);
+    let detail = block(detail, 14.0, 140, rect.bottom() - MESSAGE_MARGIN - below);
+    [(pos2(mid.x, mid.y - title.size().y), title), (pos2(mid.x, below), detail)]
+}
+
 /// A strip of controls over the slide, in a layer of its own and exactly
 /// at `rect`: egui takes the pointer there, and the slide everywhere else.
 /// egui would keep the area on screen, sized at first by a guess (600 by
@@ -702,7 +728,7 @@ pub fn zoom_pan(pan: Vec2, center: Pos2, anchor: Pos2, factor: f32) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::viewer::tests::{folder, shown, viewer};
+    use crate::app::viewer::tests::{folder, scanned, shown, viewer};
 
     /// Run `ui` for a few frames in a window of `size`, as the event loop
     /// does, with the pointer at `at`.
@@ -715,6 +741,65 @@ mod tests {
             };
             let _ = ctx.run_ui(input, &mut ui);
         }
+    }
+
+    /// The text `ui` draws in a window of `size` below the top bar, and
+    /// where.
+    fn texts(size: Vec2, mut ui: impl FnMut(&mut egui::Ui)) -> Vec<(Arc<Galley>, Rect)> {
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+        let _ = ctx.run_ui(input(), &mut ui);
+        let shapes = ctx.run_ui(input(), &mut ui).shapes;
+        let drawn = shapes.into_iter().filter_map(|c| match c.shape {
+            egui::Shape::Text(t) => Some((t.galley.clone(), t.visual_bounding_rect())),
+            _ => None,
+        });
+        drawn.filter(|(_, r)| r.top() >= BAR_HEIGHT).collect()
+    }
+
+    #[test]
+    fn why_a_folder_shows_nothing_is_wrapped_whole_under_the_title() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("s1")).unwrap();
+        image::GrayImage::new(8, 8).save(dir.path().join("s1/a.png")).unwrap();
+        // Without its subfolders, which hold the only picture.
+        let mut v = viewer(dir.path(), Sort::Name, "a.png");
+        scanned(&mut v);
+        v.src.coll.stats.online_only = 1;
+        v.src.coll.stats.skipped = 2;
+        let why = v.src.coll.stats.why_empty().unwrap();
+        assert_eq!(why.lines().count(), 3);
+        for size in [vec2(360.0, 240.0), vec2(1280.0, 800.0)] {
+            let drawn = texts(size, |ui| v.ui(ui, &mut Vec::new(), WinState::default()));
+            let all: String = drawn.iter().map(|(g, _)| g.text()).collect::<Vec<_>>().join("\n");
+            assert_eq!(all, format!("No images or videos found\n{why}"), "at {size:?}");
+            let window = Rect::from_min_size(Pos2::ZERO, size);
+            for (i, (g, r)) in drawn.iter().enumerate() {
+                assert!(window.contains_rect(*r) && !g.elided, "{:?} at {r:?} in {size:?}", g.text());
+                for (_, other) in &drawn[i + 1..] {
+                    assert!(r.bottom() <= other.top(), "{r:?} over {other:?} in {size:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_fits_the_window_however_long() {
+        let path = format!("/home/someone/{}/Photos", "A_folder_name_with_no_spaces_in_it".repeat(8));
+        let long = format!("Cannot show {}", "IMG_0001_".repeat(5));
+        let size = vec2(360.0, 240.0);
+        let window = Rect::from_min_size(Pos2::ZERO, size);
+        let mut placed = None;
+        let _ = texts(size, |ui| {
+            let detail = [path.as_str(); 8].join("\n");
+            placed = Some(message_layout(ui.painter(), window, long.clone(), detail).map(|(at, g)| (g.rect.translate(at.to_vec2()), g)));
+        });
+        let [(title_at, title), (detail_at, detail)] = placed.unwrap();
+        assert!(title.rows.len() > 1 && detail.rows.len() > 1);
+        // Too much to show whole: cut short at the foot, never past it.
+        assert!(detail.elided && !title.elided);
+        assert!(window.contains_rect(title_at) && window.contains_rect(detail_at), "{title_at:?} {detail_at:?}");
+        assert!(title_at.top() >= BAR_HEIGHT && title_at.bottom() <= detail_at.top());
     }
 
     #[test]

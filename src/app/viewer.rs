@@ -1185,6 +1185,16 @@ pub mod tests {
         v.current().filter(|_| v.shown_at.is_some()).expect("a slide on screen")
     }
 
+    /// Run the viewer's turns until its scan is done.
+    pub fn scanned(v: &mut Viewer) {
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while !v.src.coll.done && Instant::now() < give_up {
+            v.pump(None, Instant::now());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(v.src.coll.done, "the scan finished");
+    }
+
     /// The file on screen.
     pub fn name(v: &Viewer) -> String {
         v.current().map(|id| file_name(&v.src.coll.path(id))).unwrap_or_default()
