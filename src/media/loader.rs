@@ -26,12 +26,7 @@ use std::time::{Duration, Instant};
 use super::anim;
 use super::format::Format;
 use super::still::{self, Go, Pixels, Still};
-use super::turn::BigTurn;
-
-/// How soon a decode waiting for a big-decode turn held outside this loader
-/// (another process, or a slideshow left behind) looks again: nothing says
-/// when that one frees.
-const RETRY: Duration = Duration::from_millis(100);
+use super::turn::{BigTurn, RETRY};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Want {
@@ -296,7 +291,8 @@ fn worker(shared: &Shared, tx: &Sender<Done>, wake: &(dyn Fn() + Send + Sync), t
                 if let Some(next) = next {
                     break next;
                 }
-                // A turn held elsewhere frees without a word.
+                // A turn held elsewhere, or left to other processes for a
+                // moment, frees without a word.
                 q = if retry { shared.work.wait_timeout(q, RETRY).unwrap().0 } else { shared.work.wait(q).unwrap() };
             }
         };
@@ -351,7 +347,7 @@ mod tests {
     use super::*;
     use crate::media::exif::tests::fake_jpeg;
     use crate::media::still::tests::big_header;
-    use crate::media::turn::Serial;
+    use crate::media::turn::{Serial, YIELD};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn loader() -> (Loader, Arc<AtomicUsize>) {
@@ -516,6 +512,8 @@ mod tests {
         assert!(start().is_none(), "the prefetch waits in the queue");
         drop(turn);
         sh.q.lock().unwrap().finished(&shown, true);
+        // Once other processes have had their chance at the turn.
+        std::thread::sleep(YIELD);
         let (next, mut turn) = start().expect("then the prefetch starts");
         assert!(next.id == 1 && turn.is_some(), "with the turn");
         // The user moves on before it has read its header: it gives the
@@ -523,7 +521,9 @@ mod tests {
         l.request([job(2)]);
         assert!(matches!(sh.go(&next, true, &mut turn), Go::NotNow));
         sh.q.lock().unwrap().finished(&next, false);
-        assert!(turn.is_none() && BigTurn::try_take().is_some(), "the turn is free");
+        assert!(turn.is_none());
+        std::thread::sleep(YIELD);
+        assert!(BigTurn::try_take().is_some(), "the turn is free");
         let q = sh.q.lock().unwrap();
         assert!(q.holder.is_none() && q.stills.iter().map(|j| j.id).eq([2]));
     }

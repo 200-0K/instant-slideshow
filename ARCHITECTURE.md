@@ -104,12 +104,17 @@ a damaged or hostile file costs one slide, not the app.
 - A JPEG XL photo above about 38 MP (25 MP with 16-bit alpha) needs more
   than the decode budget while it decodes, up to four times as much, so
   such photos decode one at a time, in the window and the web view
-  together (`media/turn.rs`: a lock in the process, and a lock file in the
-  temp folder between processes). The cost per pixel depends on the colour
-  type and bit depth. The loader keeps such a decode in its queue, not on a
-  worker, until its turn: other files decode meanwhile, the turn goes to
-  the most urgent one still wanted, and one no longer wanted never takes
-  it.
+  together (`media/turn.rs`: a lock in the process, and between processes
+  a lock file in a folder of the user's own, the runtime or cache folder,
+  never a shared /tmp). The cost per pixel depends on the colour type and
+  bit depth. The two processes take turns: each looks at the lock file
+  every 100 ms while it waits, and leaves it alone for a moment after its
+  own turn, so neither waits for more than the decode under way. In a
+  process, a decode that waits (copying, a web conversion) goes before the
+  loader, which asks again. The loader keeps such a decode in its queue,
+  not on a worker, until its turn: other files decode meanwhile, the turn
+  goes to the most urgent one still wanted, and one no longer wanted never
+  takes it.
 - Animations whose frames fit `animation_budget_mb` are kept whole and loop
   for free. Longer ones are *streamed*: the decoder runs a bounded channel
   ahead of playback and decodes the file again for each loop. Frames are
@@ -197,7 +202,13 @@ so positions mean the same file in both.
   write) to the home trash, without its modified time, but only moves files
   back by renaming, which cannot cross filesystems or mount points (a bind
   mount of the same disk). So `ops::restore` copies those back itself, with
-  the time `ops::delete` noted before the delete.
+  the time `ops::delete` noted before the delete. Such a copy into the home
+  trash stays there, without its record, when the file then cannot be
+  removed, so `ops::delete` first checks that the file's folder lets it go
+  (write and search rights, and the sticky bit), and removes whatever a
+  failed delete still left in the home trash. A failure is told by its
+  reason alone, after the file's name, never the trash crate's own text,
+  which repeats the paths; the log has it all.
 - **Rescans.** A folder opened again after five minutes, or a list file
   that changed, is read again in the background; the old playlist serves
   until the new one is swapped in. A rescan that finds the same files in
@@ -214,7 +225,9 @@ so positions mean the same file in both.
   with ETag/304 and byte ranges for video seeking. A range is answered with
   at most 8 MB; the browser asks for the rest as it plays. Other formats are
   decoded and re-encoded as JPEG, or as PNG when they have alpha, two at a
-  time, as one decode may take up to a gigabyte.
+  time, as one decode may take up to a gigabyte. A big JPEG XL waits for
+  its turn without being one of the two, so smaller pictures convert
+  meanwhile.
 
 The page is `assets/web_ui.html`, one self-contained file compiled into the
 binary with `include_str!`; the font comes from `fonts/` the same way, and
@@ -261,7 +274,9 @@ common change has one place to start:
 - decoders (orientation in every container, scaled JPEG, size limits, big
   JPEG XL photos one at a time and what each colour type costs,
   animations and their loop lengths, truncated and damaged files);
-- the big-decode turn held by another process through the lock file;
+- the big-decode turn: held by another process through the lock file,
+  taken in turns by two processes, a decode that waits going before one
+  that asks, and the lock file in a folder of the user's own;
 - the loader's queue replacement, one size of a file at a time, and big
   decodes waiting in the queue for the turn by urgency, giving up when no
   longer wanted;
@@ -289,10 +304,13 @@ common change has one place to start:
 - where the window opens (`app/place.rs`) and which character a key
   stands for in shortcuts;
 - restoring from a trash on another filesystem or mount, with the file's
-  own time, and a failed restore leaving nothing behind (`app/ops.rs`);
+  own time, and a failed restore leaving nothing behind; a delete the
+  file's folder refuses (or its sticky bit) never reaching the trash, what
+  a failed delete left in the trash removed, and trash errors said plainly
+  (`app/ops.rs`);
 - the server's range parsing, tokens and ids, deletes and undos across
-  rescans, failed undos kept for another try, and which rescans are
-  swapped in.
+  rescans, failed undos kept for another try, which rescans are swapped
+  in, and a big conversion waiting for its turn without a place.
 
 The window and the web page are checked by driving the real program. See
 BENCHMARKS.md for the scripted runs, which double as end-to-end tests.

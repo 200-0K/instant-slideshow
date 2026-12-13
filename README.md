@@ -137,7 +137,8 @@ The server prints a link such as `http://192.168.1.20:8765/?k=…`; a computer
 on several networks (a VPN, say) gets one per network, named after its
 adapter. On Windows, started from a shortcut, it opens a console window for
 it; closing that window stops the server. Open the link on your phone's
-network, then pick a slideshow:
+network, then pick a slideshow (of two with the same name, each shows the
+folder it is in):
 
 - Tap the left or right third of the screen, or swipe, to go back or
   forward; tap the middle to pause. On a computer, the arrow keys, Space
