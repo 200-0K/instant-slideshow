@@ -681,7 +681,7 @@ pub(crate) mod tests {
         // Such a decode waits while another has the turn.
         let dir = tempfile::tempdir().unwrap();
         let cut = big_header(dir.path(), "cut.jxl");
-        let turn = BigTurn::try_take().expect("the turn is free");
+        let turn = BigTurn::take();
         let waiting = std::thread::spawn(move || decode(&cut, Format::Jxl, None).is_err());
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert!(!waiting.is_finished(), "it waits for the turn taken above");

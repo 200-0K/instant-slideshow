@@ -103,12 +103,17 @@ a damaged or hostile file costs one slide, not the app.
 - A JPEG XL photo above about 38 MP (25 MP with 16-bit alpha) needs more
   than the decode budget while it decodes, up to four times as much, so
   such photos decode one at a time, in the window and the web view
-  together (`media/turn.rs`: a lock in the process, and a lock file in the
-  temp folder between processes). The cost per pixel depends on the colour
-  type and bit depth. The loader keeps such a decode in its queue, not on a
-  worker, until its turn: other files decode meanwhile, the turn goes to
-  the most urgent one still wanted, and one no longer wanted never takes
-  it.
+  together (`media/turn.rs`: a lock in the process, and between processes
+  a lock file in a folder of the user's own, the runtime or cache folder,
+  never a shared /tmp). The cost per pixel depends on the colour type and
+  bit depth. The two processes take turns: each looks at the lock file
+  every 100 ms while it waits, and leaves it alone for a moment after its
+  own turn, so neither waits for more than the decode under way. In a
+  process, a decode that waits (copying, a web conversion) goes before the
+  loader, which asks again. The loader keeps such a decode in its queue,
+  not on a worker, until its turn: other files decode meanwhile, the turn
+  goes to the most urgent one still wanted, and one no longer wanted never
+  takes it.
 - Animations whose frames fit `animation_budget_mb` are kept whole and loop
   for free. Longer ones are *streamed*: the decoder runs a bounded channel
   ahead of playback and decodes the file again for each loop. Frames are
@@ -253,7 +258,9 @@ common change has one place to start:
 - decoders (orientation in every container, scaled JPEG, size limits, big
   JPEG XL photos one at a time and what each colour type costs,
   animations and their loop lengths, truncated and damaged files);
-- the big-decode turn held by another process through the lock file;
+- the big-decode turn: held by another process through the lock file,
+  taken in turns by two processes, a decode that waits going before one
+  that asks, and the lock file in a folder of the user's own;
 - the loader's queue replacement, one size of a file at a time, and big
   decodes waiting in the queue for the turn by urgency, giving up when no
   longer wanted;
