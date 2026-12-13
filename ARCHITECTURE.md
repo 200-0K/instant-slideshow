@@ -193,6 +193,9 @@ so positions mean the same file in both.
   the playlist, naming the file it shows, and stays on that file. A file id
   holds until the playlist is built again, so a delete or undo elsewhere
   does not cut off a video that is playing.
+- **Gone files.** A file that is no longer there to delete (another program
+  deleted or moved it) leaves the playlist with nothing to undo, as in the
+  window.
 - **Undo.** The server remembers its 20 latest deletes. Undo names one of
   them, so a client cannot restore anything else from the trash. The page
   keeps them too, and after an undo offers the one before. An undo that
@@ -215,7 +218,7 @@ so positions mean the same file in both.
   trash crate on Linux do. A failure is told by its reason alone, after the
   file's name, never the trash crate's own text, which repeats the paths
   (on Windows it puts the file's path before the system's reason); the log
-  has it all.
+  has it all, once.
 - **Rescans.** A folder opened again after five minutes, or a list file
   that changed, is read again in the background; the old playlist serves
   until the new one is swapped in. A rescan that finds the same files in
@@ -316,8 +319,9 @@ common change has one place to start:
   a failed delete left in the home trash or the disk's own removed, and
   trash errors said plainly, without Windows' item paths (`app/ops.rs`);
 - the server's range parsing, tokens and ids, deletes and undos across
-  rescans, failed undos kept for another try, which rescans are swapped
-  in, and a big conversion waiting for its turn without a place.
+  rescans, a delete of a file already gone, failed undos kept for another
+  try, which rescans are swapped in, and a big conversion waiting for its
+  turn without a place.
 
 The window and the web page are checked by driving the real program. See
 BENCHMARKS.md for the scripted runs, which double as end-to-end tests.

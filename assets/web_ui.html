@@ -1235,10 +1235,12 @@
     els.busy.hidden = false;
     try {
       const data = await post('/api/delete', { id, sort, i, v: state.version }, { timeout: 0 });
-      // The desktop's toast, with its Ctrl+Z as a button.
-      const deleted = CONFIG.can_undo ? { id, sort, name, undo: data.undo } : null;
+      // The desktop's toast, with its Ctrl+Z as a button.  A file another
+      // program deleted or moved first leaves too, with nothing to undo.
+      const deleted = CONFIG.can_undo && !data.gone ? { id, sort, name, undo: data.undo } : null;
       if (deleted && undos.push(deleted) > CONFIG.undo_depth) undos.shift();
-      showBanner('Moved ' + name + ' to the ' + CONFIG.trash + (data.total ? '' : '. That was the last one.'), {
+      const what = data.gone ? name + ' was already gone' : 'Moved ' + name + ' to the ' + CONFIG.trash;
+      showBanner(what + (data.total ? '' : '. That was the last one.'), {
         info: true,
         action: undoAction(deleted),
       });

@@ -135,7 +135,7 @@ fn handle(req: Request, clipboard: &mut Option<arboard::Clipboard>) -> Reply {
 }
 
 /// Whether nothing is at `path` any more, after a delete failed.
-fn gone(path: &Path) -> bool {
+pub(crate) fn gone(path: &Path) -> bool {
     path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
