@@ -853,8 +853,13 @@ impl Viewer {
             Reply::DeleteFailed { id, path, error } => {
                 self.src.coll.restore(id);
                 self.undo.retain(|d| d.id != Some(id));
-                self.toast(format!("Could not delete {}: {error}", path.display()));
+                self.toast(format!("Could not delete {}: {error}", file_name(&path)));
                 self.plan_needed = true;
+            }
+            Reply::Gone { id, path } => {
+                // Out of the slideshow already, and in no trash to undo.
+                self.undo.retain(|d| d.id != Some(id));
+                self.toast(format!("{} was already gone", file_name(&path)));
             }
             Reply::Restored { id, path } => {
                 // A file deleted in another slideshow comes back in the
@@ -868,7 +873,7 @@ impl Viewer {
             }
             Reply::RestoreFailed { id, path, error } => {
                 let again = if error.retry { " — Ctrl+Z to try again" } else { "" };
-                self.toast(format!("Could not restore {}: {error}{again}", path.display()));
+                self.toast(format!("Could not restore {}: {error}{again}", file_name(&path)));
                 // Still in the trash: back on top, for the next Ctrl+Z.
                 if error.retry {
                     let name = file_name(&path);
@@ -1371,6 +1376,31 @@ pub mod tests {
         v.apply(Action::JumpRank(2));
         v.pump(None, t + Duration::from_secs(1));
         assert_eq!(name(&v), "c.png");
+    }
+
+    #[test]
+    fn a_file_already_gone_leaves_the_slideshow_with_no_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos = dir.path().join("photos");
+        std::fs::create_dir(&photos).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            image::GrayImage::new(8, 8).save(photos.join(name)).unwrap();
+        }
+        let mut v = viewer(&photos, Sort::Name, "c.png");
+        let id = shown(&mut v);
+        scanned(&mut v);
+        // Its whole folder went, so no trash is asked to take it.
+        std::fs::remove_dir_all(&photos).unwrap();
+        v.apply(Action::Delete);
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while v.toast.is_none() && Instant::now() < give_up {
+            v.pump(None, Instant::now());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(v.toast.as_ref().map(|(msg, _)| msg.as_str()), Some("c.png was already gone"));
+        assert!(v.undo.is_empty());
+        assert!(!v.src.coll.is_live(id) && !v.failed_files.contains_key(&id));
+        assert_eq!(v.src.coll.count(v.nav.mask), 2);
     }
 
     #[test]

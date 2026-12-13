@@ -258,9 +258,9 @@ common change has one place to start:
   decodes waiting in the queue for the turn by urgency, giving up when no
   longer wanted;
 - the viewer keeping its slide, or its failure, across a rebuild, failed
-  sharper decodes, vector zoom steps and which files count as failed
-  (`app/viewer.rs`), and an animation waiting for its decoder
-  (`app/slides.rs`);
+  sharper decodes, vector zoom steps, which files count as failed and a
+  deleted file that was already gone (`app/viewer.rs`), and an animation
+  waiting for its decoder (`app/slides.rs`);
 - presses and what follows them, as a table: a double-click leaving the
   slide, its clock and its pause as they were, also after a press that
   only brought the window to the front or closed a menu; a single click
@@ -268,9 +268,9 @@ common change has one place to start:
   another move comes first; and the second press of a double-click on
   Continue doing nothing in the slideshow it opened (`app/mod.rs`);
 - the controls taking the pointer only where they are drawn, and messages
-  wrapped to the window, clear of each other (`app/chrome.rs`), and the
-  start screen's help line staying in view however long the Recent list
-  (`app/picker.rs`);
+  and toasts wrapped to the window, clear of each other (`app/chrome.rs`),
+  and the start screen's help line staying in view however long the
+  Recent list (`app/picker.rs`);
 - the store's edits, backup copy and legacy import, checkpoint merges and
   settings changes, and session summaries;
 - opening, reordering and the start screen's defaults, and on Windows
