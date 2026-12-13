@@ -788,6 +788,7 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
                 "id": encode_id(&s.source),
                 "name": s.name(),
                 "sort": s.sort,
+                "order": s.order(),
                 "meta": s.summary(),
                 "kind": s.kind,
                 "details": details,

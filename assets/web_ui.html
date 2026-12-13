@@ -117,18 +117,17 @@
   }
   #rows::-webkit-scrollbar { width: 4px; }
   #rows::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+  /* A row grows when the folder it is in takes a line of its own. */
   .row {
     display: flex;
-    align-items: center;
-    height: 38px;
+    min-height: 38px;
     margin-bottom: 2px;
     border-radius: 4px;
   }
   .row-main {
     flex: 1;
     min-width: 0;
-    height: 100%;
-    padding: 0 0 0 10px;
+    padding: 3px 0 3px 10px;
     text-align: left;
   }
   .row-name, .row-meta {
@@ -137,14 +136,17 @@
     white-space: nowrap;
     text-overflow: ellipsis;
   }
-  .row-name { font-size: 14px; }
+  .row-name { font-size: 14px; display: flex; flex-wrap: wrap; column-gap: 6px; align-items: baseline; }
+  .row-title { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  /* Never cut short: it may be all that tells two lists apart. */
+  .row-where { min-width: 0; white-space: normal; overflow-wrap: anywhere; font-size: 11px; color: var(--dim); }
+  .row-where:empty { display: none; }
   .row-meta { font-size: 11px; color: var(--dim); }
   .row.missing .row-name { color: var(--missing); }
   .row.opening .row-meta { color: var(--accent); }
   .row-icon {
     flex: none;
     width: 22px;
-    height: 100%;
     display: grid;
     place-items: center;
     color: var(--dim);
@@ -381,7 +383,7 @@
 
 <template id="rowTemplate">
   <li class="row">
-    <button class="row-main" type="button"><span class="row-name"></span><span class="row-meta"></span></button>
+    <button class="row-main" type="button"><span class="row-name"><span class="row-title"></span><span class="row-where"></span></span><span class="row-meta"></span></button>
     <button class="row-icon restart" type="button" data-tip="Start fresh" aria-label="Start fresh">
       <svg width="16" height="16" viewBox="0 0 16 16"><path d="M11 2.8A6 6 0 1 0 11 13.2" fill="none" stroke="currentColor" stroke-width="2"/><polygon points="14,8 9,5 9,11" fill="currentColor"/></svg>
     </button>
@@ -556,8 +558,44 @@
   const rowMeta = (item) => (item.exists ? item.meta : item.meta + ' • not found');
 
   // Touch screens ask before the row icons act: they sit side by side, and
-  // a mis-tap loses a slideshow's place.
-  const ask = (question) => !touchOnly || confirm(question);
+  // a mis-tap loses a slideshow's place.  The question names the slideshow
+  // by its path and order, which no other has both of.
+  const ask = (question, item) => !touchOnly || confirm(question + '\n\n' + item.details[0] + ' (' + item.order + ')');
+
+  // The folder a recent list is in, as far as it tells it apart from the
+  // others of the same name (in other folders), for touch screens that
+  // never hover to see the path: D:\Photos and E:\Backup\Photos are in
+  // "D:\" and "…\Backup".  Empty for a list whose name no other has.
+  function places(items) {
+    const parentOf = (path) => {
+      const p = path.replace(/[\\/]+$/, '');
+      const cut = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+      // A root keeps its separator: "/", "D:\".
+      return cut > 0 && p[cut - 1] !== ':' ? p.slice(0, cut) : p.slice(0, cut + 1);
+    };
+    // Its tails, shortest first, then the whole of it: "Backup", "E:\Backup".
+    const tails = (folder) => {
+      const out = [];
+      for (let i = folder.length - 1; i > 0; i--) {
+        if ('/\\'.includes(folder[i - 1]) && !'/\\'.includes(folder[i])) out.push(folder.slice(i));
+      }
+      return out.concat([folder]);
+    };
+    const folders = new Map();      // name -> the folders lists of that name are in
+    for (const item of items) {
+      if (!folders.has(item.name)) folders.set(item.name, new Set());
+      folders.get(item.name).add(parentOf(item.details[0]));
+    }
+    return items.map((item) => {
+      const mine = parentOf(item.details[0]);
+      const others = [...folders.get(item.name)].filter((f) => f !== mine);
+      if (!others.length) return '';
+      const ends = (folder, tail) => folder === tail || (folder.endsWith(tail) && '/\\'.includes(folder[folder.length - tail.length - 1]));
+      const tail = tails(mine).find((t) => t === mine || !others.some((f) => ends(f, t)));
+      // All but the root's separator is all of it: "/home/u", not "…/home/u".
+      return mine.length - tail.length <= 1 ? mine : '…' + mine[mine.length - tail.length - 1] + tail;
+    });
+  }
 
   function renderRecents(items) {
     els.rows.textContent = '';
@@ -569,10 +607,12 @@
       li.textContent = 'No recent lists. Start a slideshow on the PC first.';
       els.rows.appendChild(li);
     }
-    for (const item of items) {
+    const where = places(items);
+    items.forEach((item, k) => {
       const row = els.rowTemplate.content.firstElementChild.cloneNode(true);
       row.classList.toggle('missing', !item.exists);
-      row.querySelector('.row-name').textContent = item.name;
+      row.querySelector('.row-title').textContent = item.name;
+      row.querySelector('.row-where').textContent = where[k];
       row.querySelector('.row-meta').textContent = rowMeta(item);
       item.row = row;
       // A source that is missing now may be on a drive that is unplugged or
@@ -581,14 +621,14 @@
       const restart = row.querySelector('.restart');
       restart.disabled = !item.exists;
       restart.onclick = () => {
-        if (ask('Start "' + item.name + '" over from the first slide? Its place will be lost.')) restartRecent(item);
+        if (ask('Start "' + item.name + '" over from the first slide? Its place will be lost.', item)) restartRecent(item);
       };
       row.querySelector('.remove').onclick = () => {
-        if (ask('Remove "' + item.name + '" from the recent list? Its place will be lost.')) removeRecent(item);
+        if (ask('Remove "' + item.name + '" from the recent list? Its place will be lost.', item)) removeRecent(item);
       };
       row.onmouseenter = () => setPathBar(item.details);
       els.rows.appendChild(row);
-    }
+    });
   }
 
   els.rows.addEventListener('mouseleave', () => setPathBar([HINT]));
