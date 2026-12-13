@@ -84,7 +84,8 @@ slideshow continued from the start screen keeps its own.
 You can also drop a folder or file onto the window, or a shortcut to one
 on Windows. Of several at once, whether dropped onto the window or onto
 the exe, sent to it from Explorer or given on the command line, the first
-that can be played opens, with a note saying so.
+that holds something to play opens, with a note saying so: a list or
+folder with no pictures or videos in it is passed over.
 
 ### Keys and mouse
 

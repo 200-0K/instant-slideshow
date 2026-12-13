@@ -11,9 +11,10 @@ use crate::media::format::Format;
 use crate::media::loader::Wake;
 use crate::store::{Session, Settings, SourceKind, State};
 
-/// How long the window waits on a drive to learn whether a session's
-/// folder or list, and the file it starts at, are there.
-const AVAILABLE_WAIT: Duration = Duration::from_millis(1500);
+/// How long the window waits on a drive to learn what is there: whether a
+/// session's folder or list and the file it starts at are, or what
+/// several paths given at once hold.
+pub(crate) const AVAILABLE_WAIT: Duration = Duration::from_millis(1500);
 
 /// `f`'s answer, worked out on a thread of its own, if it comes by
 /// `deadline`.  A drive that does not answer (asleep, or out of reach)
@@ -52,6 +53,68 @@ pub fn classify(path: &Path) -> Result<Target, String> {
     }
     let folder = path.parent().ok_or("the file has no folder")?.to_path_buf();
     Ok(Target { source: folder, kind: SourceKind::Folder, start_file: Some(path) })
+}
+
+/// How much of a list `plays` reads, and how many entries of a folder and
+/// its subfolders it looks at.
+const LOOK_BYTES: u64 = 1 << 20;
+const LOOK_ENTRIES: usize = 10_000;
+
+/// Whether `t` is known to hold something to play: a picture or video, a
+/// list that names one that is there, or a folder where one turns up soon
+/// (in a subfolder too).  Looked for on a thread of its own until
+/// `deadline`; what does not answer by then is not known to.
+pub fn plays(t: &Target, deadline: Instant) -> bool {
+    if t.start_file.is_some() {
+        return true;
+    }
+    let (kind, path) = (t.kind, t.source.clone());
+    let look = move || match kind {
+        SourceKind::List => list_plays(&path, deadline),
+        SourceKind::Folder => folder_plays(&path, deadline),
+    };
+    within(deadline, look) == Some(true)
+}
+
+fn list_plays(list: &Path, deadline: Instant) -> bool {
+    use std::io::Read;
+    let mut data = Vec::new();
+    let read = std::fs::File::open(list).and_then(|f| f.take(LOOK_BYTES).read_to_end(&mut data));
+    let base = list.parent().unwrap_or(list);
+    read.is_ok()
+        && listfile::paths(&listfile::decode(&data, base), base)
+            .take_while(|_| Instant::now() < deadline)
+            .any(|p| Format::from_name(&p).is_some() && Path::new(&p).is_file())
+}
+
+/// As the scan does, it leaves out names that start with a dot and follows
+/// links.
+fn folder_plays(folder: &Path, deadline: Instant) -> bool {
+    let mut folders = std::collections::VecDeque::from([folder.to_path_buf()]);
+    let mut entries = 0;
+    while let Some(dir) = folders.pop_front() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            entries += 1;
+            if entries > LOOK_ENTRIES || Instant::now() >= deadline {
+                return false;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|n| !n.starts_with('.')) else { continue };
+            let Ok(mut kind) = entry.file_type() else { continue };
+            if kind.is_symlink() {
+                match std::fs::metadata(entry.path()) {
+                    Ok(m) => kind = m.file_type(),
+                    Err(_) => continue,
+                }
+            }
+            if kind.is_dir() {
+                folders.push_back(entry.path());
+            } else if Format::from_name(name).is_some() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The file or folder a shortcut (.lnk) points to; None if `path` is not
@@ -352,5 +415,13 @@ mod tests {
         assert_eq!(within(t + Duration::from_millis(50), || std::thread::sleep(Duration::from_secs(3))), None);
         assert!(t.elapsed() < Duration::from_secs(1));
         assert_eq!(within(t + Duration::from_secs(5), || 7), Some(7));
+        // A folder not looked into in time is not known to play; a picture
+        // is, with no look.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.jpg"), b"").unwrap();
+        let folder = classify(dir.path()).unwrap();
+        assert!(plays(&folder, Instant::now() + Duration::from_secs(5)));
+        assert!(!plays(&folder, Instant::now()));
+        assert!(plays(&classify(&dir.path().join("a.jpg")).unwrap(), Instant::now()));
     }
 }

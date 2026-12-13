@@ -1581,22 +1581,30 @@ fn any_case(ext: &str) -> String {
 }
 
 /// Of several folders or files given at once (dropped, or on the command
-/// line), the first that can be played, with a note saying so: one
-/// slideshow, not one after another.  Failing that, why the first cannot.
+/// line), the first known to hold something to play (see
+/// `source::plays`), else the first that opens at all, with a note saying
+/// so: one slideshow, not one after another.  Failing that, why the first
+/// cannot.  One path opens as it is.
 pub fn first_playable(paths: &[PathBuf]) -> Result<(source::Target, Option<String>), String> {
-    let mut error = None;
+    let note = |path: &PathBuf| (paths.len() > 1).then(|| format!("Opened {}: drop one folder or file at a time", viewer::file_name(path)));
+    // Looking inside lists and folders takes no longer than this in all.
+    let deadline = Instant::now() + source::AVAILABLE_WAIT;
+    let (mut first, mut error) = (None, None);
     for path in paths {
         match source::classify(path) {
+            Ok(t) if paths.len() == 1 || source::plays(&t, deadline) => return Ok((t, note(path))),
             Ok(t) => {
-                let note = (paths.len() > 1).then(|| format!("Opened {}: drop one folder or file at a time", viewer::file_name(path)));
-                return Ok((t, note));
+                first.get_or_insert((t, path));
             }
             Err(e) => {
                 error.get_or_insert(e);
             }
         }
     }
-    Err(error.unwrap_or_else(|| "Nothing to open".into()))
+    match first {
+        Some((t, path)) => Ok((t, note(path))),
+        None => Err(error.unwrap_or_else(|| "Nothing to open".into())),
+    }
 }
 
 /// Parse a sort order name from the command line.
