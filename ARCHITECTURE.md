@@ -166,9 +166,11 @@ frames there at random.
   without ever saying the file ended (libmpv 0.37 with sound, after such a
   seek while paused); a file that plays, near its end, and has not moved
   for 1.5 seconds counts as ended all the same. So does one whose playback
-  stopped anywhere for 10 seconds (mpv's core idle, not waiting for a
-  network cache), as a cut-off file does after a paused seek past its real
-  end; its seek bar then ends where it stopped.
+  stopped anywhere for 10 seconds (mpv's core idle, not seeking and not
+  waiting for a network cache), as a cut-off file does after a paused seek
+  past its real end; its seek bar then ends where it stopped, until it
+  plays on past there. A seek waits for its data, from a slow disk or from
+  decoding far into a file with few keyframes, for up to a minute.
 - With no sound device, sound plays silently (`audio-fallback-to-null`),
   so a file without a picture still runs for its length. Interlaced video
   (a camcorder's 1080i) is deinterlaced, file by file: an older libmpv
@@ -345,8 +347,9 @@ common change has one place to start:
   zoom steps, which files count as failed, a deleted file that was already
   gone and a held seek bar keeping the slide (`app/viewer.rs`), where a
   seek in a video lands and when one that stopped, at its end or short of
-  it, counts as ended (`app/video.rs`), and an animation waiting for its
-  decoder (`app/slides.rs`);
+  it or in a slow seek, counts as ended, and the length it then shows
+  (`app/video.rs`), and an animation waiting for its decoder
+  (`app/slides.rs`);
 - presses and what follows them, as a table: a double-click leaving the
   slide, its clock and its pause as they were, also after a press that
   only brought the window to the front or closed a menu; a single click
