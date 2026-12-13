@@ -40,6 +40,7 @@ src/
     bench.rs         scripted runs for BENCHMARKS.md (hidden --bench)
   serve.rs           --serve: tiny_http server for assets/web_ui.html
 build.rs             the Windows exe's icon and name (assets/icon.ico)
+packaging/           the packages' third-party notices (see README.md)
 ```
 
 ## Main ideas
@@ -175,6 +176,21 @@ frames there at random.
 - A seek bar belongs to its file, and while its handle is held the slide
   stays and its video neither replays nor moves on. From where it is put,
   a video plays to its end before the slideshow moves on.
+
+**libmpv on Windows.** The zip carries mpv-winbuild-cmake's `libmpv-2.dll`,
+which imports `vulkan-1.dll`. Windows has that only where a graphics
+driver installed it, and libmpv does not load without it (the slide then
+says that a DLL it needs is missing), so the zip carries Khronos's loader
+too, built in CI with the C runtime linked in. Next to the exe it comes
+before any in System32, which does no harm: mpv draws through the
+window's OpenGL context and `auto-safe` hardware decoding never picks
+Vulkan, so the loader is linked but never asked for a device, and a loader
+works with whatever drivers are installed. CI checks that the zip's exe
+and DLLs import nothing but Windows' own DLLs and each other. At start,
+`main` takes the current folder out of the DLL search
+(`SetDllDirectoryW("")`, which keeps PATH): "Open with" makes it the
+folder of the picture opened, where a planted `mpv-2.dll` or
+`vulkan-1.dll` would otherwise load with the user's rights.
 
 **One settings file, many writers.** The window and the web server may run
 at the same time. Every change goes through `Store::edit`, a locked
@@ -344,6 +360,9 @@ common change has one place to start:
   settings changes, and session summaries;
 - opening, reordering and the start screen's defaults, and on Windows
   following a shortcut (`app/source.rs`);
+- several paths on the command line, of which the first that plays opens,
+  and `--last` and `--serve` refusing them (`main.rs`), and why libmpv did
+  not load (`media/mpv.rs`);
 - where the window opens (`app/place.rs`) and which character a key
   stands for in shortcuts;
 - restoring from a trash on another filesystem or mount, with the file's

@@ -82,8 +82,9 @@ pub enum Launch {
     Picker,
     /// The start screen, saying why what was asked cannot open.
     Error(String),
-    /// A slideshow, already scanning and decoding.
-    Show(Session),
+    /// A slideshow, already scanning and decoding, and a note to show over
+    /// it.
+    Show(Session, Option<String>),
 }
 
 /// Options from the command line.
@@ -359,7 +360,7 @@ impl App {
         match launch {
             Launch::Picker => {}
             Launch::Error(e) => self.picker.error = Some(e),
-            Launch::Show(session) => self.show(session),
+            Launch::Show(session, note) => self.show_noted(session, note),
         }
     }
 
@@ -391,6 +392,15 @@ impl App {
         self.redraw();
     }
 
+    fn show_noted(&mut self, session: Session, note: Option<String>) {
+        self.show(session);
+        if let Some(note) = note
+            && let Screen::Viewer(v) = &mut self.screen
+        {
+            v.toast(note);
+        }
+    }
+
     /// The window's title: what is playing, so that windows and taskbar
     /// buttons can be told apart.
     fn title(&self) -> String {
@@ -407,35 +417,23 @@ impl App {
     }
 
     /// Open a folder or file the user picked or dropped, as the start
-    /// screen's settings say.  Of several dropped at once, the first that
-    /// can be played: one slideshow, not one after another.
+    /// screen's settings say.
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
-        let mut error = None;
-        for path in &paths {
-            match source::classify(path) {
-                Ok(t) => {
-                    self.reload_recents();
-                    let s = source::open_session(&t, &self.state, None);
-                    self.show(s);
-                    if paths.len() > 1
-                        && let Screen::Viewer(v) = &mut self.screen
-                    {
-                        v.toast(format!("Opened {}: drop one folder or file at a time", viewer::file_name(path)));
-                    }
-                    return;
+        match first_playable(&paths) {
+            Ok((t, note)) => {
+                self.reload_recents();
+                let s = source::open_session(&t, &self.state, None);
+                self.show_noted(s, note);
+            }
+            Err(e) => {
+                if let Screen::Viewer(v) = &mut self.screen {
+                    v.toast(e);
+                } else {
+                    self.picker.error = Some(e);
                 }
-                Err(e) => {
-                    error.get_or_insert(e);
-                }
+                self.redraw();
             }
         }
-        let Some(e) = error else { return };
-        if let Screen::Viewer(v) = &mut self.screen {
-            v.toast(e);
-        } else {
-            self.picker.error = Some(e);
-        }
-        self.redraw();
     }
 
     /// Save the slideshow's position and free its textures.
@@ -1563,6 +1561,25 @@ fn any_case(ext: &str) -> String {
     ext.chars()
         .map(|c| if c.is_ascii_alphabetic() { format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()) } else { c.to_string() })
         .collect()
+}
+
+/// Of several folders or files given at once (dropped, or on the command
+/// line), the first that can be played, with a note saying so: one
+/// slideshow, not one after another.  Failing that, why the first cannot.
+pub fn first_playable(paths: &[PathBuf]) -> Result<(source::Target, Option<String>), String> {
+    let mut error = None;
+    for path in paths {
+        match source::classify(path) {
+            Ok(t) => {
+                let note = (paths.len() > 1).then(|| format!("Opened {}: drop one folder or file at a time", viewer::file_name(path)));
+                return Ok((t, note));
+            }
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+    Err(error.unwrap_or_else(|| "Nothing to open".into()))
 }
 
 /// Parse a sort order name from the command line.

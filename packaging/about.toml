@@ -1,0 +1,65 @@
+# cargo-about: THIRD-PARTY-NOTICES.txt for the packages, from the crates
+# built into the program (see .github/workflows/ci.yml).  A crate under a
+# licence not listed here stops the build until it is looked at.
+
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "LGPL-2.1",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+    "Bitstream-Vera",
+    "Ubuntu-font-1.0",
+]
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# The program itself; its licence is in LICENSE.
+[instant-slideshow]
+accepted = ["GPL-3.0-or-later"]
+
+# The fonts egui builds in: Hack, Ubuntu Light and egui's few icons (from
+# emoji-icon-font).  The crate's licence field names the emoji font
+# instead, which this program leaves out.
+[epaint_default_fonts.clarify]
+license = "MIT AND Bitstream-Vera AND Ubuntu-font-1.0"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/Hack-Regular.txt"
+license = "MIT AND Bitstream-Vera"
+checksum = "47c0cccbeec7e8614548cc485588b28149e7874188df5f41b36efebcee285c87"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/UFL.txt"
+license = "Ubuntu-font-1.0"
+checksum = "2f0015108d68627bd788d313f529c21ff4da2c2c42a5e1f3883acc83480f9002"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/emoji-icon-font-mit-license.txt"
+license = "MIT"
+checksum = "b9d2c1d909aa149996fd4c91dcb92b2362a04431640c1d200959da94caf8cde1"
+
+# libwebp's C code, which the crate builds in, is Google's, under its own
+# BSD licence.
+[libwebp-sys.clarify]
+license = "MIT AND BSD-3-Clause"
+
+[[libwebp-sys.clarify.files]]
+path = "vendor/COPYING"
+license = "BSD-3-Clause"
+checksum = "5aec868f669e384a22372a4e8a1a6cd7d44c64cd451f960ca69cc170d1e13acf"
+
+# Its licence file, rather than the copyright header of each source file.
+[rav1d.clarify]
+license = "BSD-2-Clause"
+
+[[rav1d.clarify.files]]
+path = "COPYING"
+checksum = "6477f5c0674c89dc9251708a442343449bcb9c14b969b09286eb61d0640b284a"

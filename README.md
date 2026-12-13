@@ -43,7 +43,8 @@ files or a million. It is written in Rust and draws with OpenGL.
 Download a build from the project's Releases page:
 
 - **Windows:** unzip `instant-slideshow-windows-x86_64.zip` and run
-  `instant-slideshow.exe`. `libmpv-2.dll` sits next to it for video.
+  `instant-slideshow.exe`. `libmpv-2.dll` sits next to it for video, with
+  the `vulkan-1.dll` it needs.
 - **Linux:** unpack `instant-slideshow-linux-x86_64.tar.gz`. For video,
   install libmpv from your distribution:
   - Debian/Ubuntu: `apt install libmpv2`
@@ -81,7 +82,9 @@ slideshow continued from the start screen keeps its own.
 | `--serve` | Start the web view instead of the window (see below). |
 
 You can also drop a folder or file onto the window, or a shortcut to one
-on Windows. Of several dropped at once, the first opens.
+on Windows. Of several at once, whether dropped onto the window or onto
+the exe, sent to it from Explorer or given on the command line, the first
+that can be played opens, with a note saying so.
 
 ### Keys and mouse
 
@@ -216,12 +219,13 @@ with MinGW, `windres` does that.
 
 Every push runs the tests on Windows and Linux in GitHub Actions and builds
 the Windows zip (with libmpv from
-[mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake)) and
-the Linux tarball. To try a commit, open its run on the Actions tab and
-download the zip from the **Artifacts** section at the bottom of the run's
-page. To publish a release, push a tag such as `v2.0.0`: once the tests pass,
-both packages are attached to a GitHub release. See
-`.github/workflows/ci.yml`.
+[mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake), and
+the [Vulkan loader](https://github.com/KhronosGroup/Vulkan-Loader) it
+needs, built from source) and the Linux tarball. To try a commit, open its
+run on the Actions tab and download the zip from the **Artifacts** section
+at the bottom of the run's page. To publish a release, push a tag such as
+`v2.0.0`: once the tests pass, both packages are attached to a GitHub
+release. See `.github/workflows/ci.yml`.
 
 ## More
 
@@ -233,3 +237,32 @@ both packages are attached to a GitHub release. See
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+Both packages hold `THIRD-PARTY-NOTICES.txt`: the licences of the Rust
+crates and fonts built into the program, which
+[cargo-about](https://github.com/EmbarkStudios/cargo-about) gathers as
+`packaging/about.toml` and `packaging/about.hbs` say. In the Windows zip,
+those of the two libraries next to the exe come first
+(`packaging/windows-notices.txt`): `libmpv-2.dll`, under GPL-3.0-or-later,
+with where its corresponding source is, and `vulkan-1.dll`, the Khronos
+Vulkan loader, under Apache-2.0.
+
+Both libraries are pinned in `.github/workflows/ci.yml`, and the Windows
+build fails if `packaging/windows-notices.txt` does not name the pin. To
+move to another:
+
+- **libmpv:** mpv-winbuild-cmake keeps only its latest 30 releases (about
+  two months), so a pin that old no longer downloads and the Windows build
+  says so. Pick a release and set `MPV_RELEASE`, `MPV_ASSET` (its
+  `mpv-dev-x86_64-….7z`) and `MPV_SHA256` (that file's `sha256sum`). In the
+  notices, change the release, the file, the commit of the release's tag
+  (`git ls-remote https://github.com/shinchiro/mpv-winbuild-cmake
+  refs/tags/RELEASE`), and the mpv and FFmpeg versions (`strings
+  libmpv-2.dll | grep -E '^(mpv v|N-[0-9]+-g)'`). The build checks that
+  `libmpv-2.dll` still imports nothing but Windows' own DLLs and
+  `vulkan-1.dll`.
+- **Vulkan loader:** set `VULKAN_LOADER_TAG` and `VULKAN_LOADER_COMMIT`
+  (the tag's commit), and change both in the notices.
+- **Crates:** a crate under a licence that `packaging/about.toml` does not
+  accept stops the build until it is looked at, and so does one whose
+  licence file there no longer has the checksum given.
