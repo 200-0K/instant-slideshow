@@ -96,6 +96,9 @@ a damaged or hostile file costs one slide, not the app.
 **Bounded memory.**
 - Decoded stills go into a least-recently-used cache with a byte budget
   (`cache_mb`); the current slide and its neighbours are never evicted.
+- A JPEG XL photo above about 40 MP needs up to four times the decode
+  budget while it decodes, so such photos decode one at a time, in the
+  window and the web view together.
 - Animations whose frames fit `animation_budget_mb` are kept whole and loop
   for free. Longer ones are *streamed*: the decoder runs a bounded channel
   ahead of playback and decodes the file again for each loop. Frames are
@@ -224,8 +227,9 @@ common change has one place to start:
 - the scanner against real temporary trees (links, links into linked or
   hidden folders in every order, unreadable folders);
 - list parsing (encodings and code pages, cleaned and relative lines);
-- decoders (orientation in every container, scaled JPEG, size limits,
-  animations and their loop lengths, truncated and damaged files);
+- decoders (orientation in every container, scaled JPEG, size limits, big
+  JPEG XL photos one at a time, animations and their loop lengths,
+  truncated and damaged files);
 - the loader's queue replacement, one size of a file at a time;
 - the viewer keeping its slide across a rebuild, failed sharper decodes,
   vector zoom steps and which files count as failed (`app/viewer.rs`), and
