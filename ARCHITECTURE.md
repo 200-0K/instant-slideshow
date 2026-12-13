@@ -69,7 +69,9 @@ list's first MiB, a folder's first 10,000 entries, 1.5 s for all of them)
 for the first that holds something to play. Scanning never opens files,
 because opening is what is slow under antivirus and what downloads cloud
 placeholders. The file type comes from the extension, and the decoder checks
-the contents. The one exception is the media filter: whether a GIF, WebP or
+the contents: a GIF, WebP or PNG file decodes and animates as whichever of
+the three its first bytes say, as WebP saved under a `.gif` name does in a
+browser. The one exception is the media filter: whether a GIF, WebP or
 PNG animates is in its headers, so while a filter shows images or animations
 but not both, `collection/probe.rs` reads them on a thread of its own and
 refiles what the extension guessed wrong (the web view, which needs the
@@ -129,18 +131,24 @@ a damaged or hostile file costs one slide, not the app.
   pass another, and after its turn it joins at the back. So with up to
   eight processes none waits for more than one turn of each other, as
   long as a turn lasts longer than the line takes to move up, up to
-  100 ms a place; big decodes take seconds. A process that ends, however
-  it ends, gives up its place with its files, and a window whose loader
-  has no worker left to ask again (all busy with other files) leaves the
-  line and joins it again at the back. Not promised: more processes than
-  that wait beyond the line and go in no order, and one stopped (not
-  ended) while in line holds up those behind it, as one stopped with the
-  turn holds up all. In a process, decodes that wait (copying, web
-  conversions) have the turn in the order they came, and before the
-  loader, which asks again. The loader keeps such a decode in its queue,
-  not on a worker, until its turn: other files decode meanwhile, the turn
-  goes to the most urgent one still wanted, and one no longer wanted never
-  takes it.
+  100 ms a place; big decodes take seconds. A process keeps the lock files
+  open. On Windows they cannot be deleted while open; elsewhere a process
+  opens them again when it joins the line if they were deleted (with the
+  settings folder, say), so processes that had them open take turns again
+  with the others from their next turn on. Lock files that could not be
+  opened are tried again at the first big decode 10 seconds on. A process
+  that ends, however it ends, gives up its place with its files, and a
+  window whose loader has no worker left to ask again (all busy with other
+  files) leaves the line and joins it again at the back. Not promised:
+  more processes than that wait beyond the line and go in no order, one
+  stopped (not ended) while in line holds up those behind it, as one
+  stopped with the turn holds up all, and a turn under way or a place in
+  line when the lock files were deleted still goes on with them. In a
+  process, decodes that wait (copying, web conversions) have the turn in
+  the order they came, and before the loader, which asks again. The loader
+  keeps such a decode in its queue, not on a worker, until its turn: other
+  files decode meanwhile, the turn goes to the most urgent one still
+  wanted, and one no longer wanted never takes it.
 - Animations whose frames fit `animation_budget_mb` are kept whole and loop
   for free. Longer ones are *streamed*: the decoder runs a bounded channel
   ahead of playback and decodes the file again for each loop. Frames are
@@ -175,9 +183,11 @@ frames there at random.
   without ever saying the file ended (libmpv 0.37 with sound, after such a
   seek while paused); a file that plays, near its end, and has not moved
   for 1.5 seconds counts as ended all the same. So does one whose playback
-  stopped anywhere for 10 seconds (mpv's core idle, not waiting for a
-  network cache), as a cut-off file does after a paused seek past its real
-  end; its seek bar then ends where it stopped.
+  stopped anywhere for 10 seconds (mpv's core idle, not seeking and not
+  waiting for a network cache), as a cut-off file does after a paused seek
+  past its real end; its seek bar then ends where it stopped, until it
+  plays on past there. A seek waits for its data, from a slow disk or from
+  decoding far into a file with few keyframes, for up to a minute.
 - With no sound device, sound plays silently (`audio-fallback-to-null`),
   so a file without a picture still runs for its length. Interlaced video
   (a camcorder's 1080i) is deinterlaced, file by file: an older libmpv
@@ -354,13 +364,15 @@ common change has one place to start:
 - list parsing (encodings and code pages, cleaned and relative lines);
 - decoders (orientation in every container, scaled JPEG, size limits, big
   JPEG XL photos one at a time and what each colour type costs,
-  animations and their loop lengths, truncated and damaged files);
+  animations and their loop lengths, also under another format's name,
+  truncated and damaged files);
 - the big-decode turn: held by another process through the lock file,
   taken in turns by two processes and in line by four, the process first
   in line going first unless it ends, a loader no longer asking leaving
   the line, decodes that wait going in the order they came and before one
   that asks, and the lock files next to the settings, in a folder of the
-  user's own, also when this user cannot write them;
+  user's own, also when this user cannot write them, deleted while open, or
+  not opened at first;
 - the loader's queue replacement, one size of a file at a time, and big
   decodes waiting in the queue for the turn by urgency, giving up when no
   longer wanted, and their place in line with them;
@@ -369,8 +381,9 @@ common change has one place to start:
   zoom steps, which files count as failed, a deleted file that was already
   gone and a held seek bar keeping the slide (`app/viewer.rs`), where a
   seek in a video lands and when one that stopped, at its end or short of
-  it, counts as ended (`app/video.rs`), and an animation waiting for its
-  decoder (`app/slides.rs`);
+  it or in a slow seek, counts as ended, and the length it then shows
+  (`app/video.rs`), and an animation waiting for its decoder
+  (`app/slides.rs`);
 - presses and what follows them, as a table: a double-click leaving the
   slide, its clock and its pause as they were, also after a press that
   only brought the window to the front or closed a menu; a single click

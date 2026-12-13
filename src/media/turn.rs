@@ -19,13 +19,19 @@
 //! In a process, decodes that wait (`take`) have the turn one at a time in
 //! the order they came, and before the loader, which asks again
 //! (`Asking`).
+//!
+//! A process keeps the lock files open.  On Windows they cannot be deleted
+//! while open.  Elsewhere, one deleted meanwhile (with the settings folder,
+//! say) is made again by the next process that opens it, and the others
+//! open that one too the next time they join the line: they take turns
+//! again from then on.
 
 use std::cell::OnceCell;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often a decode waiting for the turn looks again: nothing says when
 /// the process ahead moves up.
@@ -34,6 +40,10 @@ pub const RETRY: Duration = Duration::from_millis(100);
 /// The turn's lock file and the places in line, each a lock file: the
 /// line keeps this many processes in order.
 const LINE: usize = 8;
+
+/// How often lock files that could not be opened are tried again, at most:
+/// the settings folder may be mounted later, or the disk have room again.
+const REOPEN: Duration = Duration::from_secs(10);
 
 /// The turn as one process sees it.
 struct Turns {
@@ -56,8 +66,8 @@ struct State {
     at: usize,
     /// The lock files, the turn's first, then the places in line from the
     /// front, opened at the first big decode and kept, so that waiting costs
-    /// no more than the locks; `None` inside where they cannot be opened.
-    files: OnceCell<Option<Vec<File>>>,
+    /// no more than the locks; or when they could not be opened.
+    files: OnceCell<Result<Vec<File>, Instant>>,
 }
 
 /// This process's turn.
@@ -163,7 +173,12 @@ impl State {
     /// process now holds the turn's lock file, or `None` while it waits.
     /// Without usable lock files, the turn is this process's alone.
     fn move_up(&mut self) -> Option<bool> {
-        let Some(files) = self.files.get_or_init(open) else { return Some(false) };
+        // Joining the line, so holding none of the files: open them again if
+        // they are no longer the ones there, or it is time to try again.
+        if self.at == LINE && self.files.get().is_some_and(stale) {
+            self.close();
+        }
+        let Ok(files) = self.files.get_or_init(open) else { return Some(false) };
         while self.at > 0 {
             match files[self.at - 1].try_lock() {
                 Ok(()) => {
@@ -189,7 +204,7 @@ impl State {
     /// Give up this process's place in line, or the turn's lock file.
     fn leave(&mut self) {
         let left = match self.files.get() {
-            Some(Some(files)) => files.get(self.at).is_none_or(|f| f.unlock().is_ok()),
+            Some(Ok(files)) => files.get(self.at).is_none_or(|f| f.unlock().is_ok()),
             _ => true,
         };
         self.at = LINE;
@@ -219,30 +234,73 @@ impl Drop for BigTurn {
     }
 }
 
-/// The lock files, opened; `None` where they cannot be.
-fn open() -> Option<Vec<File>> {
+/// The lock files, opened; or when they could not be.
+fn open() -> Result<Vec<File>, Instant> {
     let Some(folder) = folder() else {
         unusable("there is no settings folder for the lock files");
-        return None;
+        return Err(Instant::now());
     };
     // The settings folder of a new account may not exist yet.
     let _ = std::fs::create_dir_all(&folder);
-    (0..LINE).map(|at| open_one(&folder.join(name(at)))).collect::<Result<_, _>>().inspect_err(|e| unusable(e)).ok()
+    (0..LINE).map(|at| open_one(&folder.join(name(at)))).collect::<Result<_, _>>().map_err(|e| {
+        unusable(e);
+        Instant::now()
+    })
 }
 
 fn open_one(path: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    // Not deleted, nor moved to the Recycle Bin, while open: a process
+    // that opened them would take turns on files the others no longer can.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        options.share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0);
+    }
     // A file this user cannot write (left by a run as root that kept the
     // user's environment) still locks: a lock needs only a handle to it.
-    OpenOptions::new()
+    options
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)
         .or_else(|e| match e.kind() {
-            std::io::ErrorKind::PermissionDenied => File::open(path).map_err(|_| e),
+            std::io::ErrorKind::PermissionDenied => options.create(false).write(false).read(true).open(path).map_err(|_| e),
             _ => Err(e),
         })
         .map_err(|e| format!("cannot open {}: {e}", path.display()))
+}
+
+/// Whether the lock files kept open, or the failure to open them, are out
+/// of date.
+fn stale(files: &Result<Vec<File>, Instant>) -> bool {
+    match files {
+        Ok(files) => moved(files),
+        Err(failed) => failed.elapsed() >= REOPEN,
+    }
+}
+
+/// Whether lock files kept open are no longer the ones at their paths:
+/// one was deleted, and maybe made again by another process.  Not when
+/// that cannot be told: they still lock.
+#[cfg(unix)]
+fn moved(files: &[File]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(folder) = folder() else { return false };
+    files.iter().enumerate().any(|(at, file)| {
+        let Ok(kept) = file.metadata() else { return false };
+        match std::fs::metadata(folder.join(name(at))) {
+            Ok(now) => (now.dev(), now.ino()) != (kept.dev(), kept.ino()),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    })
+}
+
+/// On Windows, lock files cannot be deleted while open (see `open_one`).
+#[cfg(not(unix))]
+fn moved(_: &[File]) -> bool {
+    false
 }
 
 /// Without the lock files, the window and the web view may decode at once,
@@ -311,7 +369,6 @@ impl Drop for Serial {
 pub(crate) mod tests {
     use super::*;
     use std::thread;
-    use std::time::Instant;
 
     /// One of the lock files, opened as another process would.
     pub(crate) fn lock_file(at: usize) -> File {
@@ -528,12 +585,52 @@ pub(crate) mod tests {
         assert_eq!(settings_folder().as_deref(), settings.path().parent());
     }
 
+    #[test]
+    fn lock_files_deleted_while_kept_open_still_take_turns() {
+        let _serial = Serial::new();
+        let folder = folder().unwrap();
+        // The files on their own, then the settings folder with them.
+        type Delete = fn(&Path) -> bool;
+        let files: Delete = |folder| (0..LINE).all(|at| std::fs::remove_file(folder.join(name(at))).is_ok());
+        let all: Delete = |folder| std::fs::remove_dir_all(folder).is_ok();
+        for delete in [files, all] {
+            // A turn opens the files, which stay open.
+            drop(BigTurn::take());
+            // Windows does not let them go while open.
+            assert_eq!(delete(&folder), cfg!(unix));
+            // Another process opens them, made again, and takes the turn.
+            let other = locked_elsewhere(0);
+            let asking = BigTurn::ask();
+            assert!(asking.try_take().is_none(), "the other process holds the turn");
+            drop(other);
+            assert!(asking.try_take().is_some());
+        }
+    }
+
+    #[test]
+    fn lock_files_that_could_not_be_opened_are_tried_again() {
+        let _serial = Serial::new();
+        // A folder in the way of the turn's lock file, for a while.
+        let in_the_way = folder().unwrap().join(name(0));
+        std::fs::create_dir_all(&in_the_way).unwrap();
+        drop(BigTurn::take());
+        std::fs::remove_dir(&in_the_way).unwrap();
+        let other = locked_elsewhere(0);
+        let asking = BigTurn::ask();
+        // Until it tries again, the turn is this process's alone.
+        drop(asking.try_take().expect("no lock files to wait for"));
+        TURNS.state().files = OnceCell::from(Err(Instant::now().checked_sub(REOPEN).unwrap()));
+        assert!(asking.try_take().is_none(), "the other process holds the turn");
+        drop(other);
+        assert!(asking.try_take().is_some());
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_lock_files_are_in_a_folder_of_the_users_own() {
         use std::os::unix::fs::MetadataExt;
         let _serial = Serial::new();
-        assert!(open().is_some(), "the lock files open");
+        assert!(open().is_ok(), "the lock files open");
         let folder = std::fs::metadata(folder().unwrap()).unwrap();
         // Not a shared /tmp, where another user's file could be in the way.
         assert_eq!(folder.uid(), unsafe { libc::geteuid() });

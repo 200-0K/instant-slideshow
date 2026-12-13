@@ -25,7 +25,7 @@ pub fn category(path: &Path, format: Format) -> Option<Category> {
             return None;
         }
     }
-    Some(if anim::is_animated(path, format) { Category::Animation } else { Category::Image })
+    Some(if anim::animated(path, format).is_some() { Category::Animation } else { Category::Image })
 }
 
 /// `category` for many files, on several threads: each read is a few

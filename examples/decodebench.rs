@@ -6,7 +6,7 @@ fn main() {
     for p in std::env::args().skip(1) {
         let path = std::path::Path::new(&p);
         let Some(fmt) = Format::from_name(&p) else { continue };
-        if anim::is_animated(path, fmt) {
+        if let Some(fmt) = anim::animated(path, fmt) {
             bench_anim(path, fmt);
             continue;
         }

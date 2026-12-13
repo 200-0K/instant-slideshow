@@ -342,8 +342,8 @@ fn run(job: &Job, mut turn: Option<BigTurn>, shared: &Shared) -> Option<Output> 
         Want::Thumb => return Some(still::jpeg_thumbnail(&job.path).map_or(Output::NoThumb, Output::Thumb)),
         Want::Fit(w, h) => (w.max(1), h.max(1)),
     };
-    if anim::is_animated(&job.path, job.format) {
-        return Some(Output::Anim(anim::start(&job.path, job.format, bound, shared.anim_budget, Some(shared.wake.clone()))));
+    if let Some(format) = anim::animated(&job.path, job.format) {
+        return Some(Output::Anim(anim::start(&job.path, format, bound, shared.anim_budget, Some(shared.wake.clone()))));
     }
     let go = &mut |big| shared.go(job, big, &mut turn);
     // A decoder bug must cost one slide, not the app.  (Allocations past

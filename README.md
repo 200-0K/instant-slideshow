@@ -199,7 +199,9 @@ next to the program or in the current folder.
 
 Warnings, errors and crashes are written to `log.txt` in the same folder.
 The `.lock` files there let windows and the web view take turns: at
-saving, and at decoding photos big enough to need gigabytes.
+saving, and at decoding photos big enough to need gigabytes. On Windows
+the `big-decode` ones cannot be deleted while a window or the web view
+that decoded such a photo runs.
 On Windows, an error that stops the program at start-up shows in a message
 box; a folder or file that cannot be opened shows on the start screen.
 
