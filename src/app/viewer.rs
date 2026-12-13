@@ -76,7 +76,7 @@ pub struct Refusal {
 
 /// What a slideshow rebuilt in another order or set of folders takes over
 /// from the old one (see `Viewer::adopt`): the slide on screen, its clock
-/// and view, the pause, and the video player.
+/// and view, the pause, the video player, and which files failed.
 pub struct Carry {
     /// The slide on screen, by its old item number and its file.
     slide: Option<(u32, PathBuf)>,
@@ -88,8 +88,8 @@ pub struct Carry {
     paused_elapsed: Duration,
     shown_at: Option<Instant>,
     view: View,
-    /// When it last failed, for the count of failed files.
-    failed_at: Option<Instant>,
+    /// The files that failed, and when, for the count of failed files.
+    failed: Vec<(PathBuf, Instant)>,
     /// The decodes that came back, which `known` holds the outcome of.
     tried: Vec<Want>,
 }
@@ -258,7 +258,7 @@ impl Viewer {
             paused_elapsed: self.paused_elapsed,
             shown_at: self.shown_at,
             view: self.view,
-            failed_at: id.and_then(|id| self.failed_files.remove(&id)),
+            failed: self.failed_files.drain().map(|(id, at)| (self.src.coll.path(id), at)).collect(),
             tried: std::mem::take(&mut self.tried),
         }
     }
@@ -270,10 +270,22 @@ impl Viewer {
     pub fn adopt(&mut self, c: Carry) {
         self.paused = c.paused;
         self.try_start();
-        let same = match (self.nav.current, &c.slide) {
-            (Some(id), Some((old, path))) if self.src.coll.path(id) == *path => Some((id, *old)),
+        let start = self.nav.current.map(|id| (id, self.src.coll.path(id)));
+        let same = match (&start, &c.slide) {
+            (Some((id, path)), Some((old, was))) if path == was => Some((*id, *old)),
             _ => None,
         };
+        // Files that failed still count, under this slideshow's numbers:
+        // each one joins it when the scan finds it (see `counter`).
+        for (path, at) in c.failed {
+            let id = match &start {
+                Some((id, p)) if *p == path => Some(*id),
+                _ => self.src.coll.preregister(&path),
+            };
+            if let Some(id) = id {
+                self.failed_files.insert(id, at);
+            }
+        }
         self.video = c.video;
         if let Some(Ok(v)) = &mut self.video {
             v.adopt(same.filter(|&(_, old)| v.item == Some(old)).map(|(id, _)| id));
@@ -289,9 +301,6 @@ impl Viewer {
         self.cache.put(id, c.known, &[id], &mut self.graveyard);
         if let Some(p) = c.player {
             self.players.insert(id, p);
-        }
-        if let Some(at) = c.failed_at {
-            self.failed_files.insert(id, at);
         }
         self.shown_at = c.shown_at;
         self.paused_elapsed = c.paused_elapsed;
@@ -1244,6 +1253,35 @@ pub mod tests {
         // Playing again, it is passed by as soon as any failed slide.
         w.apply(Action::TogglePause);
         assert_eq!(w.slide_due(), w.shown_at.map(|t| t + FAILED_SLIDE.min(w.duration())));
+    }
+
+    #[test]
+    fn files_that_failed_still_count_in_a_rebuilt_slideshow_that_has_them() {
+        let dir = folder();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/d.png"), [7u8; 2000]).unwrap();
+        let open = |sort, recursive, at: &str| {
+            let mut s = Session::new(dir.path().to_path_buf(), SourceKind::Folder, sort, 5.0, recursive);
+            s.last_path = Some(dir.path().join(at));
+            Viewer::new(s, &Settings::default(), Arc::new(|| {}), (64, 64))
+        };
+        let mut v = open(Sort::Name, true, "sub/d.png");
+        shown(&mut v);
+        scanned(&mut v);
+        v.apply(Action::First);
+        let at = name(&v);
+        assert!(v.counter().ends_with("1 file failed") && at != "d.png");
+
+        // In another order, from another picture: it counts once found.
+        let mut w = open(Sort::Random, true, &at);
+        w.adopt(v.carry());
+        scanned(&mut w);
+        assert!(w.counter().ends_with("1 file failed"), "{}", w.counter());
+        // Without the subfolder that holds it, it is not in the slideshow.
+        let mut x = open(Sort::Name, false, &at);
+        x.adopt(w.carry());
+        scanned(&mut x);
+        assert!(!x.counter().contains("failed"), "{}", x.counter());
     }
 
     #[test]

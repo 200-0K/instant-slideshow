@@ -382,7 +382,9 @@ impl Viewer {
         for note in coll.stats.notes() {
             s.push_str(&format!("   {note}"));
         }
-        match self.failed_files.len() {
+        // Failures carried over from before a rebuild count once the scan
+        // finds their files in this slideshow (see `Viewer::adopt`).
+        match self.failed_files.keys().filter(|&&id| coll.is_indexed(id) || Some(id) == self.nav.current).count() {
             0 => {}
             1 => s.push_str("   1 file failed"),
             n => s.push_str(&format!("   {} files failed", store::group(n))),
