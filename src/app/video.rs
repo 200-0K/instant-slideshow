@@ -34,6 +34,8 @@ const P_VID: u64 = 7;
 const P_IDLE: u64 = 8;
 /// mpv paused to fill its cache (a network stream).
 const P_CACHE: u64 = 9;
+/// Not observed: read once the file shows its first frame (see `on_property`).
+const P_INTERLACED: u64 = 10;
 
 /// A file that shows nothing this long after it was asked for is given up,
 /// so the slideshow never stops on it; one whose playback stopped this long
@@ -211,6 +213,8 @@ impl Video {
     }
 
     pub fn load(&mut self, id: u32, path: &Path) {
+        // Deinterlacing is for the files that need it (see `on_property`).
+        let _ = self.mpv.command(0, &["set", "deinterlace", "no"]);
         self.item = Some(id);
         self.fresh = false;
         self.pending = Some(path.to_string_lossy().into_owned());
@@ -459,6 +463,16 @@ impl Video {
                 // From now on mpv draws this file: draw its first frame.
                 self.live = vid.parse::<u32>().is_ok();
                 self.frame_due |= self.live;
+                if self.live {
+                    let _ = self.mpv.get(P_INTERLACED, "video-frame-info/interlaced", &Value::Flag(false));
+                }
+            }
+            // Interlaced video (from a camcorder, say) shows combs on what
+            // moves unless deinterlaced.  Not every file: an older libmpv
+            // would filter progressive video too, at a cost in sharpness and
+            // speed.  Asked once: deinterlaced frames say they are not.
+            (P_INTERLACED, Value::Flag(true)) => {
+                let _ = self.mpv.command(0, &["set", "deinterlace", "yes"]);
             }
             _ => {}
         }
