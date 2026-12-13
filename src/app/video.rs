@@ -454,15 +454,12 @@ impl Video {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             (fbo, tex)
         };
-        let id = match self.targets[slot].take() {
-            Some(old) => {
-                // SAFETY: the old framebuffer is ours and unused now.
-                unsafe { gl.delete_framebuffer(old.fbo) };
-                gfx.painter.replace_native_texture(old.id, tex);
-                old.id
-            }
-            None => gfx.painter.register_native_texture(tex),
-        };
+        // The old one goes now: egui's painter would keep a texture it
+        // replaces until the app quits, one per change of frame size.
+        if let Some(old) = self.targets[slot].take() {
+            free(gfx, old);
+        }
+        let id = gfx.painter.register_native_texture(tex);
         self.targets[slot] = Some(Target { fbo, id, size });
         fbo.0.get()
     }
@@ -485,11 +482,17 @@ impl Video {
     pub fn dispose(mut self, gfx: &mut Gfx) {
         self.render = None;
         for t in self.targets.iter_mut().filter_map(Option::take) {
-            // SAFETY: ours, and no longer drawn.
-            unsafe { gfx.gl.delete_framebuffer(t.fbo) };
-            gfx.painter.free_texture(t.id);
+            free(gfx, t);
         }
     }
+}
+
+/// Delete a framebuffer and its texture.  A frame already drawn with the
+/// texture is unaffected: OpenGL deletes it once that frame is done with it.
+fn free(gfx: &mut Gfx, t: Target) {
+    // SAFETY: ours; egui looks texture ids up afresh each frame.
+    unsafe { gfx.gl.delete_framebuffer(t.fbo) };
+    gfx.painter.free_texture(t.id);
 }
 
 /// libmpv expects OpenGL's default state for these; egui leaves them changed.

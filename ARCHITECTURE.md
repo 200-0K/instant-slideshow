@@ -113,7 +113,8 @@ a damaged or hostile file costs one slide, not the app.
   for free. Longer ones are *streamed*: the decoder runs a bounded channel
   ahead of playback and decodes the file again for each loop. Frames are
   never dropped.
-- Video is mpv's business; it draws into two framebuffers of ours.
+- Video is mpv's business; it draws into two framebuffers of ours, made
+  again (the old texture deleted at once) when the frame size changes.
 
 **Video through libmpv, loaded on demand.** `media/mpv.rs` binds the few
 functions used, through `libloading`, when the first video appears. mpv
