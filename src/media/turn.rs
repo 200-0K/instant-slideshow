@@ -261,15 +261,20 @@ fn unusable(why: impl std::fmt::Display) {
 /// user's own, unlike a shared /tmp, where another user's file could be in
 /// the way.
 fn folder() -> Option<PathBuf> {
+    // Tests keep out of the user's real settings folder.
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join(format!("instant-slideshow-test-{}", std::process::id())));
+    }
+    settings_folder()
+}
+
+fn settings_folder() -> Option<PathBuf> {
     Some(crate::store::Store::default_location()?.path().parent()?.to_path_buf())
 }
 
 /// The turn's lock file (`at` 0), or a place in line.
 fn name(at: usize) -> String {
-    // Tests keep to files of their own, so that a slideshow running
-    // meanwhile never holds them up.
-    let stem = if cfg!(test) { format!("big-decode-{}", std::process::id()) } else { "big-decode".into() };
-    if at == 0 { format!("{stem}.lock") } else { format!("{stem}.{at}.lock") }
+    if at == 0 { "big-decode.lock".into() } else { format!("big-decode.{at}.lock") }
 }
 
 /// Tests that take the turn run one at a time (the turn is the whole
@@ -297,6 +302,7 @@ impl Drop for Serial {
                 let path = folder.join(name(at));
                 let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
             }
+            let _ = std::fs::remove_dir(&folder);
         }
     }
 }
@@ -519,7 +525,7 @@ pub(crate) mod tests {
         // Where any process that shows the user's slideshows looks, whether
         // or not it has a runtime folder (XDG_RUNTIME_DIR).
         let settings = crate::store::Store::default_location().unwrap();
-        assert_eq!(folder().as_deref(), settings.path().parent());
+        assert_eq!(settings_folder().as_deref(), settings.path().parent());
     }
 
     #[cfg(unix)]

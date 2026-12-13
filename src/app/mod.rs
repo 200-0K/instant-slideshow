@@ -740,6 +740,14 @@ impl App {
             // once the first frame is up, so they never delay it.
             self.fonts_loaded = true;
             gfx.egui.add_font_provider(Arc::new(egui_system_font_provider::SystemFontProvider::new()));
+            // A note given at launch (several paths on the command line)
+            // counts from when it can first be seen, not from before the
+            // window existed.
+            if let Screen::Viewer(v) = &mut self.screen
+                && let Some((_, at)) = &mut v.toast
+            {
+                *at = Instant::now();
+            }
         }
         if picture && !self.first_picture {
             self.first_picture = true;
