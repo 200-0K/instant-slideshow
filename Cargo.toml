@@ -72,3 +72,11 @@ overflow-checks = false
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# rav1d 1.1.0, the newest on crates.io, panics inside an extern "C" function
+# on some damaged AV1 data (an unwrap of a missing frame header in
+# rav1d_submit_frame's error path), which aborts the whole app.  Upstream
+# fixed it in 6c6f463; this is the 1.1.1 that carries the fix, until it is
+# published.
+[patch.crates-io]
+rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "1cdd04065421c51acf1900a5fbb03dcd4da344ed" }

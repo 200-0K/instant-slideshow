@@ -431,10 +431,7 @@ fn decode_raw(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
 
 fn decode_avif(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
     let data = std::fs::read(path).map_err(err)?;
-    // The AV1 decoder allocates whatever size the stream claims.
-    let av1 = avif_parse::read_avif(&mut &data[..]).and_then(|a| a.primary_item_metadata()).map_err(err)?;
-    let claimed = (av1.max_frame_width.get(), av1.max_frame_height.get());
-    check_alloc(u64::from(claimed.0) * u64::from(claimed.1) * 4, claimed)?;
+    check_avif_claims(&avif_parse::read_avif(&mut &data[..]).map_err(err)?)?;
     let img = avif_decode::Decoder::from_avif(&data).map_err(err)?.to_image().map_err(err)?;
     let px = match img {
         avif_decode::Image::Rgb8(i) => {
@@ -468,6 +465,19 @@ fn decode_avif(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
     // The decoder ignores the container's rotation and mirroring, which is
     // where converters put a phone photo's orientation.
     upright(px, stored, bound, &heif::transforms(&data))
+}
+
+/// The AV1 decoder allocates whatever size a stream claims, and the colour
+/// and the alpha image are separate streams.  Above 8 bits the decoder's
+/// output has two bytes a sample.
+fn check_avif_claims(avif: &avif_parse::AvifData) -> Result<()> {
+    let alpha = avif.alpha_item_metadata().map_err(err)?;
+    for m in std::iter::once(avif.primary_item_metadata().map_err(err)?).chain(alpha) {
+        let (w, h) = (m.max_frame_width.get(), m.max_frame_height.get());
+        let sample = if m.bit_depth > 8 { 2 } else { 1 };
+        check_alloc(u64::from(w) * u64::from(h) * 4 * sample, (w, h))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -574,6 +584,16 @@ mod tests {
         let path = dir.path().join("huge.jpg");
         std::fs::write(&path, &jpeg).unwrap();
         assert!(decode(&path, Format::Jpeg, Some((1920, 1080))).is_err());
+        // A 64x64 AVIF whose alpha stream claims 65535x65535: the colour
+        // stream alone passes.
+        assert!(too_large(decode(&fixture("huge_alpha.avif"), Format::Avif, Some((1920, 1080)))));
+    }
+
+    #[test]
+    fn damaged_avif_fails_without_aborting() {
+        // Three bits flipped in the AV1 data of a 64x64 RGBA AVIF: rav1d
+        // 1.1.0 panicked inside its C API on this, which aborts.
+        assert!(decode(&fixture("damaged.avif"), Format::Avif, Some((1920, 1080))).is_err());
     }
 
     #[test]

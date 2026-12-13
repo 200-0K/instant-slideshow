@@ -204,7 +204,7 @@ common change has one place to start:
 - the scanner against real temporary trees (links, unreadable folders);
 - list parsing (encodings and code pages, cleaned and relative lines);
 - decoders (orientation in every container, scaled JPEG, size limits,
-  animations and their loop lengths, truncated files);
+  animations and their loop lengths, truncated and damaged files);
 - the loader's queue replacement;
 - the store's edits, backup copy and legacy import, checkpoint merges and
   settings changes, and session summaries;
