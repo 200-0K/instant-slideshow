@@ -1099,16 +1099,24 @@ fn resize_icon(d: ResizeDirection) -> CursorIcon {
 }
 
 /// The character a key stands for in shortcuts.  Mostly the one it types,
-/// so on QWERTZ or AZERTY the key labelled Z is Z.  But the digit row is
-/// always its digits (AZERTY types & é " à there without Shift), and a key
-/// that types no Latin character (Russian, Greek, Arabic, Hebrew layouts)
-/// is the letter at its place on a US keyboard, as in other programs.
+/// so on QWERTZ or AZERTY the key labelled Z is Z, and the zoom and slide
+/// time marks (+ - _ = [ ]) are wherever the layout types them, even on
+/// the digit row (AZERTY's -, AltGr+8 for [ on QWERTZ).  Otherwise the
+/// digit row is its digits (AZERTY types & é " à there without Shift).  A
+/// key that types no Latin character (Russian, Greek, Arabic, Hebrew
+/// layouts), or a dead key (AZERTY's ^), is the one at its place on a US
+/// keyboard, as in other programs.
 fn shortcut_char(key: &Key, place: PhysicalKey) -> Option<char> {
-    let Key::Character(s) = key else { return None };
+    let at = key_place(place);
+    let s = match key {
+        Key::Character(s) => s,
+        Key::Dead(_) => return at,
+        _ => return None,
+    };
     let mut chars = s.chars().flat_map(char::to_lowercase);
     let typed = chars.next().filter(|_| chars.next().is_none());
-    let at = key_place(place);
     match typed {
+        Some(c @ ('+' | '-' | '_' | '=' | '[' | ']')) => Some(c),
         _ if at.is_some_and(|c| c.is_ascii_digit()) => at,
         Some(c) if c.is_ascii() => Some(c),
         _ => at,
@@ -1394,7 +1402,31 @@ mod tests {
         assert_eq!(shortcut("é", KeyCode::Digit2), Some('2'));
         assert_eq!(shortcut("\"", KeyCode::Digit3), Some('3'));
         assert_eq!(shortcut("à", KeyCode::Digit0), Some('0'));
+        assert_eq!(shortcut("(", KeyCode::Digit5), Some('5'));
         assert_eq!(shortcut("1", KeyCode::Numpad1), Some('1'));
+    }
+
+    #[test]
+    fn zoom_and_slide_time_marks_are_where_the_layout_types_them() {
+        // AZERTY: - and _ on the digit row, AltGr+5 for [.
+        assert_eq!(shortcut("-", KeyCode::Digit6), Some('-'));
+        assert_eq!(shortcut("_", KeyCode::Digit8), Some('_'));
+        assert_eq!(shortcut("[", KeyCode::Digit5), Some('['));
+        // QWERTZ: AltGr+8 and AltGr+9; its ] key types +.
+        assert_eq!(shortcut("[", KeyCode::Digit8), Some('['));
+        assert_eq!(shortcut("]", KeyCode::Digit9), Some(']'));
+        assert_eq!(shortcut("+", KeyCode::BracketRight), Some('+'));
+        // Czech + on Digit1; Swiss German Shift+1 and Shift+0.
+        assert_eq!(shortcut("+", KeyCode::Digit1), Some('+'));
+        assert_eq!(shortcut("=", KeyCode::Digit0), Some('='));
+        assert_eq!(shortcut(")", KeyCode::Minus), Some(')'));
+    }
+
+    #[test]
+    fn dead_keys_are_the_key_at_their_place() {
+        let dead = |c, place| super::shortcut_char(&Key::Dead(Some(c)), PhysicalKey::Code(place));
+        assert_eq!(dead('^', KeyCode::BracketLeft), Some('[')); // AZERTY
+        assert_eq!(dead('`', KeyCode::Backquote), None);
     }
 
     #[test]

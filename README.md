@@ -103,7 +103,8 @@ on Windows. Of several dropped at once, the first opens.
 The keys work in any keyboard layout. Letters are the ones on the keys,
 except with a layout that has no Latin letters (Russian, Greek, Arabic and
 so on): there, press the keys where the letters are on an English keyboard.
-The number keys work without Shift, also on AZERTY.
+The number keys work without Shift, also on AZERTY, and `+` `-` `[` `]`
+wherever the layout types them (AltGr+8 for `[` on a German keyboard, say).
 
 USB sticks, memory cards and network drives have no Recycle Bin on Windows:
 there, Delete asks before it deletes the file for good, which cannot be
