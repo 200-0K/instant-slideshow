@@ -246,13 +246,21 @@ struct Click {
     /// it, as where it was in the window says nothing about the next press.
     pos: Option<egui::Pos2>,
     hit: Hit,
-    /// Its click took away what it hit: it showed the other screen, or
-    /// moved the window.  The rest of its burst lands on something the user
+    /// Its click took away what it hit: it showed the other screen, moved
+    /// the window, took its row off the list, or closed the menu, list or
+    /// panel it was in.  The rest of its burst lands on something the user
     /// never aimed at, so it goes nowhere, not even to egui.
     away: bool,
 }
 
 impl Click {
+    /// A burst whose rest goes nowhere, wherever the pointer is: at `at`
+    /// what lay under the pointer went away, as the window moved or a
+    /// dialog over it closed (see `away`).
+    fn nowhere(at: Instant) -> Click {
+        Click { at, pos: None, hit: Hit::Control, away: true }
+    }
+
     /// Whether a press at `at`, `pos` is the next of this one's burst: soon
     /// after it, and close to it unless the window moved since.
     fn followed_by(&self, at: Instant, pos: Option<egui::Pos2>) -> bool {
@@ -721,6 +729,7 @@ impl App {
         let mut cmds = Vec::new();
         let win = WinState { fullscreen: gfx.window.fullscreen().is_some() };
         let mut picture = false;
+        let menu = egui::Popup::is_any_open(&gfx.egui);
         let out = match &mut self.screen {
             Screen::Viewer(v) => {
                 v.prepare(gfx);
@@ -733,6 +742,10 @@ impl App {
                 gfx.frame(|ui| picker.ui(ui, state, &mut cmds, win.fullscreen))
             }
         };
+        // A click closed the menu or list that was open.
+        if menu && !egui::Popup::is_any_open(&gfx.egui) && gfx.egui.input(|i| i.pointer.primary_clicked()) {
+            closed_menu(&mut self.last_click);
+        }
         self.egui_repaint =
             if out.repaint_after == Duration::ZERO { Some(Instant::now()) } else { Instant::now().checked_add(out.repaint_after) };
         if !self.fonts_loaded {
@@ -757,13 +770,7 @@ impl App {
             b.on_frame(Instant::now(), v.current(), v.position(), picture);
         }
         for c in cmds {
-            // Another screen, or the window moved: what the click hit is
-            // gone from under the pointer (see `Click::away`).
-            let away = match c {
-                Cmd::Fullscreen => Some(true),
-                Cmd::Picker | Cmd::Resume(_) | Cmd::Restart(_) => Some(false),
-                _ => None,
-            };
+            let away = takes_away(&c);
             self.run(c, event_loop);
             if let Some(moved) = away {
                 took_away(&mut self.last_click, moved);
@@ -1179,10 +1186,9 @@ impl App {
 /// press and close to it, it is the second of a double click.  On the
 /// picture, that toggles fullscreen and leaves the slide as it is, video
 /// and clock included, whether the first press hit the picture or only
-/// brought the window to the front or closed a menu.  A burst that began on
-/// a control (or with a tap) does nothing here, however long it goes on:
-/// after a click on the menu's Rotate, which closes the menu, the rest of a
-/// triple click lands on the picture.
+/// brought the window to the front or closed a menu; the rest of the burst
+/// goes nowhere, as the window moved under it.  A burst that began on a
+/// control (or with a tap) does nothing here, however long it goes on.
 ///
 /// A single press on the picture steps back, but only once the time for a
 /// second press has passed, so that a double click never shows the slide
@@ -1198,6 +1204,8 @@ fn left_press(last: &mut Option<Click>, v: Option<&mut Viewer>, at: Instant, pos
         }
         (Some(_), Some(v)) if hit != Hit::Control => {
             v.back_at = None;
+            // Fullscreen moves the window under the pointer.
+            *last = Some(Click::nowhere(at));
             Pressed::Double
         }
         (_, v) => {
@@ -1232,8 +1240,22 @@ fn tap_action(x: f32, width: f32, chrome: bool) -> Option<Action> {
     }
 }
 
-/// The click `last` remembers showed the other screen, or (`moved`) moved
-/// the window: what it hit is gone from under the pointer.
+/// Whether a click that asks for `cmd` takes away what it hit (see
+/// `Click::away`), and whether (true) it moves the window under the
+/// pointer: another screen, fullscreen, the row taken off the list (the
+/// next moves up into its place), or the scrubber shown or closed.  A
+/// button that stays where it is keeps its burst: a double-click on Pause
+/// pauses and plays again.
+fn takes_away(cmd: &Cmd) -> Option<bool> {
+    match cmd {
+        Cmd::Fullscreen => Some(true),
+        Cmd::Picker | Cmd::Resume(_) | Cmd::Restart(_) | Cmd::Forget(_) | Cmd::View(Action::ToggleScrubber) => Some(false),
+        _ => None,
+    }
+}
+
+/// The click `last` remembers took away what it hit (see `Click::away`),
+/// and (`moved`) moved the window under the pointer.
 fn took_away(last: &mut Option<Click>, moved: bool) {
     if let Some(c) = last {
         c.away = true;
@@ -1241,6 +1263,23 @@ fn took_away(last: &mut Option<Click>, moved: bool) {
             c.pos = None;
         }
     }
+}
+
+/// The click `last` remembers closed the menu or list it was in, as a
+/// choice in one does: the choice is gone from under the pointer.  A press
+/// beside the menu that only closed it (`Hit::Window`) leaves the picture
+/// there, and may begin a double click.
+fn closed_menu(last: &mut Option<Click>) {
+    if last.as_ref().is_some_and(|c| c.hit == Hit::Control) {
+        took_away(last, false);
+    }
+}
+
+/// A dialog's answer came at `at`.  The dialog closed over the window a
+/// moment before, with the click that answered it: the rest of that
+/// click's burst goes nowhere, whatever lies under the pointer now.
+fn answered(last: &mut Option<Click>, at: Instant) {
+    *last = Some(Click::nowhere(at));
 }
 
 /// A finger came down at `at`, `pos`: whether it goes nowhere (see
@@ -1444,6 +1483,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         while let Ok(answer) = self.answers.1.try_recv() {
             self.asking = false;
+            answered(&mut self.last_click, Instant::now());
             if let Some(c) = answer {
                 self.run(c, event_loop);
             }
@@ -1602,7 +1642,9 @@ mod tests {
     use egui::pos2;
     use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
-    use super::{DOUBLE_CLICK, Hit, Pressed, lands_away, left_press, tap_action, took_away, touch_down};
+    use super::{
+        Cmd, DOUBLE_CLICK, Hit, Pressed, answered, closed_menu, lands_away, left_press, takes_away, tap_action, took_away, touch_down,
+    };
     use crate::app::viewer::Action;
     use crate::app::viewer::tests::{folder, name, scanned, shown, viewer};
     use crate::collection::Sort;
@@ -1612,11 +1654,11 @@ mod tests {
         let dir = folder();
         let mut v = viewer(dir.path(), Sort::Name, "b.png");
         shown(&mut v);
-        let mut last = None;
         for paused in [false, true] {
             if paused {
                 v.apply(Action::TogglePause);
             }
+            let mut last = None;
             let (clock, elapsed) = (v.shown_at, v.paused_elapsed());
             let t = Instant::now();
             assert_eq!(left_press(&mut last, Some(&mut v), t, Some(pos2(300.0, 200.0)), Hit::Picture), Pressed::Picture);
@@ -1634,12 +1676,18 @@ mod tests {
     enum Input {
         /// A left press at x (y is 200) that hit this, in the slideshow.
         Press(Hit, u64, f32),
-        /// A left press on Continue or Start over, which opened the
-        /// slideshow.
+        /// A left press at x where a control is, which must go nowhere
+        /// (false) or reach the control (true).
+        Aimed(u64, f32, bool),
+        /// A left press on a control of the start screen.
         StartScreen(u64, f32),
-        /// The click of the press before showed the other screen, or (true)
-        /// moved the window.
-        Took(bool),
+        /// The click of the press or tap before asked for this.
+        Clicked(Cmd),
+        /// The click of the press or tap before closed the menu or list it
+        /// was in.
+        ClosedMenu,
+        /// A dialog's answer came: a folder or file to open, or none.
+        Answer(u64),
         /// A tap at x on the picture, in a window 1280 wide, with the
         /// controls showing.
         Tap(u64, f32),
@@ -1652,7 +1700,7 @@ mod tests {
     #[test]
     fn presses_step_back_or_go_fullscreen_as_the_user_meant() {
         use Hit::{Control, Picture, Window};
-        use Input::{Do, Press, StartScreen, Tap, TapControl, Took};
+        use Input::{Aimed, Answer, Clicked, ClosedMenu, Do, Press, StartScreen, Tap, TapControl};
         let dir = folder();
         for (name, grey) in [("d.png", 60), ("e.png", 180)] {
             image::GrayImage::from_pixel(256, 256, image::Luma([grey])).save(dir.path().join(name)).unwrap();
@@ -1680,47 +1728,84 @@ mod tests {
             ("d.png", vec![Press(Picture, 0, 300.0), Press(Control, 100, 600.0)], "d.png", false),
             // The second press of a double click on Continue or Start over
             // lands on the slideshow they opened.
-            ("d.png", vec![StartScreen(0, 300.0), Press(Picture, 120, 301.0)], "d.png", false),
-            ("d.png", vec![StartScreen(0, 300.0), Press(Picture, 120, 301.0), Press(Picture, 600, 301.0)], "c.png", false),
-            ("d.png", vec![StartScreen(0, 300.0), Press(Picture, 120, 500.0)], "c.png", false),
+            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 120, 301.0)], "d.png", false),
+            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 120, 301.0), Press(Picture, 600, 301.0)], "c.png", false),
+            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Restart(0)), Press(Picture, 120, 500.0)], "c.png", false),
             ("d.png", vec![Press(Control, 0, 300.0), Press(Control, 120, 300.0)], "d.png", false),
             // A burst that began there does nothing, however long.
-            ("d.png", vec![StartScreen(0, 300.0), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0)], "d.png", false),
-            ("d.png", vec![StartScreen(0, 300.0), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0), Press(Picture, 450, 300.0)], "d.png", false),
-            ("d.png", vec![StartScreen(0, 300.0), Press(Picture, 300, 301.0), Press(Picture, 600, 301.0), Press(Picture, 900, 301.0)], "d.png", false),
-            // Nor does one that began on a control which then went away
-            // (a menu's Rotate), leaving the picture under the pointer.
+            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0)], "d.png", false),
+            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0), Press(Picture, 450, 300.0)], "d.png", false),
+            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 300, 301.0), Press(Picture, 600, 301.0), Press(Picture, 900, 301.0)], "d.png", false),
+            // Nor does one that began on a control which then went away by
+            // itself (the video bar, as the video's slide ends).
             ("d.png", vec![Press(Control, 0, 300.0), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0)], "d.png", false),
             ("d.png", vec![Press(Control, 0, 300.0), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0), Press(Picture, 450, 300.0)], "d.png", false),
             // The top bar's fullscreen button moves the window under the
             // pointer: the rest of the burst lands elsewhere in it.
-            ("d.png", vec![Press(Control, 0, 1218.0), Took(true), Press(Picture, 120, 1378.0)], "d.png", false),
-            ("d.png", vec![Press(Control, 0, 1218.0), Took(true), Press(Picture, 120, 1378.0), Press(Picture, 240, 1379.0)], "d.png", false),
-            ("d.png", vec![Press(Control, 0, 1218.0), Took(true), Press(Control, 120, 1378.0), Press(Picture, 240, 1378.0)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 1218.0), Clicked(Cmd::Fullscreen), Press(Picture, 120, 1378.0)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 1218.0), Clicked(Cmd::Fullscreen), Press(Picture, 120, 1378.0), Press(Picture, 240, 1379.0)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 1218.0), Clicked(Cmd::Fullscreen), Press(Control, 120, 1378.0), Press(Picture, 240, 1378.0)], "d.png", false),
             // So does a double click on the bar, for a triple click.
-            ("d.png", vec![Press(Control, 0, 300.0), Press(Control, 120, 300.0), Took(true), Press(Picture, 240, 460.0)], "d.png", false),
-            ("d.png", vec![Press(Control, 0, 1218.0), Took(true), Press(Picture, 600, 1378.0)], "c.png", false),
+            ("d.png", vec![Press(Control, 0, 300.0), Press(Control, 120, 300.0), Clicked(Cmd::Fullscreen), Press(Picture, 240, 460.0)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 1218.0), Clicked(Cmd::Fullscreen), Press(Picture, 600, 1378.0)], "c.png", false),
             // A press that brought the window to the front or closed a menu
             // does only that, but can begin a double click.
             ("d.png", vec![Press(Window, 0, 300.0)], "d.png", false),
             ("d.png", vec![Press(Window, 0, 300.0), Press(Picture, 120, 302.0)], "d.png", true),
+            ("d.png", vec![Press(Window, 0, 300.0), ClosedMenu, Press(Picture, 120, 302.0)], "d.png", true),
             ("d.png", vec![Press(Window, 0, 300.0), Press(Window, 120, 302.0)], "d.png", true),
             ("d.png", vec![Press(Window, 0, 300.0), Press(Picture, 120, 500.0)], "c.png", false),
             ("d.png", vec![Press(Window, 0, 300.0), Press(Picture, 500, 300.0)], "c.png", false),
             // Zoomed in, a press pans; two still go fullscreen.
             ("d.png", vec![Do(Action::Zoom(2.0, None), 0), Press(Picture, 10, 300.0)], "d.png", false),
             ("d.png", vec![Do(Action::Zoom(2.0, None), 0), Press(Picture, 10, 300.0), Press(Picture, 130, 300.0)], "d.png", true),
-            // Pairs on the picture: a triple click is a double and a single.
-            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 300.0), Press(Picture, 240, 300.0)], "c.png", true),
-            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 300.0), Press(Picture, 240, 300.0), Press(Picture, 360, 300.0)], "d.png", false),
+            // A double click on the picture moves the window under the
+            // pointer too: the rest of the burst goes nowhere, not even to
+            // the Close button now where the picture was in fullscreen.
+            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 300.0), Press(Picture, 240, 300.0)], "d.png", true),
+            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 300.0), Press(Picture, 240, 300.0), Press(Picture, 360, 300.0)], "d.png", true),
+            ("d.png", vec![Press(Picture, 0, 1414.0), Press(Picture, 300, 1414.0), Aimed(600, 1254.0, false)], "d.png", true),
+            ("d.png", vec![Press(Picture, 0, 1414.0), Press(Picture, 300, 1414.0), Aimed(600, 1255.0, false), Aimed(900, 1255.0, false)], "d.png", true),
+            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 300.0), Press(Picture, 600, 300.0)], "c.png", true),
+            // A dialog closes over the window with the click that answered
+            // it: the rest of a double click on its Open or Cancel goes
+            // nowhere, on the slideshow opened or the start screen.
+            ("d.png", vec![Answer(0), Press(Picture, 300, 640.0)], "d.png", false),
+            ("d.png", vec![Answer(0), Press(Picture, 200, 640.0), Press(Picture, 500, 641.0)], "d.png", false),
+            ("d.png", vec![Answer(0), Press(Picture, 300, 640.0), Press(Picture, 900, 640.0)], "c.png", false),
+            ("d.png", vec![Answer(0), Press(Picture, 450, 640.0)], "c.png", false),
+            ("d.png", vec![Answer(0), Aimed(250, 1000.0, false)], "d.png", false),
+            // A recent slideshow's X takes its row off the list, and the next
+            // moves up under the pointer: slow double and triple clicks
+            // remove one row.
+            ("d.png", vec![StartScreen(0, 1250.0), Clicked(Cmd::Forget(1)), Aimed(350, 1250.0, false)], "d.png", false),
+            ("d.png", vec![StartScreen(0, 1250.0), Clicked(Cmd::Forget(1)), Aimed(150, 1250.0, false), Aimed(300, 1250.0, false)], "d.png", false),
+            ("d.png", vec![StartScreen(0, 1250.0), Clicked(Cmd::Forget(1)), Aimed(300, 1250.0, false), Aimed(600, 1250.0, false)], "d.png", false),
+            ("d.png", vec![StartScreen(0, 1250.0), Clicked(Cmd::Forget(1)), Aimed(150, 1250.0, false), Aimed(600, 1250.0, true)], "d.png", false),
+            // A choice in a menu or list closes it: the rest of a double
+            // click on one (Delete, say) goes nowhere, not to the seek bar,
+            // the volume or the scrubber under it, nor to Continue under the
+            // start screen's Order list.
+            ("d.png", vec![Press(Control, 0, 640.0), ClosedMenu, Aimed(300, 640.0, false)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 1190.0), ClosedMenu, Aimed(300, 1190.0, false)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 400.0), ClosedMenu, Aimed(150, 400.0, false), Aimed(300, 400.0, false)], "d.png", false),
+            ("d.png", vec![StartScreen(0, 150.0), ClosedMenu, Aimed(250, 150.0, false)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 300.0), ClosedMenu, Press(Picture, 150, 301.0), Press(Picture, 600, 301.0)], "c.png", false),
+            // The scrubber shown or closed takes the burst too; a button that
+            // stays (Pause) keeps it.
+            ("d.png", vec![Press(Control, 0, 640.0), Clicked(Cmd::View(Action::ToggleScrubber)), Aimed(150, 640.0, false)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 1100.0), Clicked(Cmd::View(Action::TogglePause)), Aimed(150, 1100.0, true)], "d.png", false),
             // Taps follow the same rule.  The second tap of a double tap on
-            // Start over (69% across) or Continue (63%), or on the
-            // fullscreen button, neither steps nor pauses.
-            ("d.png", vec![TapControl(0, 889.0), Took(false), Tap(120, 889.0)], "d.png", false),
-            ("d.png", vec![TapControl(0, 803.0), Took(false), Tap(120, 803.0)], "d.png", false),
-            ("d.png", vec![TapControl(0, 803.0), Took(false), Tap(120, 803.0), Tap(240, 804.0)], "d.png", false),
-            ("d.png", vec![TapControl(0, 1218.0), Took(true), Tap(120, 1378.0)], "d.png", false),
-            ("d.png", vec![TapControl(0, 803.0), Took(false), Tap(500, 1000.0)], "e.png", false),
+            // Start over (69% across) or Continue (63%), on the fullscreen
+            // button, on an X or on a menu's choice neither steps nor pauses.
+            ("d.png", vec![TapControl(0, 889.0), Clicked(Cmd::Restart(0)), Tap(120, 889.0)], "d.png", false),
+            ("d.png", vec![TapControl(0, 803.0), Clicked(Cmd::Resume(0)), Tap(120, 803.0)], "d.png", false),
+            ("d.png", vec![TapControl(0, 803.0), Clicked(Cmd::Resume(0)), Tap(120, 803.0), Tap(240, 804.0)], "d.png", false),
+            ("d.png", vec![TapControl(0, 1218.0), Clicked(Cmd::Fullscreen), Tap(120, 1378.0)], "d.png", false),
+            ("d.png", vec![TapControl(0, 803.0), Clicked(Cmd::Resume(0)), Tap(500, 1000.0)], "e.png", false),
+            ("d.png", vec![TapControl(0, 1000.0), Clicked(Cmd::Forget(0)), Tap(150, 1000.0)], "d.png", false),
+            ("d.png", vec![TapControl(0, 640.0), ClosedMenu, Tap(150, 640.0)], "d.png", false),
+            ("d.png", vec![TapControl(0, 1000.0), ClosedMenu, Tap(150, 1000.0), Tap(300, 1000.0)], "d.png", false),
             // Quick taps on the picture step each time; a press made of a
             // tap does nothing more.
             ("c.png", vec![Tap(0, 1000.0), Tap(150, 1001.0)], "e.png", false),
@@ -1746,12 +1831,30 @@ mod tests {
                         }
                         end = at(ms);
                     }
-                    StartScreen(ms, x) => {
-                        assert_eq!(left_press(&mut last, None, at(ms), Some(pos2(x, 200.0)), Control), Pressed::Other);
-                        took_away(&mut last, false);
+                    Aimed(ms, x, reaches) => {
+                        v.pump(None, at(ms));
+                        let pos = Some(pos2(x, 200.0));
+                        let nowhere = lands_away(&mut last, at(ms), pos);
+                        assert_eq!(!nowhere, reaches, "row {row} at {ms} ms");
+                        if !nowhere {
+                            left_press(&mut last, Some(&mut v), at(ms), pos, Control);
+                        }
                         end = at(ms);
                     }
-                    Took(moved) => took_away(&mut last, moved),
+                    StartScreen(ms, x) => {
+                        assert_eq!(left_press(&mut last, None, at(ms), Some(pos2(x, 200.0)), Control), Pressed::Other);
+                        end = at(ms);
+                    }
+                    Clicked(cmd) => {
+                        if let Some(moved) = takes_away(&cmd) {
+                            took_away(&mut last, moved);
+                        }
+                    }
+                    ClosedMenu => closed_menu(&mut last),
+                    Answer(ms) => {
+                        answered(&mut last, at(ms));
+                        end = at(ms);
+                    }
                     Tap(ms, x) | TapControl(ms, x) => {
                         v.pump(None, at(ms));
                         if !touch_down(&mut last, at(ms), pos2(x, 200.0))

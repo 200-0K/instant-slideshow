@@ -351,9 +351,13 @@ common change has one place to start:
   slide, its clock and its pause as they were, also after a press that
   only brought the window to the front or closed a menu; a single click
   stepping back once, after the double-click time, or at once when
-  another move comes first; and a burst of presses or taps that began on
+  another move comes first; a burst of presses or taps that began on
   a control (Continue, a menu item, the fullscreen button, the bar) doing
-  nothing however long, also when the window moved under it (`app/mod.rs`);
+  nothing however long, also when the window moved under it; and the rest
+  of a burst going nowhere once its click took away what it hit: the
+  window moved (also by a double-click on the picture), another screen, a
+  recent row removed, a menu, list or the scrubber closed, or a dialog
+  closed over the window (`app/mod.rs`);
 - the controls taking the pointer only where they are drawn, a tap
   setting the volume, and messages and toasts wrapped to the window, clear
   of each other (`app/chrome.rs`), and the start screen's help line staying

@@ -235,8 +235,9 @@ fn recent_row(ui: &mut egui::Ui, i: usize, s: &Session, out: &mut Vec<Cmd>) {
             // is shortened to fit it.
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // The second click of a double-click would remove the
-                    // row that moves up under the pointer.
+                    // The rest of a double or triple click would remove the
+                    // row that moves up under the pointer: it goes nowhere
+                    // (see `Click::away`), and egui's count says so too.
                     let x = reveal(icon_button(ui, Icon::Remove, "Remove from this list"));
                     if x.clicked() && !x.double_clicked() {
                         out.push(Cmd::Forget(i));
