@@ -1400,31 +1400,46 @@
   // -- session sync --
 
   let sessionTimer = 0;
+  let sessionDue = 0;     // when the save waited for goes out at the latest
   // What the last save described.  Keyed on the list, its version and the
   // duration as well as the index: the same index in another list, or after
   // a delete, is a different slide and must still be saved.
   let lastSent = '';
 
+  // A save goes out once the slides rest for a moment, but at least every
+  // few seconds while they move on faster: its answer is how a page that
+  // has every slide's details learns that a delete elsewhere renumbered
+  // them.
   function scheduleSessionSave() {
     clearTimeout(sessionTimer);
-    sessionTimer = setTimeout(() => flushSession(false), 1200);
+    const now = performance.now();
+    if (!sessionDue) sessionDue = now + 2400;
+    sessionTimer = setTimeout(() => flushSession(false), Math.min(1200, sessionDue - now));
   }
 
   function flushSession(keepalive) {
     clearTimeout(sessionTimer);
+    sessionDue = 0;
     if (!state.id || !state.total) return null;
     const duration = state.durationMs / 1000;
     const key = [state.id, state.sort, state.version, state.index, duration].join('|');
     if (key === lastSent) return null;
     lastSent = key;
-    // No version: a position save is index-based and is kept even if the
-    // mapping just moved on (the server would otherwise refuse it).  The
-    // duration only goes along once changed here, so a value changed on the
-    // PC meanwhile isn't overwritten by the one this page loaded with.
-    const body = { id: state.id, sort: state.sort, i: state.index };
+    // No version: the save is kept even if the mapping just moved on (the
+    // server would otherwise refuse it).  It names the file on screen, which
+    // the server saves wherever it is now, the index standing in until the
+    // slide's details have come.  The duration only goes along once changed
+    // here, so a value changed on the PC meanwhile isn't overwritten by the
+    // one this page loaded with.
+    const id = state.id, version = state.version;
+    const shown = state.items.get(state.index);
+    const body = { id, sort: state.sort, i: state.index };
+    if (shown) body.at = shown.path;
     if (state.durationDirty) body.duration = duration;
-    return post('/api/session', body, { keepalive: !!keepalive })
-      .catch(() => { if (lastSent === key) lastSent = ''; });    // retried by the next flush
+    return post('/api/session', body, { keepalive: !!keepalive }).then((data) => {
+      // Renumbered elsewhere: stay on the file on screen, as after a 409.
+      if (data.version !== version && viewerOpen && state.id === id && state.version === version) reloadPlaylist();
+    }, () => { if (lastSent === key) lastSent = ''; });    // retried by the next flush
   }
 
   window.addEventListener('pagehide', () => flushSession(true));

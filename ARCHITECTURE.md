@@ -190,9 +190,14 @@ so positions mean the same file in both.
   carries a stale version gets 409, rather than trashing whatever now sits
   at that position; the slide leaves the playlist before its file goes to
   the trash, so a second delete of it gets 409 too. The page then reloads
-  the playlist, naming the file it shows, and stays on that file. A file id
-  holds until the playlist is built again, so a delete or undo elsewhere
-  does not cut off a video that is playing.
+  the playlist, naming the file it shows, and stays on that file. A page
+  that already has every slide's details asks for nothing that could get a
+  409, so its position saves, which go out at least every few seconds
+  while the slides move on, are answered with the version, and a new one
+  makes it reload the same way. A save names the file on screen, which is
+  saved wherever it now is. A file id holds until the playlist is built
+  again, so a delete or undo elsewhere does not cut off a video that is
+  playing.
 - **Gone files.** A file that is no longer there to delete (another program
   deleted or moved it) leaves the playlist with nothing to undo, as in the
   window.
@@ -319,9 +324,9 @@ common change has one place to start:
   a failed delete left in the home trash or the disk's own removed, and
   trash errors said plainly, without Windows' item paths (`app/ops.rs`);
 - the server's range parsing, tokens and ids, deletes and undos across
-  rescans, a delete of a file already gone, failed undos kept for another
-  try, which rescans are swapped in, and a big conversion waiting for its
-  turn without a place.
+  rescans, a delete of a file already gone, position saves keeping the
+  file on screen, failed undos kept for another try, which rescans are
+  swapped in, and a big conversion waiting for its turn without a place.
 
 The window and the web page are checked by driving the real program. See
 BENCHMARKS.md for the scripted runs, which double as end-to-end tests.

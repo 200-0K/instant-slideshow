@@ -803,13 +803,9 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
 
 fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
-    // A reload after the mapping changed names the slide on screen (`i`, and
-    // its file as `at`), so it stays on that file rather than its position.
-    let anchor = if args.0.contains_key("i") {
-        Session { last_path: args.str("at").map(PathBuf::from), last_index: Some(args.index()?), ..s.clone() }
-    } else {
-        s.clone()
-    };
+    // A reload after the mapping changed names the slide on screen, so it
+    // stays on that file rather than its position.
+    let anchor = if args.0.contains_key("i") { on_screen(&s, args)? } else { s.clone() };
     let (total, index, version) = with_playlist(shared, &s, &settings, true, |p| Ok((p.total(), p.resume(&anchor), p.version())))?;
     Ok(json_reply(
         200,
@@ -826,6 +822,12 @@ fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
             "meta": s.summary(),
         }),
     ))
+}
+
+/// The slide a page has on screen, as session `s` resumed there: its
+/// position `i`, and its file `at`, which a delete elsewhere does not move.
+fn on_screen(s: &Session, args: &Args) -> Result<Session, ApiError> {
+    Ok(Session { last_path: args.str("at").map(PathBuf::from), last_index: Some(args.index()?), ..s.clone() })
 }
 
 fn item(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
@@ -1091,16 +1093,20 @@ fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
 }
 
 /// Checkpoint the web viewer's position (and duration) into the session.
+/// The page names the file it shows (`at`) besides its position (`i`), as
+/// its numbering may be behind another device's delete: the file is saved
+/// where it is now, or the position if it is not listed.  The answer's
+/// version tells the page whether its numbering is behind.
 fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
-    let i = args.index()?;
-    let (path, i, total) = with_playlist(shared, &s, &settings, false, |p| {
+    let anchor = on_screen(&s, args)?;
+    let (path, i, total, version) = with_playlist(shared, &s, &settings, false, |p| {
         let total = p.total();
         if total == 0 {
             return Err(api(404, "the slideshow is empty"));
         }
-        let i = i.min(total - 1);
-        Ok((p.at(i, None)?.path, i, total))
+        let i = p.resume(&anchor);
+        Ok((p.at(i, None)?.path, i, total, p.version()))
     })?;
     let duration = args.0.get("duration").and_then(Value::as_f64);
     let mut found = false;
@@ -1117,7 +1123,7 @@ fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
             found = true;
         }
     });
-    Ok(json_reply(200, &json!({ "ok": found, "index": i, "total": total })))
+    Ok(json_reply(200, &json!({ "ok": found, "index": i, "total": total, "version": version })))
 }
 
 // --- HTTP helpers ----------------------------------------------------------------
@@ -1469,6 +1475,42 @@ mod tests {
         // Out of the slideshow, so it is not shown on every loop.
         let (_, after) = call(playlist_info, &shared, json!({ "id": id, "sort": "name" }));
         assert_eq!((&after["total"], &after["version"]), (&json!(2), &gone["version"]));
+    }
+
+    #[test]
+    fn a_save_keeps_the_file_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+        let args = |more: Value| {
+            let mut args = json!({ "id": encode_id(&photos), "sort": "name" });
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            args
+        };
+        let (_, before) = call(playlist_info, &shared, args(json!({})));
+        // Another device deletes b.jpg.
+        let (s, settings) = session(&shared, &Args(args(json!({})).as_object().unwrap().clone())).ok().unwrap();
+        let v = before["version"].as_str().unwrap();
+        with_playlist(&shared, &s, &settings, false, |p| {
+            let sl = p.take(1, v)?;
+            p.finish_delete(&sl, true);
+            Ok(())
+        })
+        .ok()
+        .unwrap();
+        // A page that has every slide asks for nothing that would tell it:
+        // it shows c.jpg as the third slide still.  Its save keeps c.jpg,
+        // now the second, and tells it that its numbering is behind.
+        let (_, saved) = call(save_position, &shared, args(json!({ "i": 2, "at": photos.join("c.jpg") })));
+        assert_eq!(saved["index"], json!(1));
+        assert_ne!(saved["version"], before["version"]);
+        let session = |st: &store::State| st.find(&photos, Sort::Name).map(|s| (s.last_path.clone(), s.last_index, s.total));
+        assert_eq!(session(&shared.store.load()), Some((Some(photos.join("c.jpg")), Some(1), Some(3))));
+        // A file no longer listed, or none named: the position stands in.
+        for at in [Some(photos.join("b.jpg")), None] {
+            let (_, saved) = call(save_position, &shared, args(json!({ "i": 2, "at": at })));
+            assert_eq!(saved["index"], json!(2));
+            assert_eq!(session(&shared.store.load()), Some((Some(photos.join("d.jpg")), Some(2), Some(3))));
+        }
     }
 
     #[test]

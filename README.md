@@ -155,7 +155,8 @@ folder it is in):
 - The screen stays on while a slideshow plays. Over the LAN link the page
   does it by playing a tiny silent video, which may pause music playing in
   another app.
-- Positions are shared with the desktop app.
+- Positions are shared with the desktop app. A slide deleted from another
+  phone or browser drops out within a few seconds.
 - Formats browsers cannot show (TIFF, PCX, JPEG XL, raw, and so on) are
   converted on the fly.
 - Videos play in the browser if it supports their format: MP4 and WebM
