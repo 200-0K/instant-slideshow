@@ -50,8 +50,9 @@ pub enum Reply {
         path: PathBuf,
     },
     RestoreFailed {
+        id: Option<u32>,
         path: PathBuf,
-        error: String,
+        error: RestoreError,
     },
     /// Done; show this message if it is not empty.
     Info(String),
@@ -108,7 +109,7 @@ fn handle(req: Request, clipboard: &mut Option<arboard::Clipboard>) -> Reply {
         },
         Request::Restore { id, path } => match restore(&path) {
             Ok(()) => Reply::Restored { id, path },
-            Err(error) => Reply::RestoreFailed { path, error },
+            Err(error) => Reply::RestoreFailed { id, path, error },
         },
         Request::Copy { path, format } => match copy(&path, format, clipboard) {
             Ok(what) => Reply::Info(what),
@@ -134,17 +135,135 @@ fn refusal(e: &trash::Error) -> Option<&'static str> {
     }
 }
 
+/// Why a file did not come back from the trash.
+pub struct RestoreError {
+    pub message: String,
+    /// The file is still in the trash, so trying again may work (once the
+    /// file in its place has moved, say).
+    pub retry: bool,
+}
+
+impl RestoreError {
+    fn failed(message: impl Into<String>) -> RestoreError {
+        RestoreError { message: message.into(), retry: true }
+    }
+
+    fn gone() -> RestoreError {
+        RestoreError { message: "it is no longer in the trash".into(), retry: false }
+    }
+}
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// What a restore says when another file already has the name.
+const TAKEN: &str = "a file with that name is already there";
+
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "android"))))]
-pub(crate) fn restore(path: &Path) -> Result<(), String> {
-    let items = trash::os_limited::list().map_err(|e| e.to_string())?;
+pub(crate) fn restore(path: &Path) -> Result<(), RestoreError> {
+    let items = trash::os_limited::list().map_err(failure)?;
     let keys = trash_keys(path);
     // The most recent deletion of that path is the one to bring back.
     let item = items
         .into_iter()
         .filter(|i| keys.contains(&path_key(&i.original_path().to_string_lossy())))
         .max_by_key(|i| i.time_deleted)
-        .ok_or("it is no longer in the trash")?;
-    trash::os_limited::restore_all([item]).map_err(|e| e.to_string())
+        .ok_or_else(RestoreError::gone)?;
+    put_back(item)
+}
+
+/// The Recycle Bin moves the file back itself.
+#[cfg(target_os = "windows")]
+fn put_back(item: trash::TrashItem) -> Result<(), RestoreError> {
+    trash::os_limited::restore_all([item]).map_err(failure)
+}
+
+/// The trash crate moves a file back by renaming it, which cannot cross
+/// filesystems, yet a volume without a trash of its own (a disk or NAS
+/// mounted where the user cannot write) has its files copied to the home
+/// trash.  Those are copied back.  A failed restore leaves nothing under
+/// the file's name, so it can be tried again.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn put_back(item: trash::TrashItem) -> Result<(), RestoreError> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt;
+    // The trash keeps the file in `files`, beside `info` with its record,
+    // under the record's name less `.trashinfo`.
+    let info = PathBuf::from(&item.id);
+    let trashed = info.parent().and_then(Path::parent).zip(info.file_stem()).map(|(trash, name)| trash.join("files").join(name));
+    let trashed = trashed.ok_or_else(RestoreError::gone)?;
+    let meta = trashed.symlink_metadata().map_err(|e| match e.kind() {
+        ErrorKind::NotFound => RestoreError::gone(),
+        _ => io_failure(&trashed, e),
+    })?;
+    let to = item.original_path();
+    // Its folder may have gone meanwhile, as `restore_all` allows for.
+    std::fs::create_dir_all(&item.original_parent).map_err(|e| io_failure(&item.original_parent, e))?;
+    let folder = std::fs::metadata(&item.original_parent).map_err(|e| io_failure(&item.original_parent, e))?;
+    if meta.is_file() && meta.dev() != folder.dev() {
+        return copy_back(&trashed, &to, &info);
+    }
+    // `restore_all` claims the name with an empty file before it renames
+    // the trashed file over it, and leaves that file if the rename fails.
+    let free = to.symlink_metadata().is_err();
+    trash::os_limited::restore_all([item]).map_err(|e| {
+        let placeholder = || to.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0);
+        if free && !matches!(e, trash::Error::RestoreCollision { .. }) && trashed.symlink_metadata().is_ok() && placeholder() {
+            let _ = std::fs::remove_file(&to);
+        }
+        failure(e)
+    })
+}
+
+/// Copy a trashed file back to `to`, where nothing may be yet, then take it
+/// and its record out of the trash, as a move would.  A copy cut short is
+/// removed.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn copy_back(from: &Path, to: &Path, info: &Path) -> Result<(), RestoreError> {
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(to).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => RestoreError::failed(TAKEN),
+        _ => io_failure(to, e),
+    })?;
+    let copied = std::fs::File::open(from).and_then(|mut file| {
+        std::io::copy(&mut file, &mut out)?;
+        // Its mode and time as the trash kept them, where this filesystem
+        // can keep them.
+        let meta = file.metadata()?;
+        let _ = out.set_permissions(meta.permissions());
+        let _ = meta.modified().and_then(|t| out.set_modified(t));
+        // On disk before the trash's copy goes.
+        out.sync_all()
+    });
+    if let Err(e) = copied {
+        drop(out);
+        let _ = std::fs::remove_file(to);
+        return Err(RestoreError::failed(format!("copying it back failed: {e}")));
+    }
+    for left in [from, info] {
+        if let Err(e) = std::fs::remove_file(left) {
+            log::warn!("{} is back, but {} stays in the trash: {e}", to.display(), left.display());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn io_failure(path: &Path, e: std::io::Error) -> RestoreError {
+    RestoreError::failed(format!("{}: {e}", path.display()))
+}
+
+/// A trash error, said plainly: the crate's own text is a debug dump.
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "android"))))]
+fn failure(e: trash::Error) -> RestoreError {
+    match e {
+        trash::Error::RestoreCollision { .. } => RestoreError::failed(TAKEN),
+        #[cfg(not(target_os = "windows"))]
+        trash::Error::FileSystem { path, source } => io_failure(&path, source),
+        e => RestoreError::failed(e.to_string()),
+    }
 }
 
 /// The keys the trash may know `path` by: as the slideshow spells it, and
@@ -166,8 +285,8 @@ fn plain(path: &Path) -> PathBuf {
 }
 
 #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "android")))))]
-pub(crate) fn restore(_: &Path) -> Result<(), String> {
-    Err("restoring from the trash is not supported on this system".into())
+pub(crate) fn restore(_: &Path) -> Result<(), RestoreError> {
+    Err(RestoreError { message: "restoring from the trash is not supported on this system".into(), retry: false })
 }
 
 /// Images go on the clipboard as pixels, at full size; videos as their path.
@@ -223,5 +342,71 @@ mod tests {
         let keys = trash_keys(&dir.path().join("link").join("a.jpg"));
         assert!(keys.contains(&path_key(&real.join("a.jpg").to_string_lossy())));
         assert!(keys.contains(&path_key(&dir.path().join("link/a.jpg").to_string_lossy())));
+    }
+
+    /// A trash on another filesystem than a photo folder, as the home trash
+    /// is for a disk mounted where the user cannot write: None where
+    /// /dev/shm is not one.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    fn trash_elsewhere() -> Option<(tempfile::TempDir, tempfile::TempDir)> {
+        use std::os::unix::fs::MetadataExt;
+        let trash = tempfile::tempdir_in("/dev/shm").ok()?;
+        let photos = tempfile::tempdir().unwrap();
+        let dev = |d: &tempfile::TempDir| std::fs::metadata(d.path()).unwrap().dev();
+        if dev(&trash) == dev(&photos) {
+            return None;
+        }
+        std::fs::create_dir(trash.path().join("files")).unwrap();
+        std::fs::create_dir(trash.path().join("info")).unwrap();
+        Some((trash, photos))
+    }
+
+    /// `name`'s entry in the trash, as the trash crate lists it.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    fn trashed(trash: &Path, photos: &Path, name: &str) -> trash::TrashItem {
+        let info = trash.join("info").join(format!("{name}.trashinfo"));
+        std::fs::write(&info, "[Trash Info]\n").unwrap();
+        trash::TrashItem { id: info.into(), name: name.into(), original_parent: photos.to_path_buf(), time_deleted: 0 }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn a_file_trashed_across_filesystems_is_copied_back() {
+        let Some((trash, photos)) = trash_elsewhere() else { return };
+        let (trash, photos) = (trash.path(), photos.path());
+        std::fs::write(trash.join("files/a.jpg"), b"picture").unwrap();
+        assert!(put_back(trashed(trash, photos, "a.jpg")).is_ok());
+        assert_eq!(std::fs::read(photos.join("a.jpg")).unwrap(), b"picture");
+        assert!(!trash.join("files/a.jpg").exists());
+        assert!(!trash.join("info/a.jpg.trashinfo").exists());
+
+        // Another file has the name: it stays, and so does the trash's copy.
+        std::fs::write(trash.join("files/b.jpg"), b"picture").unwrap();
+        std::fs::write(photos.join("b.jpg"), b"other").unwrap();
+        let e = put_back(trashed(trash, photos, "b.jpg")).err().unwrap();
+        assert_eq!((e.message.as_str(), e.retry), (TAKEN, true));
+        assert_eq!(std::fs::read(photos.join("b.jpg")).unwrap(), b"other");
+        assert!(trash.join("files/b.jpg").exists());
+
+        // Emptied from the trash meanwhile: no use trying again.
+        assert!(!put_back(trashed(trash, photos, "c.jpg")).err().unwrap().retry);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn a_failed_restore_leaves_nothing_under_the_name() {
+        let Some((trash, photos)) = trash_elsewhere() else { return };
+        let (trash, photos) = (trash.path(), photos.path());
+        // A copy cut short (a folder cannot be read as a file).
+        std::fs::create_dir(trash.join("files/a.jpg")).unwrap();
+        let e = copy_back(&trash.join("files/a.jpg"), &photos.join("a.jpg"), &trash.join("info/a.jpg.trashinfo")).err().unwrap();
+        assert!(e.retry);
+        assert!(!photos.join("a.jpg").exists());
+        // A rename across filesystems, which the trash crate tries for
+        // anything but a file: its empty stand-in goes.
+        std::os::unix::fs::symlink("/nowhere", trash.join("files/b.jpg")).unwrap();
+        assert!(put_back(trashed(trash, photos, "b.jpg")).err().unwrap().retry);
+        assert!(photos.join("b.jpg").symlink_metadata().is_err());
+        assert!(trash.join("files/b.jpg").symlink_metadata().is_ok());
     }
 }

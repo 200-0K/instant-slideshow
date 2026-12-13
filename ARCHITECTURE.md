@@ -165,7 +165,12 @@ so positions mean the same file in both.
   does not cut off a video that is playing.
 - **Undo.** The server remembers its 20 latest deletes. Undo names one of
   them, so a client cannot restore anything else from the trash. The page
-  keeps them too, and after an undo offers the one before.
+  keeps them too, and after an undo offers the one before. An undo that
+  fails while the file is still in the trash keeps its delete, here and in
+  the window, to be tried again. On Linux the trash copies a file from a
+  volume without a trash of its own (a disk mounted where the user cannot
+  write) to the home trash, but only moves files back by renaming, so
+  `ops::restore` copies those back itself.
 - **Rescans.** A folder opened again after five minutes, or a list file
   that changed, is read again in the background; the old playlist serves
   until the new one is swapped in. A rescan that finds the same files in
@@ -237,8 +242,11 @@ common change has one place to start:
   following a shortcut (`app/source.rs`);
 - where the window opens (`app/place.rs`) and which character a key
   stands for in shortcuts;
+- restoring from a trash on another filesystem, and a failed restore
+  leaving nothing behind (`app/ops.rs`);
 - the server's range parsing, tokens and ids, deletes and undos across
-  rescans, and which rescans are swapped in.
+  rescans, failed undos kept for another try, and which rescans are
+  swapped in.
 
 The window and the web page are checked by driving the real program. See
 BENCHMARKS.md for the scripted runs, which double as end-to-end tests.

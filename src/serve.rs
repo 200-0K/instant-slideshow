@@ -162,6 +162,17 @@ struct Deleted {
     generation: u64,
 }
 
+/// Keep a delete for undo, in the order they were made, the oldest
+/// dropped beyond `UNDO_DEPTH`.  A failed undo puts its delete back here.
+fn remember(deleted: &Mutex<VecDeque<Deleted>>, d: Deleted) {
+    let mut deleted = lock(deleted);
+    let at = deleted.partition_point(|e| e.undo < d.undo);
+    deleted.insert(at, d);
+    if deleted.len() > UNDO_DEPTH {
+        deleted.pop_front();
+    }
+}
+
 /// A failure that maps to one HTTP status.
 struct ApiError(u16, String);
 
@@ -997,11 +1008,7 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let undo = {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let undo = NEXT.fetch_add(1, Ordering::Relaxed);
-        let mut deleted = lock(&shared.deleted);
-        deleted.push_back(Deleted { undo, key: playlist_key(&s), id, path: sl.path.clone(), generation });
-        if deleted.len() > UNDO_DEPTH {
-            deleted.pop_front();
-        }
+        remember(&shared.deleted, Deleted { undo, key: playlist_key(&s), id, path: sl.path.clone(), generation });
         undo
     };
     let (_, total, version) = finished?;
@@ -1019,7 +1026,8 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
 }
 
 /// Bring back a file this server deleted, as the window's Ctrl+Z does.
-/// Only the latest deletes, each once, and into the session it left.
+/// Only the latest deletes, each once, and into the session it left.  One
+/// that fails while the file is still in the trash can be tried again.
 fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
     let undo = args.0.get("undo").and_then(Value::as_u64).ok_or_else(|| api(400, "missing or invalid \"undo\""))?;
@@ -1031,7 +1039,14 @@ fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
         deleted.remove(pos).expect("found above")
     };
     // Outside any lock: the Recycle Bin can be slow.
-    ops::restore(&d.path).map_err(|e| api(500, format!("could not restore {}: {e}", d.path.display())))?;
+    if let Err(e) = ops::restore(&d.path) {
+        let why = format!("could not restore {}: {e}", d.path.display());
+        if !e.retry {
+            return Err(api(404, why));
+        }
+        remember(&shared.deleted, d);
+        return Err(api(500, why));
+    }
     log::info!("restored from the trash: {}", d.path.display());
     with_playlist(shared, &s, &settings, false, |p| {
         let index = p.finish_undo(&d);
@@ -1330,6 +1345,24 @@ mod tests {
         let mut slot = Some(old());
         adopt(&mut slot, Err(api(404, "gone")), (1, 0, 0));
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn a_failed_undo_keeps_its_place() {
+        let sl = listed(&["/m/a.jpg"], 1).at(0, None).ok().unwrap();
+        let kept = Mutex::new(VecDeque::new());
+        for undo in 1..=UNDO_DEPTH as u64 + 1 {
+            remember(&kept, Deleted { undo, ..deleted(&sl, (1, 0)) });
+        }
+        let undos = || lock(&kept).iter().map(|d| d.undo).collect::<Vec<_>>();
+        let all = undos();
+        assert_eq!((all[0], all.len()), (2, UNDO_DEPTH));
+        // Taken out to be undone, a delete meanwhile, the undo failed and
+        // put back: where it was, so the deletes after it still come first.
+        let taken = lock(&kept).remove(4).unwrap();
+        remember(&kept, Deleted { undo: 99, ..deleted(&sl, (1, 0)) });
+        remember(&kept, taken);
+        assert_eq!(undos(), [&all[1..], &[99]].concat());
     }
 
     #[test]

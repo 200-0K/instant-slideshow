@@ -1241,11 +1241,18 @@
         else applyPlaylist(data.total, data.version, data.index, true);
       }
     } catch (e) {
-      // Not reached: it is still in the trash, and can be tried again.
-      if (e.offline) undos.splice(at, 0, d);
+      // The PC was not reached, or could not put the file back (the server
+      // keeps the delete then): it is still in the trash, and can be tried
+      // again.  Put back in its place, as the server does.
+      const again = e.offline || e.status >= 500;
+      if (again) {
+        const after = undos.findIndex((u) => u.undo > d.undo);
+        undos.splice(after < 0 ? undos.length : after, 0, d);
+        if (undos.length > CONFIG.undo_depth) undos.shift();
+      }
       showBanner('Could not restore ' + d.name + ': ' + e.message, {
         sticky: true,
-        action: e.offline ? { label: 'Retry', run: () => undoDelete(d) } : null,
+        action: again ? { label: 'Retry', run: () => undoDelete(d) } : null,
       });
     }
   }

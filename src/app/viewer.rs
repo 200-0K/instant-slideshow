@@ -819,7 +819,18 @@ impl Viewer {
                 }
                 self.toast(format!("Restored {}", file_name(&path)));
             }
-            Reply::RestoreFailed { path, error } => self.toast(format!("Could not restore {}: {error}", path.display())),
+            Reply::RestoreFailed { id, path, error } => {
+                let again = if error.retry { " — Ctrl+Z to try again" } else { "" };
+                self.toast(format!("Could not restore {}: {error}{again}", path.display()));
+                // Still in the trash: back on top, for the next Ctrl+Z.
+                if error.retry {
+                    let name = file_name(&path);
+                    self.undo.push(Deleted { id, path, name });
+                    if self.undo.len() > MAX_UNDO {
+                        self.undo.remove(0);
+                    }
+                }
+            }
             Reply::Info(msg) => {
                 if !msg.is_empty() {
                     self.toast(msg);
