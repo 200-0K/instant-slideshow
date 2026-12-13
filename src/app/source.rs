@@ -147,13 +147,15 @@ pub fn open_session(target: &Target, state: &State, sort: Option<Sort>) -> Sessi
 
 /// `s` played in another order from the file `at`: the session remembered
 /// for that order (so a random order is the same one as before), or a new
-/// one, with `s`'s slide time, filter and choice of subfolders.
+/// one, with `s`'s slide time, filter and choice of subfolders, and so its
+/// count too: the same files, in another order.
 pub fn reorder(s: &Session, at: Option<PathBuf>, state: &State, sort: Sort) -> Session {
     let target = Target { source: s.source.clone(), kind: s.kind, start_file: at };
     let mut r = session_for(&target, state, sort);
     r.duration = s.duration;
     r.filter = s.filter;
     r.recursive = s.recursive;
+    r.total = s.total;
     r
 }
 
@@ -254,10 +256,11 @@ mod tests {
         state.recents.push(name.clone());
         let mut random = folder(Sort::Random, 3.0, false);
         random.filter = 2;
+        random.total = Some(40);
         let at = PathBuf::from("/pics/b.mp4");
         let s = reorder(&random, Some(at.clone()), &state, Sort::Name);
         assert_eq!((s.sort, s.seed, s.last_path.as_ref(), s.last_index), (Sort::Name, name.seed, Some(&at), None));
-        assert_eq!((s.duration, s.filter, s.recursive), (3.0, 2, false));
+        assert_eq!((s.duration, s.filter, s.recursive, s.total), (3.0, 2, false, Some(40)));
         // No session in that order yet: a new one.
         assert_eq!(reorder(&random, None, &state, Sort::Date).sort, Sort::Date);
     }
