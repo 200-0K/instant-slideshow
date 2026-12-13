@@ -60,6 +60,7 @@ struct Cli {
 
 fn main() {
     let started = Instant::now();
+    no_dlls_from_current_folder();
     attach_console();
     tune_allocator();
     init_log();
@@ -203,6 +204,20 @@ fn fatal(msg: &str) -> ! {
 fn message_box(level: rfd::MessageLevel, msg: &str) {
     if cfg!(windows) && !CONSOLE.load(Ordering::Relaxed) {
         rfd::MessageDialog::new().set_level(level).set_title("Instant Slideshow").set_description(msg).show();
+    }
+}
+
+/// Windows looks for a DLL in the current folder too, after the system's:
+/// "Open with" makes that the folder of the picture opened, where a planted
+/// vulkan-1.dll or mpv-2.dll would run with the user's rights.  This takes
+/// it out of the search for everything the program loads, libmpv's own
+/// imports included, and keeps PATH, where an installed mpv may be.
+fn no_dlls_from_current_folder() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::LibraryLoader::SetDllDirectoryW;
+        // SAFETY: a plain call with a static string.
+        let _ = unsafe { SetDllDirectoryW(windows::core::w!("")) };
     }
 }
 
