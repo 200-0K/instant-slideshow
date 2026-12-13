@@ -745,6 +745,16 @@
 
   let reloading = null;
 
+  // Where the video on screen was when its slide had to be loaded again,
+  // {path, at}: a reload after the PC restarted or rescanned, or a retry
+  // while it could not be reached, then picks up there if it lands on the
+  // same file.  Kept until a slide has loaded or failed for good.
+  let resumeVideo = null;
+  function keepVideoPlace(item) {
+    const v = els.slideVid;
+    if (item && item.kind === 'video' && !v.hidden && v.currentTime > 0) resumeVideo = { path: item.path, at: v.currentTime };
+  }
+
   // Re-read the playlist after a 409, staying on the file on screen: another
   // device's delete or a rescan may have moved it to another position.
   // Several in-flight requests can hit the same 409, so one reload serves
@@ -753,6 +763,7 @@
     if (!reloading) {
       const id = state.id;
       const shown = state.items.get(state.index);
+      if (state.ready) keepVideoPlace(shown);
       reloading = getJSON(playlistUrl(id, state.sort) + '&i=' + state.index +
                           (shown ? '&at=' + encodeURIComponent(shown.path) : ''), { timeout: 0 })
         .then((data) => {
@@ -877,6 +888,7 @@
     // A slide that cannot be shown says why, and its time runs as usual.
     const settle = (ok, video, why) => {
       if (seq !== loadSeq) return false;
+      resumeVideo = null;
       clearTimeout(loaderTimer);
       els.loader.hidden = true;
       els.noImage.textContent = why || '';
@@ -913,7 +925,13 @@
     const explain = (item, video) => mediaFailure(item, video).then((why) => settle(false, false, why), failed);
     fetchItem(i).then((item) => {
       if (seq !== loadSeq) return;
-      if (item.kind === 'video') return loadVideo(imageUrl(item), settle, () => explain(item, true));
+      if (item.kind === 'video') {
+        const at = resumeVideo && resumeVideo.path === item.path ? resumeVideo.at : 0;
+        return loadVideo(imageUrl(item), at, settle, () => {
+          keepVideoPlace(item);
+          explain(item, true);
+        });
+      }
       const im = loadImage(i, item);
       im.onload = () => { if (settle(true, false)) els.slideImg.src = im.src; };
       im.onerror = () => explain(item, false);
@@ -934,10 +952,12 @@
     return video ? "This browser can't play this video's format" : "This browser can't show this picture's format";
   }
 
-  // A video loops; the timer ends the slide (see tick).
-  function loadVideo(url, settle, onError) {
+  // A video loops; the timer ends the slide (see tick).  It starts `at`
+  // seconds in: where it was when it had to be loaded again.
+  function loadVideo(url, at, settle, onError) {
     const v = els.slideVid;
     v.muted = mutedPref;
+    v.onloadedmetadata = at ? () => { v.currentTime = at; } : null;
     v.onloadeddata = () => { if (settle(true, true)) playVideo(); };
     v.onerror = onError;
     v.onended = () => {
@@ -1022,7 +1042,7 @@
 
   function stopVideo() {
     const v = els.slideVid;
-    v.onloadeddata = v.onerror = v.onended = null;
+    v.onloadedmetadata = v.onloadeddata = v.onerror = v.onended = null;
     v.pause();
     if (v.hasAttribute('src')) { v.removeAttribute('src'); v.load(); }
     v.hidden = true;
@@ -1108,10 +1128,13 @@
       // The desktop's rule: the slide ends when its time is up, but not
       // before its animation or video has played through once.  A video
       // that is not playing although the show runs (its start was refused)
-      // never will, so it gives way a little after its time.
+      // never will, so it gives way a little after its time.  One the
+      // browser paused because it failed is not stuck: it is loaded again
+      // (409), retried (the PC was not reached) or explained (see
+      // loadMedia), which ends its wait.
       const item = state.items.get(state.index);
       const v = els.slideVid;
-      const stuck = !v.hidden && v.paused && !v.ended && state.elapsed >= state.durationMs + 2000;
+      const stuck = !v.hidden && v.paused && !v.ended && !v.error && state.elapsed >= state.durationMs + 2000;
       const played = (state.played || stuck) && state.elapsed >= (item ? item.hold_ms : 0);
       if (played && state.elapsed >= state.durationMs) show(state.index + 1);
     }
