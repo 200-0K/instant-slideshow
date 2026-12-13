@@ -186,9 +186,8 @@ impl Viewer {
 
     fn top_bar(&mut self, ctx: &egui::Context, rect: Rect, alpha: f32, out: &mut Vec<Cmd>, win: WinState) {
         let bar = Rect::from_min_size(rect.min, vec2(rect.width(), BAR_HEIGHT));
-        egui::Area::new(Id::unique("top-bar")).fixed_pos(bar.min).order(Order::Foreground).show(ctx, |ui| {
+        strip(ctx, Id::unique("top-bar"), bar, |ui| {
             ui.set_opacity(alpha);
-            ui.set_min_size(bar.size());
             ui.painter().rect_filled(bar, CornerRadius::ZERO, Color32::from_black_alpha(170));
             // The bar's empty space moves the window, like a title bar, but
             // not a fullscreen one: Windows would slide it off its monitor.
@@ -406,9 +405,8 @@ impl Viewer {
         let h = VIDEO_BAR_HEIGHT;
         let bar = Rect::from_min_size(pos2(rect.left(), rect.bottom() - h), vec2(rect.width(), h));
         let mut t = self.seek_drag.unwrap_or(v.position).clamp(0.0, duration.max(0.0));
-        egui::Area::new(Id::unique("video-bar")).fixed_pos(bar.min).order(Order::Foreground).show(ctx, |ui| {
+        strip(ctx, Id::unique("video-bar"), bar, |ui| {
             ui.set_opacity(alpha);
-            ui.set_min_size(bar.size());
             ui.painter().rect_filled(bar, CornerRadius::ZERO, Color32::from_black_alpha(170));
             ui.scope_builder(UiBuilder::new().max_rect(bar.shrink2(vec2(10.0, 0.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
                 let (icon, tip) = if paused { (Icon::Play, "Play (Space)") } else { (Icon::Pause, "Pause (Space)") };
@@ -449,8 +447,7 @@ impl Viewer {
         }
         let bottom = rect.bottom() - if self.current_video().is_some() { VIDEO_BAR_HEIGHT } else { 0.0 };
         let panel = Rect::from_min_size(pos2(rect.left(), bottom - SCRUBBER_HEIGHT), vec2(rect.width(), SCRUBBER_HEIGHT));
-        egui::Area::new(Id::unique("scrubber")).fixed_pos(panel.min).order(Order::Foreground).show(ctx, |ui| {
-            ui.set_min_size(panel.size());
+        strip(ctx, Id::unique("scrubber"), panel, |ui| {
             ui.painter().rect_filled(panel, CornerRadius::ZERO, Color32::from_black_alpha(190));
             let inner = panel.shrink2(vec2(16.0, 8.0));
             ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)), |ui| {
@@ -512,6 +509,19 @@ impl Viewer {
                     });
             });
     }
+}
+
+/// A strip of controls over the slide, in a layer of its own and exactly
+/// at `rect`: egui takes the pointer there, and the slide everywhere else.
+/// egui would keep the area on screen, sized at first by a guess (600 by
+/// 400) and then by what was laid out in it, from where that moved it to:
+/// a strip at the window's foot would rise and stay a tall, invisible pane
+/// over the picture, taking its clicks and wheel.
+fn strip(ctx: &egui::Context, id: Id, rect: Rect, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Area::new(id).fixed_pos(rect.min).default_size(rect.size()).constrain(false).order(Order::Foreground).show(ctx, |ui| {
+        ui.set_min_size(rect.size());
+        add(ui);
+    });
 }
 
 fn menu_item(ui: &mut egui::Ui, out: &mut Vec<Cmd>, label: &str, key: &str, cmd: Cmd) {
@@ -683,4 +693,67 @@ pub fn zoom_pan(pan: Vec2, center: Pos2, anchor: Pos2, factor: f32) -> Vec2 {
     let image_center = center + pan;
     let moved = anchor - (anchor - image_center) * factor;
     moved - center
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::viewer::tests::{folder, shown, viewer};
+
+    /// Run `ui` for a few frames in a window of `size`, as the event loop
+    /// does, with the pointer at `at`.
+    fn frames(ctx: &egui::Context, size: Vec2, at: Pos2, mut ui: impl FnMut(&mut egui::Ui)) {
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events: vec![egui::Event::PointerMoved(at)],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, &mut ui);
+        }
+    }
+
+    #[test]
+    fn a_strip_at_the_foot_of_the_window_is_its_own_size() {
+        let ctx = egui::Context::default();
+        let id = Id::unique("video-bar");
+        for size in [vec2(1280.0, 800.0), vec2(360.0, 240.0), vec2(1000.0, 700.0)] {
+            let bar = Rect::from_min_max(pos2(0.0, size.y - VIDEO_BAR_HEIGHT), size.to_pos2());
+            // Laid out in the window's coordinates, as the video bar is.
+            frames(&ctx, size, Pos2::ZERO, |ui| {
+                strip(ui.ctx(), id, bar, |ui| {
+                    let row = UiBuilder::new().max_rect(bar.shrink2(vec2(10.0, 0.0))).layout(Layout::left_to_right(Align::Center));
+                    ui.scope_builder(row, |ui| {
+                        icon_button(ui, Icon::Play, "Play");
+                        ui.add(egui::Slider::new(&mut 1.0, 0.0..=10.0).show_value(false));
+                    });
+                })
+            });
+            assert_eq!(ctx.memory(|m| m.area_rect(id)), Some(bar), "at {size:?}");
+        }
+    }
+
+    #[test]
+    fn the_controls_take_the_pointer_only_where_they_are() {
+        let dir = folder();
+        let mut v = viewer(dir.path(), Sort::Name, "a.png");
+        shown(&mut v);
+        v.apply(Action::ToggleScrubber);
+        for size in [vec2(1280.0, 800.0), vec2(360.0, 240.0)] {
+            let ctx = egui::Context::default();
+            let mut over = |at: Pos2| {
+                frames(&ctx, size, at, |ui| v.ui(ui, &mut Vec::new(), WinState::default()));
+                ctx.egui_wants_pointer_input()
+            };
+            let foot = size.y - SCRUBBER_HEIGHT;
+            assert!(over(pos2(size.x / 2.0, BAR_HEIGHT - 2.0)));
+            assert!(over(pos2(size.x / 2.0, foot + 2.0)));
+            // Between them, the clicks and the wheel are the slide's.
+            for y in [BAR_HEIGHT + 1.0, (BAR_HEIGHT + foot) / 2.0, foot - 1.0] {
+                for x in [1.0, size.x / 2.0, size.x - 1.0] {
+                    assert!(!over(pos2(x, y)), "({x}, {y}) at {size:?}");
+                }
+            }
+        }
+    }
 }

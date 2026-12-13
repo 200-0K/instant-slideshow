@@ -230,6 +230,8 @@ common change has one place to start:
 - the viewer keeping its slide across a rebuild, failed sharper decodes,
   vector zoom steps and which files count as failed (`app/viewer.rs`), and
   an animation waiting for its decoder (`app/slides.rs`);
+- the controls taking the pointer only where they are drawn
+  (`app/chrome.rs`);
 - the store's edits, backup copy and legacy import, checkpoint merges and
   settings changes, and session summaries;
 - opening, reordering and the start screen's defaults, and on Windows

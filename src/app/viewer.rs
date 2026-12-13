@@ -1122,14 +1122,14 @@ pub fn file_name(path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::media::still::{Pixels, Still};
     use crate::store::SourceKind;
     use std::sync::Arc;
 
     /// A folder of three 256-pixel PNGs, shown no larger than 64 pixels.
-    fn folder() -> tempfile::TempDir {
+    pub fn folder() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         for (name, grey) in [("a.png", 10), ("b.png", 120), ("c.png", 240)] {
             image::GrayImage::from_pixel(256, 256, image::Luma([grey])).save(dir.path().join(name)).unwrap();
@@ -1137,14 +1137,14 @@ mod tests {
         dir
     }
 
-    fn viewer(dir: &Path, sort: Sort, at: &str) -> Viewer {
+    pub fn viewer(dir: &Path, sort: Sort, at: &str) -> Viewer {
         let mut s = Session::new(dir.to_path_buf(), SourceKind::Folder, sort, 5.0, false);
         s.last_path = Some(dir.join(at));
         Viewer::new(s, &Settings::default(), Arc::new(|| {}), (64, 64))
     }
 
     /// Run the viewer's turns until its slide is on screen.
-    fn shown(v: &mut Viewer) -> u32 {
+    pub fn shown(v: &mut Viewer) -> u32 {
         let give_up = Instant::now() + Duration::from_secs(10);
         while v.shown_at.is_none() && Instant::now() < give_up {
             v.pump(None, Instant::now());
