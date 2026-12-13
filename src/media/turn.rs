@@ -5,8 +5,8 @@
 //! gigabytes.  A few at once can add up to more memory than the computer
 //! has, and a failed allocation aborts the app instead of failing one
 //! slide.  So such decodes take turns: one at a time in the process and,
-//! through a lock file in a folder of the user's own, one at a time in the
-//! window and the web view (`--serve`) together.
+//! through a lock file next to the settings, one at a time in the window
+//! and the web view (`--serve`) together.
 //!
 //! The processes take turns fairly.  A decode waiting for another process
 //! looks at the lock file every `RETRY`, and a process that lets the turn
@@ -16,6 +16,7 @@
 //! before one that only asks (`try_take`, the window's loader, which asks
 //! again).
 
+use std::cell::OnceCell;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +47,10 @@ struct State {
     waiting: usize,
     /// When this process last let the lock file go.
     released: Option<Instant>,
+    /// The lock file, opened at the first big decode and kept, so that
+    /// asking again costs no more than the lock itself; `None` inside where
+    /// it cannot be opened.
+    file: OnceCell<Option<File>>,
 }
 
 /// This process's turn.
@@ -53,9 +58,9 @@ static TURNS: Turns = Turns::new();
 
 /// The turn, while held; dropping it hands the turn on.
 pub struct BigTurn {
-    /// The lock file, locked: `None` where it could not be opened or locked,
-    /// which leaves the turn to this process alone.
-    file: Option<File>,
+    /// Whether this process holds the lock file: not where it could not be
+    /// opened or locked, which leaves the turn to this process alone.
+    locked: bool,
     turns: &'static Turns,
 }
 
@@ -74,7 +79,7 @@ impl BigTurn {
 
 impl Turns {
     const fn new() -> Turns {
-        Turns { state: Mutex::new(State { held: false, waiting: 0, released: None }), changed: Condvar::new() }
+        Turns { state: Mutex::new(State { held: false, waiting: 0, released: None, file: OnceCell::new() }), changed: Condvar::new() }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -93,16 +98,13 @@ impl Turns {
         // Only the holder in this process waits for the file, and only once
         // the other processes have had their chance.
         thread::sleep(left);
-        let file = open().and_then(|f| {
-            loop {
-                match f.try_lock() {
-                    Ok(()) => break Some(f),
-                    Err(TryLockError::WouldBlock) => thread::sleep(RETRY),
-                    Err(TryLockError::Error(e)) => break lock_failed(&e),
-                }
+        let locked = loop {
+            match self.state().lock() {
+                Some(locked) => break locked,
+                None => thread::sleep(RETRY),
             }
-        });
-        BigTurn { file, turns: self }
+        };
+        BigTurn { locked, turns: self }
     }
 
     fn try_take(&'static self) -> Option<BigTurn> {
@@ -110,22 +112,35 @@ impl Turns {
         if state.held || state.waiting > 0 || state.released.is_some_and(|t| t.elapsed() < YIELD) {
             return None;
         }
-        let file = match open().map(|f| (f.try_lock(), f)) {
-            Some((Ok(()), f)) => Some(f),
-            Some((Err(TryLockError::WouldBlock), _)) => return None,
-            Some((Err(TryLockError::Error(e)), _)) => lock_failed(&e),
-            None => None,
-        };
+        let locked = state.lock()?;
         state.held = true;
-        Some(BigTurn { file, turns: self })
+        Some(BigTurn { locked, turns: self })
+    }
+}
+
+impl State {
+    /// Try to lock the lock file: whether this process now holds it, or
+    /// `None` while another process does.  Without a usable file, the turn
+    /// is this process's alone.
+    fn lock(&self) -> Option<bool> {
+        let Some(file) = self.file.get_or_init(open) else { return Some(false) };
+        match file.try_lock() {
+            Ok(()) => Some(true),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Error(e)) => Some(lock_failed(&e)),
+        }
     }
 }
 
 impl Drop for BigTurn {
     fn drop(&mut self) {
         let mut state = self.turns.state();
-        // Closing the file unlocks it, for another process to take now.
-        if self.file.take().is_some() {
+        if self.locked {
+            // For another process to take now.  Should that fail, closing
+            // the file unlocks it; it is opened again for the next decode.
+            if state.file.get().and_then(Option::as_ref).is_some_and(|f| f.unlock().is_err()) {
+                state.file = OnceCell::new();
+            }
             state.released = Some(Instant::now());
         }
         state.held = false;
@@ -136,12 +151,18 @@ impl Drop for BigTurn {
 
 /// The lock file, opened; `None` where it cannot be.
 fn open() -> Option<File> {
-    let Some(path) = path() else { return unusable("there is no folder for the lock file") };
-    // The cache folder of a new account may not exist yet.
+    let Some(path) = path() else { return unusable("there is no settings folder for the lock file") };
+    // The settings folder of a new account may not exist yet.
     if let Some(folder) = path.parent() {
         let _ = std::fs::create_dir_all(folder);
     }
-    match OpenOptions::new().create(true).truncate(false).write(true).open(&path) {
+    // A file this user cannot write (left by a run as root that kept the
+    // user's environment) still locks: a lock needs only a handle to it.
+    let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path).or_else(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => File::open(&path).map_err(|_| e),
+        _ => Err(e),
+    });
+    match file {
         Ok(f) => Some(f),
         Err(e) => unusable(format_args!("cannot open {}: {e}", path.display())),
     }
@@ -157,28 +178,27 @@ fn unusable(why: impl std::fmt::Display) -> Option<File> {
     None
 }
 
-fn lock_failed(e: &std::io::Error) -> Option<File> {
-    unusable(format_args!("cannot lock {}: {e}", path().unwrap_or_default().display()))
+fn lock_failed(e: &std::io::Error) -> bool {
+    unusable(format_args!("cannot lock {}: {e}", path().unwrap_or_default().display()));
+    false
 }
 
-/// Where the lock file is: in a folder of the user's own, so that no other
-/// user's file (or one left by a run as root) can be in the way, as it can
-/// in a shared /tmp.  The runtime folder ($XDG_RUNTIME_DIR) where there is
-/// one, else the user's cache folder (on Windows, the local app data).
+/// Where the lock file is: next to the settings (`state.json`), in the
+/// folder that the window and the web view must share anyway to show the
+/// same slideshows, whatever started them.  (The runtime folder is set only
+/// in a desktop session: not for a service, cron or `sudo -u`.)  It is the
+/// user's own, unlike a shared /tmp, where another user's file could be in
+/// the way.
 fn path() -> Option<PathBuf> {
     // Tests keep to a file of their own, so that a slideshow running
     // meanwhile never holds them up.
-    let name = if cfg!(test) {
-        format!("instant-slideshow-big-decode-{}.lock", std::process::id())
-    } else {
-        "instant-slideshow-big-decode.lock".into()
-    };
-    Some(dirs::runtime_dir().or_else(dirs::cache_dir)?.join(name))
+    let name = if cfg!(test) { format!("big-decode-{}.lock", std::process::id()) } else { "big-decode.lock".into() };
+    Some(crate::store::Store::default_location()?.path().with_file_name(name))
 }
 
 /// Tests that take the turn run one at a time (the turn is the whole
 /// process's).  Each leaves no lock file behind, and the turn as a new
-/// process finds it, with nothing left to wait for.
+/// process finds it, with nothing left to wait for and no file open.
 #[cfg(test)]
 pub(crate) struct Serial {
     _one: MutexGuard<'static, ()>,
@@ -195,10 +215,13 @@ impl Serial {
 #[cfg(test)]
 impl Drop for Serial {
     fn drop(&mut self) {
+        let mut state = TURNS.state();
+        state.released = None;
+        state.file = OnceCell::new();
+        drop(state);
         if let Some(path) = path() {
             let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
         }
-        TURNS.state().released = None;
     }
 }
 
@@ -298,6 +321,14 @@ mod tests {
         assert!(BigTurn::try_take().is_some());
     }
 
+    #[test]
+    fn the_lock_file_is_next_to_the_settings() {
+        // Where any process that shows the user's slideshows looks, whether
+        // or not it has a runtime folder (XDG_RUNTIME_DIR).
+        let settings = crate::store::Store::default_location().unwrap();
+        assert_eq!(path().unwrap().parent(), settings.path().parent());
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_lock_file_is_in_a_folder_of_the_users_own() {
@@ -308,5 +339,23 @@ mod tests {
         // Not a shared /tmp, where another user's file could be in the way.
         assert_eq!(folder.uid(), unsafe { libc::geteuid() });
         assert_eq!(folder.mode() & 0o002, 0, "others cannot write there");
+    }
+
+    /// A lock file this user cannot write, as one left by a run as root
+    /// that kept the user's settings folder, still holds the turn.  (Root
+    /// may write it anyway: run as another user, this checks more.)
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_this_user_cannot_write_still_takes_turns() {
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = Serial::new();
+        let path = path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        File::create(&path).unwrap().set_permissions(std::fs::Permissions::from_mode(0o444)).unwrap();
+        let other = File::open(&path).unwrap();
+        other.lock().unwrap();
+        assert!(BigTurn::try_take().is_none(), "the other process holds the turn");
+        drop(other);
+        assert!(BigTurn::try_take().is_some());
     }
 }
