@@ -998,7 +998,7 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // cannot land on whatever file the position names by now.
     let sl = with_playlist(shared, &s, &settings, false, |p| p.take(i, args.str("v").unwrap_or("")))?;
     // Trashed outside the playlist's lock: the Recycle Bin can be slow.
-    let trashed = trash::delete(&sl.path);
+    let trashed = ops::delete(&sl.path);
     let finished = with_playlist(shared, &s, &settings, false, |p| Ok((p.finish_delete(&sl, trashed.is_ok()), p.total(), p.version())));
     trashed.map_err(|e| api(500, format!("could not delete {}: {e}", sl.path.display())))?;
     log::info!("moved to the trash: {}", sl.path.display());
@@ -1038,14 +1038,14 @@ fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
             deleted.iter().position(|d| d.undo == undo && d.key == key).ok_or_else(|| api(404, "that delete can no longer be undone"))?;
         deleted.remove(pos).expect("found above")
     };
-    // Outside any lock: the Recycle Bin can be slow.
+    // Outside any lock: the Recycle Bin can be slow.  The error is the
+    // reason alone, as the page puts the file's name before it.
     if let Err(e) = ops::restore(&d.path) {
-        let why = format!("could not restore {}: {e}", d.path.display());
         if !e.retry {
-            return Err(api(404, why));
+            return Err(api(404, e.message));
         }
         remember(&shared.deleted, d);
-        return Err(api(500, why));
+        return Err(api(500, e.message));
     }
     log::info!("restored from the trash: {}", d.path.display());
     with_playlist(shared, &s, &settings, false, |p| {
