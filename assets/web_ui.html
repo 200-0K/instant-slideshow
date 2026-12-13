@@ -753,20 +753,30 @@
   }
 
   // Neighbours' details, and their pictures (videos stream when shown).
+  // Settles once the picture has loaded or failed, or at once when there is
+  // none to load; never if the download is cancelled.
   function preload(i) {
     const n = wrap(i);
-    if (preloaded.has(n)) return;
+    if (preloaded.has(n)) return Promise.resolve();
     preloaded.add(n);
     const version = state.version;
-    fetchItem(n).then((item) => {
+    return fetchItem(n).then((item) => {
       if (item.kind === 'video' || !preloaded.has(n) || state.version !== version) return;
       // Taps may have moved on while the details were on their way: a
       // slide no longer next to the one on screen would share the link
       // with it, and so would any while it is still loading.  The slide on
       // screen preloads its neighbours again once it is up.
       const near = n === wrap(state.index + 1) || n === wrap(state.index - 1);
-      if (near && state.ready) loadImage(n, item);
-      else preloaded.delete(n);
+      if (!near || !state.ready) {
+        preloaded.delete(n);
+        return;
+      }
+      const im = loadImage(n, item);
+      if (im.complete) return;
+      return new Promise((done) => {
+        im.addEventListener('load', done, { once: true });
+        im.addEventListener('error', done, { once: true });
+      });
     }, () => {});
   }
 
@@ -808,7 +818,9 @@
                           (shown ? '&at=' + encodeURIComponent(shown.path) : ''), { timeout: 0 })
         .then((data) => {
           if (!viewerOpen || state.id !== id) return;
-          if (!applyPlaylist(data.total, data.version, data.index, false)) closeViewer();
+          if (applyPlaylist(data.total, data.version, data.index, false)) return;
+          closeViewer();
+          showBanner('This slideshow is empty now: its files were deleted or moved, or its list changed.', { info: true });
         })
         .catch((e) => showBanner('Could not reload the slideshow: ' + e.message, { sticky: true }))
         .finally(() => { reloading = null; });
@@ -917,7 +929,7 @@
   let loadSeq = 0;
   let loaderTimer = 0;
   let retryTimer = 0;
-  function loadMedia(i) {
+  function loadMedia(i, again = false) {
     const seq = ++loadSeq;
     state.ready = false;
     setBlocked(false);
@@ -943,9 +955,10 @@
       state.elapsed = 0;
       state.played = !video;     // a video has yet to play through once
       // The neighbours load once this slide is up: on a slow link they
-      // would otherwise share it with this one.
-      preload(i + 1);
-      preload(i - 1);
+      // would otherwise share it with this one.  The next first, and the
+      // one before once it is done: a picture the PC converts slowly (a big
+      // JPEG XL) would otherwise hold up the next, which a tap shows.
+      preload(i + 1).then(() => { if (seq === loadSeq) preload(i - 1); });
       return true;
     };
     const failed = (e) => {
@@ -961,8 +974,15 @@
       retryTimer = setTimeout(() => { if (seq === loadSeq) loadMedia(i); }, 3000);
     };
     // The server's reason for a picture or video that did not load, or the
-    // browser's lack of support for one it sent.
-    const explain = (item, video) => mediaFailure(item, video).then((why) => settle(false, false, why), failed);
+    // browser's lack of support for one it sent.  One the server sends
+    // when asked again failed in passing (a dropped connection, or a big
+    // picture the PC gave up converting for newer ones a page asked for):
+    // it loads again, once.
+    const explain = (item, video) => mediaFailure(item).then((why) => {
+      if (seq !== loadSeq) return;
+      if (why === null && !again) loadMedia(i, true);
+      else settle(false, false, why || (video ? "This browser can't play this video's format" : "This browser can't show this picture's format"));
+    }, failed);
     fetchItem(i).then((item) => {
       if (seq !== loadSeq) return;
       if (item.kind === 'video') {
@@ -974,22 +994,24 @@
       }
       const im = loadImage(i, item);
       im.onload = () => { if (settle(true, false)) els.slideImg.src = im.src; };
-      im.onerror = () => explain(item, false);
+      // Only for the slide on screen: asking why converts a picture again.
+      im.onerror = () => { if (seq === loadSeq) explain(item, false); };
     }, failed);
   }
 
-  // Why an item's media did not load.  One byte is enough to learn whether
-  // the server sent the file (its error answers are JSON); rejects when the
-  // PC cannot be reached.  No time limit: a picture that failed to convert
-  // is converted again, which can be slow.
-  async function mediaFailure(item, video) {
+  // Why an item's media did not load, or null when the server sends it.
+  // One byte is enough to learn whether the server sent the file (its error
+  // answers are JSON); rejects when the PC cannot be reached.  No time
+  // limit: a picture that failed to convert is converted again, which can
+  // be slow.
+  async function mediaFailure(item) {
     try {
       await getJSON(mediaPath(item), { headers: { Range: 'bytes=0-0' }, timeout: 0 });
     } catch (e) {
       if (e.offline || e.status === 409 || e.status === 410) throw e;
       return e.message;
     }
-    return video ? "This browser can't play this video's format" : "This browser can't show this picture's format";
+    return null;
   }
 
   // A video loops; the timer ends the slide (see tick).  It starts `at`
@@ -1409,7 +1431,9 @@
   // A save goes out once the slides rest for a moment, but at least every
   // few seconds while they move on faster: its answer is how a page that
   // has every slide's details learns that a delete elsewhere renumbered
-  // them.
+  // them.  So one goes even when it describes the same slide as the last
+  // (a short loop comes round to it again); the PC writes nothing for it.
+  // Only leaving the page skips one that would say nothing new.
   function scheduleSessionSave() {
     clearTimeout(sessionTimer);
     const now = performance.now();
@@ -1423,7 +1447,7 @@
     if (!state.id || !state.total) return null;
     const duration = state.durationMs / 1000;
     const key = [state.id, state.sort, state.version, state.index, duration].join('|');
-    if (key === lastSent) return null;
+    if (key === lastSent && keepalive) return null;
     lastSent = key;
     // No version: the save is kept even if the mapping just moved on (the
     // server would otherwise refuse it).  It names the file on screen, which

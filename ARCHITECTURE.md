@@ -144,11 +144,12 @@ a damaged or hostile file costs one slide, not the app.
   stopped (not ended) while in line holds up those behind it, as one
   stopped with the turn holds up all, and a turn under way or a place in
   line when the lock files were deleted still goes on with them. In a
-  process, decodes that wait (copying, web conversions) have the turn in
-  the order they came, and before the loader, which asks again. The loader
-  keeps such a decode in its queue, not on a worker, until its turn: other
-  files decode meanwhile, the turn goes to the most urgent one still
-  wanted, and one no longer wanted never takes it.
+  process, decodes that wait (copying, and web conversions, of which one
+  waits for all) have the turn in the order they came, and before the
+  loader, which asks again. The loader keeps such a decode in its queue,
+  not on a worker, until its turn: other files decode meanwhile, the turn
+  goes to the most urgent one still wanted, and one no longer wanted never
+  takes it.
 - Animations whose frames fit `animation_budget_mb` are kept whole and loop
   for free. Longer ones are *streamed*: the decoder runs a bounded channel
   ahead of playback and decodes the file again for each loop. Frames are
@@ -269,14 +270,25 @@ so positions mean the same file in both.
   the playlist, naming the file it shows, and stays on that file. A page
   that already has every slide's details asks for nothing that could get a
   409, so its position saves, which go out at least every few seconds
-  while the slides move on, are answered with the version, and a new one
-  makes it reload the same way. A save names the file on screen, which is
-  saved wherever it now is. A file id holds until the playlist is built
-  again, so a delete or undo elsewhere does not cut off a video that is
+  while the slides move on (one that names the same slide as the last, in
+  a short loop, too, and the server writes nothing for it), are answered
+  with the version, and a new one makes it reload the same way. A save
+  names the file on screen, which is saved wherever it now is. A file id
+  holds until the playlist is built again or its own file leaves (409), so
+  a delete or undo of another file does not cut off a video that is
   playing.
 - **Gone files.** A file that is no longer there to delete (another program
   deleted or moved it) leaves the playlist with nothing to undo, as in the
-  window.
+  window. So does one found gone while pages play, as a delete here would,
+  so the version moves on: each position save looks at the files the page
+  shows next (the one before the slide on screen, it and the next eight),
+  outside the playlist's lock, and a request for a file's details or its
+  picture finds its own file gone. The folder is then scanned again, for a
+  file under a new name. Gone means nothing at the path at all, in a folder
+  that is there: a file that is there but cannot be opened stays, so the
+  next scan cannot list it again and again, and so do the files of a folder
+  whose drive was unplugged. A list keeps its missing files in their
+  places, as the window does; it changes when the list file does.
 - **Undo.** The server remembers its 20 latest deletes. Undo names one of
   them, so a client cannot restore anything else from the trash. The page
   keeps them too, and after an undo offers the one before. An undo that
@@ -300,13 +312,16 @@ so positions mean the same file in both.
   file's name, never the trash crate's own text, which repeats the paths
   (on Windows it puts the file's path before the system's reason); the log
   has it all, once.
-- **Rescans.** A folder opened again after five minutes, or a list file
-  that changed, is read again in the background; the old playlist serves
-  until the new one is swapped in. A rescan that finds the same files in
-  the same order keeps the old playlist, so clients keep their version. One
+- **Rescans.** A folder opened again after five minutes, or a list file that
+  changed, is read again in the background; the old playlist serves until
+  the new one is swapped in. A playing page's position saves look for a
+  changed list file too, and rescan a folder where a file was found gone,
+  but leave rescans by age to opens: a big folder is not read every five
+  minutes while a phone plays it. A rescan that finds the same files in the
+  same order keeps the old playlist, so clients keep their version. One
   during which a delete or undo began or finished is dropped, as its scan
-  may have read the folder before the file left or came back; the next
-  open scans again.
+  may have read the folder before the file left or came back; the next open
+  scans again.
 - **Access.** Every API call needs the token, given as `?k=`, the
   `X-Auth-Token` header or the cookie the page sets. Tokens are compared in
   constant time. Changes (POST) must carry a JSON body and must not come
@@ -318,7 +333,13 @@ so positions mean the same file in both.
   decoded and re-encoded as JPEG, or as PNG when they have alpha, two at a
   time, as one decode may take up to a gigabyte. A big JPEG XL waits for
   its turn without being one of the two, so smaller pictures convert
-  meanwhile.
+  meanwhile. Of those waiting, the newest a client (an address) asked for
+  goes first, and clients take turns. One with two newer of its client
+  waiting behind it is answered 503 without being decoded: the page wants
+  only the slide on screen and one neighbour still to load, so it has moved
+  on, and browsers give no sign that they dropped a picture. The page
+  preloads the next slide before the one before it, and loads a picture
+  again once when it failed but the server sends it when asked why.
 
 The page is `assets/web_ui.html`, one self-contained file compiled into the
 binary with `include_str!`; the font comes from `fonts/` the same way, and
@@ -419,9 +440,14 @@ common change has one place to start:
   a failed delete left in the home trash or the disk's own removed, and
   trash errors said plainly, without Windows' item paths (`app/ops.rs`);
 - the server's range parsing, tokens and ids, deletes and undos across
-  rescans, a delete of a file already gone, position saves keeping the
-  file on screen, failed undos kept for another try, which rescans are
-  swapped in, and a big conversion waiting for its turn without a place.
+  rescans, a delete of a file already gone, position saves keeping the file
+  on screen, files deleted or renamed elsewhere leaving before a page shows
+  them, a list keeping its missing files and read again when written, saves
+  that change nothing writing nothing, a folder that is not there keeping
+  its files, failed undos kept for another try, which rescans are swapped
+  in, and a big conversion waiting for its turn without a place, the newest
+  picture of a page going first, and one it moved on from giving up the
+  turn.
 
 The window and the web page are checked by driving the real program. See
 BENCHMARKS.md for the scripted runs, which double as end-to-end tests.
