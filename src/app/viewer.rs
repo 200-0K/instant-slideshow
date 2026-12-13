@@ -12,7 +12,7 @@ use crate::store::{self, Session, Settings};
 
 use super::gfx::Gfx;
 use super::ops::{self, Ops, Reply, Request};
-use super::slides::{AnimPlayer, Cache, Img};
+use super::slides::{AnimPlayer, Cache, Entry, Img};
 use super::source::{self, Source};
 use super::texture::Graveyard;
 use super::video::Video;
@@ -72,6 +72,23 @@ pub struct Refusal {
     pub path: PathBuf,
     /// Why, to tell the user.
     pub why: &'static str,
+}
+
+/// What a slideshow rebuilt in another order or set of folders takes over
+/// from the old one (see `Viewer::adopt`): the slide on screen, its clock
+/// and view, the pause, and the video player.
+pub struct Carry {
+    /// The slide on screen, by its old item number and its file.
+    slide: Option<(u32, PathBuf)>,
+    still: Option<Entry>,
+    thumb: Option<Img>,
+    player: Option<AnimPlayer>,
+    video: Option<Result<Video, String>>,
+    paused: bool,
+    paused_elapsed: Duration,
+    shown_at: Option<Instant>,
+    view: View,
+    tried: Vec<Want>,
 }
 
 /// Deletes that can be undone, at most.
@@ -219,6 +236,69 @@ impl Viewer {
 
     pub fn current(&self) -> Option<u32> {
         self.nav.current
+    }
+
+    /// Hand the slide on screen over to the same slideshow rebuilt (see
+    /// `adopt`); this one is about to be left.
+    pub fn carry(&mut self) -> Carry {
+        let slide = self.nav.current.map(|id| (id, self.src.coll.path(id)));
+        let (still, thumb) = slide.as_ref().map_or((None, None), |&(id, _)| self.cache.take(id));
+        Carry {
+            still,
+            thumb,
+            player: slide.as_ref().and_then(|(id, _)| self.players.remove(id)),
+            video: self.video.take(),
+            paused: self.paused,
+            paused_elapsed: self.paused_elapsed,
+            shown_at: self.shown_at,
+            view: self.view,
+            tried: std::mem::take(&mut self.tried),
+            slide,
+        }
+    }
+
+    /// Take over from the slideshow this one replaces (in another order,
+    /// with or without subfolders).  If it starts on the same file, that
+    /// file stays on screen as it was: no blank frame, a video plays on from
+    /// where it was, and its slide time goes on.  It stays paused if it was.
+    pub fn adopt(&mut self, c: Carry) {
+        self.paused = c.paused;
+        self.try_start();
+        let same = match (self.nav.current, &c.slide) {
+            (Some(id), Some((old, path))) if self.src.coll.path(id) == *path => Some((id, *old)),
+            _ => None,
+        };
+        self.video = c.video;
+        if let Some(Ok(v)) = &mut self.video {
+            v.adopt(same.filter(|&(_, old)| v.item == Some(old)).map(|(id, _)| id));
+        }
+        let Some((id, _)) = same else {
+            // It starts elsewhere: what was on screen goes.
+            let g = &mut self.graveyard;
+            if let Some(e) = c.still {
+                e.img.bury(g);
+            }
+            if let Some(t) = c.thumb {
+                t.bury(g);
+            }
+            if let Some(p) = c.player {
+                p.bury(g);
+            }
+            return;
+        };
+        if let Some(e) = c.still {
+            self.cache.insert(id, e.img, e.full_size, &[id], &mut self.graveyard);
+        }
+        if let Some(t) = c.thumb {
+            self.cache.insert_thumb(id, t, &[id], &mut self.graveyard);
+        }
+        if let Some(p) = c.player {
+            self.players.insert(id, p);
+        }
+        self.shown_at = c.shown_at;
+        self.paused_elapsed = c.paused_elapsed;
+        self.view = c.view;
+        self.tried = c.tried;
     }
 
     /// How long the current slide has shown, while paused.
@@ -1071,6 +1151,35 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         v.current().filter(|_| v.shown_at.is_some()).expect("a slide on screen")
+    }
+
+    fn name(v: &Viewer) -> String {
+        v.current().map(|id| file_name(&v.src.coll.path(id))).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_rebuilt_slideshow_keeps_the_slide_on_screen_and_the_pause() {
+        let dir = folder();
+        let mut v = viewer(dir.path(), Sort::Name, "b.png");
+        shown(&mut v);
+        v.apply(Action::TogglePause);
+        std::thread::sleep(Duration::from_millis(20));
+        let (elapsed, shown_at) = (v.paused_elapsed(), v.shown_at);
+
+        // Another order, from the same picture: it is there at once.
+        let mut w = viewer(dir.path(), Sort::Random, "b.png");
+        w.adopt(v.carry());
+        let id = w.current().expect("the same slide");
+        assert_eq!(name(&w), "b.png");
+        assert!(w.cache.contains(id) && w.has_picture(id));
+        assert!(w.paused);
+        assert_eq!((w.paused_elapsed(), w.shown_at), (elapsed, shown_at));
+
+        // Starting on another file, only the pause is kept.
+        let mut x = viewer(dir.path(), Sort::Name, "c.png");
+        x.adopt(w.carry());
+        assert_eq!(name(&x), "c.png");
+        assert!(x.paused && x.paused_elapsed() == Duration::ZERO && x.cache.peek(id).is_none());
     }
 
     #[test]

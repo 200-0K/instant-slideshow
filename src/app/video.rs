@@ -199,6 +199,17 @@ impl Video {
         self.live = false;
     }
 
+    /// Play on as item `id` of a slideshow rebuilt around the same file (in
+    /// another order, see `Viewer::adopt`), or with None let go of the file:
+    /// the old slideshow's item numbers mean nothing there.
+    pub fn adopt(&mut self, id: Option<u32>) {
+        if id.is_none() {
+            self.stop();
+        }
+        self.item = id;
+        self.shown = id.filter(|_| self.fresh);
+    }
+
     /// mpv never pauses or resumes by itself (`keep-open-pause=no`), so
     /// this is the one place its pause state is decided.
     pub fn set_pause(&mut self, paused: bool) {

@@ -463,7 +463,7 @@ impl App {
         }
         let at = v.current().map(|id| v.src.coll.path(id));
         let s = source::reorder(&v.session, at, &self.state, sort);
-        self.show(s);
+        self.replay(s);
     }
 
     /// Play the folder on screen again with or without its subfolders,
@@ -473,7 +473,17 @@ impl App {
         let mut s = v.session.clone();
         s.last_path = v.current().map(|id| v.src.coll.path(id));
         s.set_recursive(on);
+        self.replay(s);
+    }
+
+    /// Play the slideshow on screen as `s` instead: a new collection, but the
+    /// slide on screen stays as it is (see `Viewer::adopt`).
+    fn replay(&mut self, s: Session) {
+        let carry = self.viewer().map(Viewer::carry);
         self.show(s);
+        if let (Some(c), Screen::Viewer(v)) = (carry, &mut self.screen) {
+            v.adopt(c);
+        }
     }
 
     /// Show a dialog on a thread of its own, one at a time; its answer

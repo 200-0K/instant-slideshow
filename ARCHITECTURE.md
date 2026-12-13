@@ -63,6 +63,11 @@ one exception is the media filter: whether a GIF, WebP or PNG animates is in
 its headers, so while a filter is on, `collection/probe.rs` reads them on a
 thread of its own and refiles what the extension guessed wrong.
 
+A new order or subfolder setting builds the slideshow again, starting at the
+current file as at a saved position. The slide on screen is carried across
+(`Viewer::carry`, `Viewer::adopt`): its picture, animation or playing video,
+the pause, the slide timer and the zoom, so nothing blinks or starts over.
+
 **The event loop sleeps.** `App::about_to_wait` gathers the next moment
 anything changes on its own and sleeps until then, or until input or a
 worker result arrives through the event proxy. The candidates are the slide
@@ -209,6 +214,9 @@ common change has one place to start:
 - decoders (orientation in every container, scaled JPEG, size limits,
   animations and their loop lengths, truncated files);
 - the loader's queue replacement, one size of a file at a time;
+- the viewer keeping its slide across a rebuild, failed sharper decodes,
+  vector zoom steps and which files count as failed (`app/viewer.rs`), and
+  an animation waiting for its decoder (`app/slides.rs`);
 - the store's edits, backup copy and legacy import, checkpoint merges and
   settings changes, and session summaries;
 - opening, reordering and the start screen's defaults, and on Windows

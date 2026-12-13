@@ -129,6 +129,15 @@ impl Cache {
         self.thumbs.insert(id, img);
     }
 
+    /// Take `id`'s still and thumbnail out, to move them to another cache.
+    pub fn take(&mut self, id: u32) -> (Option<Entry>, Option<Img>) {
+        let entry = self.map.remove(&id);
+        if let Some(e) = &entry {
+            self.bytes -= e.img.bytes();
+        }
+        (entry, self.thumbs.remove(&id))
+    }
+
     pub fn remove(&mut self, id: u32, g: &mut Graveyard) {
         if let Some(e) = self.map.remove(&id) {
             self.bytes -= e.img.bytes();
