@@ -119,6 +119,17 @@ pub(crate) fn limits() -> Limits {
     l
 }
 
+/// jxl-oxide counts its own working memory against the limit, not just the
+/// output: it keeps every channel as f32 planes, 25 to 30 bytes a pixel, so
+/// `MAX_ALLOC` would stop it at about 40 MP.  Four times that covers about
+/// 150 MP.  The output is still held to the budget by `from_decoder`,
+/// before anything is decoded.
+fn jxl_limits() -> Limits {
+    let mut l = limits();
+    l.max_alloc = Some(4 * MAX_ALLOC);
+    l
+}
+
 /// Refuse a decode that needs more than `MAX_ALLOC` bytes.  A damaged
 /// header can claim 65535x65535 pixels, and a failed allocation aborts the
 /// whole app instead of failing one slide.
@@ -153,7 +164,7 @@ pub fn decode(path: &Path, format: Format, bound: Option<(u32, u32)>) -> Result<
         Format::Jxl => {
             let file = std::fs::File::open(path).map_err(err)?;
             let mut dec = jxl_oxide::integration::JxlDecoder::new(BufReader::new(file)).map_err(err)?;
-            dec.set_limits(limits()).map_err(err)?;
+            dec.set_limits(jxl_limits()).map_err(err)?;
             // Already upright: jxl-oxide applies the codestream's orientation,
             // which the format makes authoritative.  The Exif copy that
             // `orientation()` would apply again is only kept for rebuilding
@@ -584,9 +595,19 @@ mod tests {
         let path = dir.path().join("huge.jpg");
         std::fs::write(&path, &jpeg).unwrap();
         assert!(decode(&path, Format::Jpeg, Some((1920, 1080))).is_err());
+        // A 300x300 JPEG XL whose size header was rewritten to 8192x65535.
+        assert!(too_large(decode(&fixture("huge.jxl"), Format::Jxl, Some((1920, 1080)))));
         // A 64x64 AVIF whose alpha stream claims 65535x65535: the colour
         // stream alone passes.
         assert!(too_large(decode(&fixture("huge_alpha.avif"), Format::Avif, Some((1920, 1080)))));
+    }
+
+    #[test]
+    fn jpeg_xl_beyond_40_mp_decodes() {
+        // 8256x5504 in one flat colour (6 KB): jxl-oxide's own working set
+        // for it is about a gigabyte, more than the output budget.
+        let s = decode(&fixture("flat45mp.jxl"), Format::Jxl, Some((1920, 1080))).unwrap();
+        assert_eq!(((s.pixels.width, s.pixels.height), s.full_size), ((1620, 1080), (8256, 5504)));
     }
 
     #[test]
