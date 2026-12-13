@@ -11,12 +11,13 @@
 
 use std::io::{BufReader, Read};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::OnceLock;
 
 use fast_image_resize as fr;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
 use super::format::Format;
+use super::turn::BigTurn;
 use super::{exif, heif};
 
 /// Decoded pixels, rows packed: 1 (gray), 3 (RGB) or 4 (RGBA, straight
@@ -130,16 +131,16 @@ fn jxl_limits() -> Limits {
     l
 }
 
-/// Wait for the turn of a JPEG XL decode that needs more than `MAX_ALLOC`
-/// (27 bytes a pixel, as measured on a 100 MP photo); `None` for a smaller
-/// one.  One such decode runs at a time in the whole app, across the
-/// loader's workers and the web view's conversions, so that several never
-/// add up to more memory than the computer has: a failed allocation aborts
-/// the whole app instead of failing one slide.
-fn big_jxl_turn((w, h): (u32, u32)) -> Option<MutexGuard<'static, ()>> {
-    static TURN: Mutex<()> = Mutex::new(());
-    // A decode that panicked leaves nothing behind to clean up.
-    (u64::from(w) * u64::from(h) * 27 > MAX_ALLOC).then(|| TURN.lock().unwrap_or_else(PoisonError::into_inner))
+/// Whether a JPEG XL decode of this size and colour type needs more than
+/// `MAX_ALLOC`, and so takes turns with other such decodes (see `turn`).
+/// jxl-oxide keeps every channel as f32 planes; the peak bytes a pixel
+/// measured at 39 MP are 27.6 for RGB 8-bit, 30.5 for RGB 16-bit, 32.7 for
+/// RGBA 8-bit and 40.7 for RGBA 16-bit (an alpha plane, a wider output and
+/// its 8-bit copy).  Charged here: 28, 34, 34 and 42.
+fn jxl_needs_turn((w, h): (u32, u32), color: image::ColorType) -> bool {
+    let bytes = u64::from(color.bytes_per_pixel());
+    let per_pixel = 28 + 2 * bytes.saturating_sub(3) + if color.has_alpha() { 4 } else { 0 };
+    u64::from(w) * u64::from(h) * per_pixel > MAX_ALLOC
 }
 
 /// Refuse a decode that needs more than `MAX_ALLOC` bytes.  A damaged
@@ -149,10 +150,28 @@ pub(crate) fn check_alloc(bytes: u64, (w, h): (u32, u32)) -> Result<()> {
     if bytes > MAX_ALLOC { Err(DecodeError(format!("image too large or damaged ({w}x{h})"))) } else { Ok(()) }
 }
 
+/// Whether a decode may go on, once its header has said whether it needs
+/// the turn of a big decode (see `decode_when`).
+pub enum Go {
+    /// Go on, holding the turn if it needs one.
+    Now(Option<BigTurn>),
+    /// Not now: it needs the turn and it is not its turn.
+    NotNow,
+}
+
 /// Decode `path` to fit inside `bound` (physical pixels), or at full
-/// resolution when `bound` is `None`.
+/// resolution when `bound` is `None`.  A decode too big to run beside
+/// another waits for its turn.
 pub fn decode(path: &Path, format: Format, bound: Option<(u32, u32)>) -> Result<Still> {
-    match format {
+    let wait = &mut |big: bool| Go::Now(big.then(BigTurn::take));
+    Ok(decode_when(path, format, bound, wait)?.expect("a decode that waits for its turn goes on"))
+}
+
+/// `decode`, but a decode that may need the turn of a big decode (only
+/// JPEG XL does) asks `go` once it has read the header, saying whether it
+/// does.  `Ok(None)` when `go` says not now: nothing has been decoded.
+pub fn decode_when(path: &Path, format: Format, bound: Option<(u32, u32)>, go: &mut dyn FnMut(bool) -> Go) -> Result<Option<Still>> {
+    let still = match format {
         Format::Jpeg => {
             let data = std::fs::read(path).map_err(err)?;
             decode_jpeg(&data, bound).or_else(|e| {
@@ -173,17 +192,7 @@ pub fn decode(path: &Path, format: Format, bound: Option<(u32, u32)>) -> Result<
         }
         Format::Svg => decode_svg(path, bound),
         Format::Avif => decode_avif(path, bound),
-        Format::Jxl => {
-            let file = std::fs::File::open(path).map_err(err)?;
-            let mut dec = jxl_oxide::integration::JxlDecoder::new(BufReader::new(file)).map_err(err)?;
-            dec.set_limits(jxl_limits()).map_err(err)?;
-            let _turn = big_jxl_turn(dec.dimensions());
-            // Already upright: jxl-oxide applies the codestream's orientation,
-            // which the format makes authoritative.  The Exif copy that
-            // `orientation()` would apply again is only kept for rebuilding
-            // the original JPEG.
-            from_decoder(dec, bound, 1)
-        }
+        Format::Jxl => return decode_jxl(path, bound, go),
         Format::Raw => decode_raw(path, bound),
         Format::Video => Err(DecodeError("not an image".into())),
         _ => {
@@ -191,7 +200,24 @@ pub fn decode(path: &Path, format: Format, bound: Option<(u32, u32)>) -> Result<
             let reader = ImageReader::open(path).map_err(err)?.with_guessed_format().map_err(err)?;
             generic_from_reader(reader, bound)
         }
-    }
+    };
+    still.map(Some)
+}
+
+fn decode_jxl(path: &Path, bound: Option<(u32, u32)>, go: &mut dyn FnMut(bool) -> Go) -> Result<Option<Still>> {
+    let file = std::fs::File::open(path).map_err(err)?;
+    let mut dec = jxl_oxide::integration::JxlDecoder::new(BufReader::new(file)).map_err(err)?;
+    dec.set_limits(jxl_limits()).map_err(err)?;
+    // A damaged header claiming more than the budget fails at once, with no
+    // turn to wait for.
+    check_alloc(dec.total_bytes(), dec.dimensions())?;
+    // Held through the decode and the resize.
+    let Go::Now(_turn) = go(jxl_needs_turn(dec.dimensions(), dec.color_type())) else { return Ok(None) };
+    // Already upright: jxl-oxide applies the codestream's orientation,
+    // which the format makes authoritative.  The Exif copy that
+    // `orientation()` would apply again is only kept for rebuilding the
+    // original JPEG.
+    from_decoder(dec, bound, 1).map(Some)
 }
 
 fn register_extra_formats() {
@@ -526,7 +552,7 @@ fn check_avif_claims(avif: &avif_parse::AvifData) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -589,6 +615,15 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
     }
 
+    /// A JPEG XL file `name` in `dir` whose header claims 8256x5504, cut
+    /// short there: it asks for the big-decode turn as the whole file does,
+    /// then fails at once.
+    pub(crate) fn big_header(dir: &Path, name: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, &std::fs::read(fixture("flat45mp.jxl")).unwrap()[..32]).unwrap();
+        path
+    }
+
     #[test]
     fn jpeg_xl_is_not_turned_twice() {
         // A 40x20 JPEG with orientation 6 (marker top left), transcoded
@@ -638,19 +673,42 @@ mod tests {
 
     #[test]
     fn jpeg_xl_beyond_40_mp_decodes_one_at_a_time() {
+        let _serial = crate::media::turn::Serial::new();
         // 8256x5504 in one flat colour (6 KB): jxl-oxide's own working set
         // for it is about a gigabyte, more than the output budget.
         let s = decode(&fixture("flat45mp.jxl"), Format::Jxl, Some((1920, 1080))).unwrap();
         assert_eq!(((s.pixels.width, s.pixels.height), s.full_size), ((1620, 1080), (8256, 5504)));
-        // Such a decode waits while another has the turn.  A header that
-        // claims 8192x65535 fails at once, once it has its turn.
-        let turn = big_jxl_turn((8256, 5504)).expect("45 MP takes turns");
-        assert!(big_jxl_turn((6000, 4000)).is_none(), "24 MP does not");
-        let waiting = std::thread::spawn(|| decode(&fixture("huge.jxl"), Format::Jxl, Some((1920, 1080))).is_err());
+        // Such a decode waits while another has the turn.
+        let dir = tempfile::tempdir().unwrap();
+        let cut = big_header(dir.path(), "cut.jxl");
+        let turn = BigTurn::try_take().expect("the turn is free");
+        let waiting = std::thread::spawn(move || decode(&cut, Format::Jxl, None).is_err());
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert!(!waiting.is_finished(), "it waits for the turn taken above");
         drop(turn);
         assert!(waiting.join().unwrap());
+        // Asked rather than waiting, it gives up before decoding anything.
+        let mut asked = Vec::new();
+        let not_now = decode_when(&fixture("flat45mp.jxl"), Format::Jxl, None, &mut |big| {
+            asked.push(big);
+            Go::NotNow
+        });
+        assert!(matches!(not_now, Ok(None)) && asked == [true]);
+        // A header that claims 8192x65535 fails at once, without asking.
+        assert!(decode_when(&fixture("huge.jxl"), Format::Jxl, None, &mut |_| panic!("asked")).is_err());
+    }
+
+    #[test]
+    fn jpeg_xl_turns_are_charged_by_colour_type_and_depth() {
+        use image::ColorType::{Rgb8, Rgb16, Rgba8, Rgba16};
+        // 39 MP takes turns, 24 MP does not.  At 36 MP only RGB 8-bit fits
+        // the budget: RGBA 16-bit needs half again as much.
+        assert!(jxl_needs_turn((7680, 5120), Rgb8));
+        assert!(!jxl_needs_turn((6000, 4000), Rgba16));
+        assert!(!jxl_needs_turn((7360, 4912), Rgb8));
+        for color in [Rgb16, Rgba8, Rgba16] {
+            assert!(jxl_needs_turn((7360, 4912), color), "{color:?}");
+        }
     }
 
     #[test]
