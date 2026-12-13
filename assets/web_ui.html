@@ -700,14 +700,16 @@
     return im;
   }
 
+  // Stop the downloads of slides not in `keep`, and forget that they were
+  // preloaded, so each is preloaded again once it is a neighbour.
   function cancelLoads(keep) {
     for (const [n, im] of loading) {
       if (keep.includes(n)) continue;
       loading.delete(n);
-      preloaded.delete(n);
       im.onload = im.onerror = null;
       im.removeAttribute('src');     // stops the download
     }
+    for (const n of preloaded) if (!keep.includes(n)) preloaded.delete(n);
   }
 
   // Neighbours' details, and their pictures (videos stream when shown).
@@ -717,8 +719,14 @@
     preloaded.add(n);
     const version = state.version;
     fetchItem(n).then((item) => {
-      // Moving on, or a new mapping, may have dropped it meanwhile.
-      if (item.kind !== 'video' && preloaded.has(n) && state.version === version) loadImage(n, item);
+      if (item.kind === 'video' || !preloaded.has(n) || state.version !== version) return;
+      // Taps may have moved on while the details were on their way: a
+      // slide no longer next to the one on screen would share the link
+      // with it, and so would any while it is still loading.  The slide on
+      // screen preloads its neighbours again once it is up.
+      const near = n === wrap(state.index + 1) || n === wrap(state.index - 1);
+      if (near && state.ready) loadImage(n, item);
+      else preloaded.delete(n);
     }, () => {});
   }
 
