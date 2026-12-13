@@ -122,18 +122,24 @@ a damaged or hostile file costs one slide, not the app.
   pass another, and after its turn it joins at the back. So with up to
   eight processes none waits for more than one turn of each other, as
   long as a turn lasts longer than the line takes to move up, up to
-  100 ms a place; big decodes take seconds. A process that ends, however
-  it ends, gives up its place with its files, and a window whose loader
-  has no worker left to ask again (all busy with other files) leaves the
-  line and joins it again at the back. Not promised: more processes than
-  that wait beyond the line and go in no order, and one stopped (not
-  ended) while in line holds up those behind it, as one stopped with the
-  turn holds up all. In a process, decodes that wait (copying, web
-  conversions) have the turn in the order they came, and before the
-  loader, which asks again. The loader keeps such a decode in its queue,
-  not on a worker, until its turn: other files decode meanwhile, the turn
-  goes to the most urgent one still wanted, and one no longer wanted never
-  takes it.
+  100 ms a place; big decodes take seconds. A process keeps the lock files
+  open. On Windows they cannot be deleted while open; elsewhere a process
+  opens them again when it joins the line if they were deleted (with the
+  settings folder, say), so processes that had them open take turns again
+  with the others from their next turn on. Lock files that could not be
+  opened are tried again at the first big decode 10 seconds on. A process
+  that ends, however it ends, gives up its place with its files, and a
+  window whose loader has no worker left to ask again (all busy with other
+  files) leaves the line and joins it again at the back. Not promised:
+  more processes than that wait beyond the line and go in no order, one
+  stopped (not ended) while in line holds up those behind it, as one
+  stopped with the turn holds up all, and a turn under way or a place in
+  line when the lock files were deleted still goes on with them. In a
+  process, decodes that wait (copying, web conversions) have the turn in
+  the order they came, and before the loader, which asks again. The loader
+  keeps such a decode in its queue, not on a worker, until its turn: other
+  files decode meanwhile, the turn goes to the most urgent one still
+  wanted, and one no longer wanted never takes it.
 - Animations whose frames fit `animation_budget_mb` are kept whole and loop
   for free. Longer ones are *streamed*: the decoder runs a bounded channel
   ahead of playback and decodes the file again for each loop. Frames are
@@ -341,7 +347,8 @@ common change has one place to start:
   in line going first unless it ends, a loader no longer asking leaving
   the line, decodes that wait going in the order they came and before one
   that asks, and the lock files next to the settings, in a folder of the
-  user's own, also when this user cannot write them;
+  user's own, also when this user cannot write them, deleted while open, or
+  not opened at first;
 - the loader's queue replacement, one size of a file at a time, and big
   decodes waiting in the queue for the turn by urgency, giving up when no
   longer wanted, and their place in line with them;
