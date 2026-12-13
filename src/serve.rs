@@ -162,6 +162,17 @@ struct Deleted {
     generation: u64,
 }
 
+/// Keep a delete for undo, in the order they were made, the oldest
+/// dropped beyond `UNDO_DEPTH`.  A failed undo puts its delete back here.
+fn remember(deleted: &Mutex<VecDeque<Deleted>>, d: Deleted) {
+    let mut deleted = lock(deleted);
+    let at = deleted.partition_point(|e| e.undo < d.undo);
+    deleted.insert(at, d);
+    if deleted.len() > UNDO_DEPTH {
+        deleted.pop_front();
+    }
+}
+
 /// A failure that maps to one HTTP status.
 struct ApiError(u16, String);
 
@@ -461,6 +472,10 @@ struct Playlist {
     generation: u64,
     /// Deletes and undos since the build.
     changes: u32,
+    /// Deletes finished since the build (their files left, or stayed): a
+    /// rescan begun after a delete took its slide may have read the folder
+    /// before the file left.  Not part of the version, as nothing moves.
+    settled: u32,
     /// Animations' loop lengths, read once.
     holds: HashMap<u32, u64>,
     /// A rescan is under way (see `with_playlist`).
@@ -481,6 +496,13 @@ struct Slide {
 impl Playlist {
     fn version(&self) -> String {
         format!("{:x}-{}", self.generation, self.changes)
+    }
+
+    /// What `adopt` compares to learn whether a delete or undo landed during
+    /// a rescan: the build, its deletes and undos begun, and its deletes
+    /// finished.
+    fn since(&self) -> (u64, u32, u32) {
+        (self.generation, self.changes, self.settled)
     }
 
     fn stale(&self) -> bool {
@@ -535,6 +557,7 @@ impl Playlist {
     /// folder before the file left; there it is found by path and taken out.
     /// Returns the build and id the file left, for undo.
     fn finish_delete(&mut self, sl: &Slide, trashed: bool) -> (u64, u32) {
+        self.settled += 1;
         if self.generation == sl.generation {
             if !trashed {
                 self.coll.restore(sl.id);
@@ -639,6 +662,7 @@ fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
         built: Instant::now(),
         generation: getrandom::u64().expect("the system random number generator"),
         changes: 0,
+        settled: 0,
         holds: HashMap::new(),
         rebuilding: false,
         rescan: false,
@@ -676,7 +700,7 @@ fn with_playlist<T>(
         None => *p = Some(build(s, settings)?),
         Some(old) if refresh && !old.rebuilding && old.stale() => {
             old.rebuilding = true;
-            let since = (old.generation, old.changes);
+            let since = old.since();
             let (slot, s, settings) = (slot.clone(), s.clone(), settings.clone());
             std::thread::spawn(move || {
                 // Fingerprinted here, outside the lock, like the scan.
@@ -693,18 +717,18 @@ fn with_playlist<T>(
 }
 
 /// Put a rescan's playlist (and its `listing`) in the slot, in place of the
-/// one it was started from (`since`: that one's generation and changes),
-/// unless that would lose something:
-/// - Deletes or undos landed during the scan, which may have read their
-///   folders before them: the old playlist stays.  It is still stale, so
-///   the next open scans again.
+/// one it was started from (`since`: that one's `Playlist::since`), unless
+/// that would lose something:
+/// - Deletes or undos begun or finished during the scan, which may have
+///   read their folders before the files left or came back: the old
+///   playlist stays.  It is still stale, so the next open scans again.
 /// - The scan found the same files in the same order: the old playlist
 ///   stays, so clients keep their version and their videos play on.
 /// - Another build took its place (a request panicked): that one is as new.
 ///
 /// A failed scan (the source is gone) drops the playlist, so the next
 /// request builds it again and reports why.
-fn adopt(slot: &mut Option<Playlist>, fresh: Result<(Playlist, u64), ApiError>, since: (u64, u32)) {
+fn adopt(slot: &mut Option<Playlist>, fresh: Result<(Playlist, u64), ApiError>, since: (u64, u32, u32)) {
     let Some(old) = slot.as_mut() else {
         *slot = fresh.ok().map(|(p, _)| p);
         return;
@@ -713,7 +737,7 @@ fn adopt(slot: &mut Option<Playlist>, fresh: Result<(Playlist, u64), ApiError>, 
         return;
     }
     old.rebuilding = false;
-    if old.changes != since.1 {
+    if old.since() != since {
         return;
     }
     match fresh {
@@ -984,11 +1008,7 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let undo = {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let undo = NEXT.fetch_add(1, Ordering::Relaxed);
-        let mut deleted = lock(&shared.deleted);
-        deleted.push_back(Deleted { undo, key: playlist_key(&s), id, path: sl.path.clone(), generation });
-        if deleted.len() > UNDO_DEPTH {
-            deleted.pop_front();
-        }
+        remember(&shared.deleted, Deleted { undo, key: playlist_key(&s), id, path: sl.path.clone(), generation });
         undo
     };
     let (_, total, version) = finished?;
@@ -1006,7 +1026,8 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
 }
 
 /// Bring back a file this server deleted, as the window's Ctrl+Z does.
-/// Only the latest deletes, each once, and into the session it left.
+/// Only the latest deletes, each once, and into the session it left.  One
+/// that fails while the file is still in the trash can be tried again.
 fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
     let undo = args.0.get("undo").and_then(Value::as_u64).ok_or_else(|| api(400, "missing or invalid \"undo\""))?;
@@ -1018,7 +1039,14 @@ fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
         deleted.remove(pos).expect("found above")
     };
     // Outside any lock: the Recycle Bin can be slow.
-    ops::restore(&d.path).map_err(|e| api(500, format!("could not restore {}: {e}", d.path.display())))?;
+    if let Err(e) = ops::restore(&d.path) {
+        let why = format!("could not restore {}: {e}", d.path.display());
+        if !e.retry {
+            return Err(api(404, why));
+        }
+        remember(&shared.deleted, d);
+        return Err(api(500, why));
+    }
     log::info!("restored from the trash: {}", d.path.display());
     with_playlist(shared, &s, &settings, false, |p| {
         let index = p.finish_undo(&d);
@@ -1223,6 +1251,7 @@ mod tests {
             built: Instant::now(),
             generation,
             changes: 0,
+            settled: 0,
             holds: HashMap::new(),
             rebuilding: false,
             rescan: false,
@@ -1288,7 +1317,7 @@ mod tests {
 
     #[test]
     fn rescans_keep_what_they_would_lose() {
-        let rescan = |old: Playlist, files: &[&str], since: (u64, u32)| {
+        let rescan = |old: Playlist, files: &[&str], since: (u64, u32, u32)| {
             let fresh = listed(files, 2);
             let listing = fresh.listing();
             let mut slot = Some(old);
@@ -1301,20 +1330,59 @@ mod tests {
             p
         };
         // Nothing new: the old build stays, so clients keep their URLs.
-        assert_eq!(rescan(old(), &["/m/a.jpg", "/m/b.jpg"], (1, 0)), Some((1, false)));
+        assert_eq!(rescan(old(), &["/m/a.jpg", "/m/b.jpg"], (1, 0, 0)), Some((1, false)));
         // Something new, or the same files in another order: swapped in.
-        assert_eq!(rescan(old(), &["/m/a.jpg", "/m/b.jpg", "/m/c.jpg"], (1, 0)), Some((2, false)));
-        assert_eq!(rescan(old(), &["/m/b.jpg", "/m/a.jpg"], (1, 0)), Some((2, false)));
+        assert_eq!(rescan(old(), &["/m/a.jpg", "/m/b.jpg", "/m/c.jpg"], (1, 0, 0)), Some((2, false)));
+        assert_eq!(rescan(old(), &["/m/b.jpg", "/m/a.jpg"], (1, 0, 0)), Some((2, false)));
         // A delete landed during the scan: kept, to be scanned again.
         let mut changed = old();
         let sl = changed.take(0, &changed.version()).ok().unwrap();
         changed.finish_delete(&sl, true);
-        assert_eq!(rescan(changed, &["/m/a.jpg", "/m/b.jpg"], (1, 0)), Some((1, false)));
+        assert_eq!(rescan(changed, &["/m/a.jpg", "/m/b.jpg"], (1, 0, 0)), Some((1, false)));
         // Built again meanwhile: that build is as new.
-        assert_eq!(rescan(listed(&["/m/a.jpg"], 9), &["/m/a.jpg", "/m/b.jpg"], (1, 0)), Some((9, false)));
+        assert_eq!(rescan(listed(&["/m/a.jpg"], 9), &["/m/a.jpg", "/m/b.jpg"], (1, 0, 0)), Some((9, false)));
         // The source is gone: dropped, so the next request says why.
         let mut slot = Some(old());
-        adopt(&mut slot, Err(api(404, "gone")), (1, 0));
+        adopt(&mut slot, Err(api(404, "gone")), (1, 0, 0));
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn a_failed_undo_keeps_its_place() {
+        let sl = listed(&["/m/a.jpg"], 1).at(0, None).ok().unwrap();
+        let kept = Mutex::new(VecDeque::new());
+        for undo in 1..=UNDO_DEPTH as u64 + 1 {
+            remember(&kept, Deleted { undo, ..deleted(&sl, (1, 0)) });
+        }
+        let undos = || lock(&kept).iter().map(|d| d.undo).collect::<Vec<_>>();
+        let all = undos();
+        assert_eq!((all[0], all.len()), (2, UNDO_DEPTH));
+        // Taken out to be undone, a delete meanwhile, the undo failed and
+        // put back: where it was, so the deletes after it still come first.
+        let taken = lock(&kept).remove(4).unwrap();
+        remember(&kept, Deleted { undo: 99, ..deleted(&sl, (1, 0)) });
+        remember(&kept, taken);
+        assert_eq!(undos(), [&all[1..], &[99]].concat());
+    }
+
+    #[test]
+    fn a_rescan_begun_while_a_file_goes_to_the_trash_is_dropped() {
+        let mut p = listed(&["/m/a.jpg", "/m/b.jpg"], 1);
+        let sl = p.take(0, &p.version()).ok().unwrap();
+        // Another client's open starts a rescan after the slide was taken,
+        // and its scan reads the folder while the file is still there.
+        p.rebuilding = true;
+        let since = p.since();
+        let fresh = listed(&["/m/a.jpg", "/m/b.jpg"], 2);
+        let listing = fresh.listing();
+        let version = p.version();
+        p.finish_delete(&sl, true);
+        // Finishing the delete moves nothing, so clients keep their version.
+        assert_eq!(p.version(), version);
+        let mut slot = Some(p);
+        adopt(&mut slot, Ok((fresh, listing)), since);
+        let kept = slot.unwrap();
+        assert_eq!((kept.generation, kept.rebuilding), (1, false));
+        assert_eq!(names(&kept), ["b.jpg"]);
     }
 }
