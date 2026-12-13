@@ -114,8 +114,10 @@ undone.
 
 Moving the mouse shows the controls; they stay while the pointer is on
 them. They include a button back to the start screen, the seek bar for
-videos, the slide time (click it for a choice, or scroll over it), the order
-and what to show, and a menu with the actions above and Include subfolders.
+videos (the slide stays while its handle is held, and a video plays to its
+end from where it is put), the slide time (click it for a choice, or scroll
+over it), the order and what to show, and a menu with the actions above and
+Include subfolders.
 Changing the order or Include subfolders keeps the slide on screen as it
 was, paused or playing. The taskbar shows the name of the folder or list
 that is playing. On the start screen, Tab moves through the buttons and the

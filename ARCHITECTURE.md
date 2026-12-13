@@ -143,6 +143,9 @@ frames there at random.
   without ever saying the file ended (libmpv 0.37 with sound, after such a
   seek while paused); a file that plays, near its end, and has not moved
   for 1.5 seconds counts as ended all the same.
+- A seek bar belongs to its file, and while its handle is held the slide
+  stays and its video neither replays nor moves on. From where it is put,
+  a video plays to its end before the slideshow moves on.
 
 **One settings file, many writers.** The window and the web server may run
 at the same time. Every change goes through `Store::edit`, a locked
@@ -262,10 +265,11 @@ common change has one place to start:
   decodes waiting in the queue for the turn by urgency, giving up when no
   longer wanted;
 - the viewer keeping its slide, or its failure, across a rebuild, failed
-  sharper decodes, vector zoom steps and which files count as failed
-  (`app/viewer.rs`), where a seek in a video lands and when one that
-  stopped at its end counts as ended (`app/video.rs`), and an animation
-  waiting for its decoder (`app/slides.rs`);
+  sharper decodes, vector zoom steps, which files count as failed and a
+  held seek bar keeping the slide (`app/viewer.rs`), where a seek in a
+  video lands and when one that stopped at its end counts as ended
+  (`app/video.rs`), and an animation waiting for its decoder
+  (`app/slides.rs`);
 - a double-click leaving the slide, its clock and its pause as they were,
   and a single click stepping back once, after the double-click time
   (`app/mod.rs`);

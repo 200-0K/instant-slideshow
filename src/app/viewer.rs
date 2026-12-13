@@ -42,8 +42,9 @@ pub enum Action {
     Filter(u8),
     ToggleScrubber,
     Reveal,
-    /// Video position in seconds; `true` for an exact (final) seek.
-    Seek(f64, bool),
+    /// Video position in seconds, for the video of item `id` only; `true`
+    /// for an exact (final) seek.
+    Seek(u32, f64, bool),
     /// Video volume, 0-100.
     Volume(f64),
 }
@@ -180,7 +181,8 @@ pub struct Viewer {
     muted: bool,
     /// Volume or mute changed: the app saves them.
     pub audio_changed: bool,
-    /// Video position under the seek bar while it is dragged.
+    /// Video position under the seek bar's handle while it is held: the
+    /// slide and its video wait (see `slide_due`).
     pub seek_drag: Option<f64>,
     wake: Wake,
     /// The scan sent more than one turn's budget: come back at once for the
@@ -598,9 +600,11 @@ impl Viewer {
     /// A video shorter than the slide plays again until the slide's time is
     /// up (as animations loop); a longer one plays to its end.  This looks at
     /// where the video is, not at it just ending, so a video that ended while
-    /// the slideshow was paused plays again when it resumes.
+    /// the slideshow was paused plays again when it resumes.  Not while the
+    /// seek bar's handle is held: the user is choosing where it plays from.
     fn replay_video(&mut self, now: Instant) {
         if !self.paused
+            && self.seek_drag.is_none()
             && let Some(at) = self.shown_at
             && now < at + self.duration()
             && let Some(v) = self.current_video_mut()
@@ -610,10 +614,11 @@ impl Viewer {
         }
     }
 
-    /// When the slide timer moves on.  Not while a click's step back waits:
-    /// the click was made on this slide.
+    /// When the slide timer moves on.  Not while a click's step back waits
+    /// (the click was made on this slide), nor while the scrubber or the
+    /// seek bar's handle is held.
     fn slide_due(&self) -> Option<Instant> {
-        if self.paused || self.scrub.is_some() || self.back_at.is_some() {
+        if self.paused || self.scrub.is_some() || self.seek_drag.is_some() || self.back_at.is_some() {
             return None;
         }
         let id = self.nav.current?;
@@ -962,9 +967,10 @@ impl Viewer {
                     v.set_volume(vol);
                 }
             }
-            Action::Seek(t, exact) => {
-                self.seek_drag = if exact { None } else { Some(t) };
-                if let Some(v) = self.current_video_mut() {
+            Action::Seek(id, t, exact) => {
+                if self.nav.current == Some(id)
+                    && let Some(v) = self.current_video_mut()
+                {
                     v.seek(t, exact);
                 }
             }
@@ -1334,6 +1340,27 @@ pub mod tests {
         v.apply(Action::Next);
         v.pump(None, t + Duration::from_secs(1));
         assert_eq!(name(&v), "b.png");
+    }
+
+    #[test]
+    fn a_held_seek_bar_keeps_the_slide_until_let_go_or_left() {
+        let dir = folder();
+        let mut v = viewer(dir.path(), Sort::Name, "b.png");
+        shown(&mut v);
+        scanned(&mut v);
+        let due = v.slide_due().expect("a slide timer");
+        // The handle is pressed: the slide waits past its time.
+        v.seek_drag = Some(1.0);
+        assert_eq!(v.slide_due(), None);
+        v.pump(None, due + Duration::from_secs(1));
+        assert_eq!(name(&v), "b.png");
+        // Let go, its time goes on as it was.
+        v.seek_drag = None;
+        assert_eq!(v.slide_due(), Some(due));
+        // Another slide ends the drag.
+        v.seek_drag = Some(1.0);
+        v.apply(Action::Next);
+        assert_eq!((name(&v).as_str(), v.seek_drag), ("c.png", None));
     }
 
     #[test]

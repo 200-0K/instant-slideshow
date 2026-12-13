@@ -236,13 +236,17 @@ impl Video {
         self.moved_at = Instant::now();
     }
 
-    /// Jump to `seconds`; `exact` for the final position of a drag.
+    /// Jump to `seconds`; `exact` for the final position of a drag.  From
+    /// there the file plays to its end before the slideshow moves on, as
+    /// if it had not played yet.
     pub fn seek(&mut self, seconds: f64, exact: bool) {
         let at = seek_target(seconds, self.duration);
         let t = format!("{at:.3}");
         let _ = self.mpv.command(0, &["seek", &t, if exact { "absolute+exact" } else { "absolute+keyframes" }]);
         self.position = at;
         self.moved_at = Instant::now();
+        self.eof = false;
+        self.plays = 0;
     }
 
     /// Play from the start.

@@ -406,13 +406,14 @@ impl Viewer {
     }
 
     /// Play/pause, time, seek bar and sound for a video slide.
-    fn video_bar(&self, ctx: &egui::Context, rect: Rect, alpha: f32, out: &mut Vec<Cmd>) {
-        let Some(v) = self.current_video() else { return };
+    fn video_bar(&mut self, ctx: &egui::Context, rect: Rect, alpha: f32, out: &mut Vec<Cmd>) {
+        let (Some(id), Some(v)) = (self.nav.current, self.current_video()) else { return };
         let (duration, paused) = (v.duration.max(0.0), self.paused);
         let (volume, muted) = self.audio();
         let h = VIDEO_BAR_HEIGHT;
         let bar = Rect::from_min_size(pos2(rect.left(), rect.bottom() - h), vec2(rect.width(), h));
         let mut t = self.seek_drag.unwrap_or(v.position).clamp(0.0, duration.max(0.0));
+        let mut held = false;
         strip(ctx, Id::unique("video-bar"), bar, |ui| {
             ui.set_opacity(alpha);
             ui.painter().rect_filled(bar, CornerRadius::ZERO, Color32::from_black_alpha(170));
@@ -424,13 +425,18 @@ impl Viewer {
                 ui.label(RichText::new(format!("{} / {}", clock(t), clock(duration))).color(Color32::from_gray(210)).monospace());
                 ui.add_space(8.0);
                 ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(60.0);
-                let seek = ui.add(egui::Slider::new(&mut t, 0.0..=duration.max(0.01)).show_value(false).trailing_fill(true));
-                if seek.dragged() && seek.changed() {
-                    out.push(Cmd::View(Action::Seek(t, false)));
-                } else if seek.drag_stopped() || (seek.changed() && !seek.dragged()) {
-                    out.push(Cmd::View(Action::Seek(t, true)));
+                // Each file's seek bar is its own, so a drag ends with its
+                // slide and never goes on in the next video's.
+                let slider = egui::Slider::new(&mut t, 0.0..=duration.max(0.01)).show_value(false).trailing_fill(true);
+                let seek = ui.push_id(("seek", id), |ui| ui.add(slider)).inner;
+                // From the press on, moved or not.
+                held = seek.dragged() || seek.is_pointer_button_down_on();
+                if held && seek.changed() {
+                    out.push(Cmd::View(Action::Seek(id, t, false)));
+                } else if seek.drag_stopped() || (seek.changed() && !held) {
+                    out.push(Cmd::View(Action::Seek(id, t, true)));
                 } else if let Some(f) = tapped(&seek) {
-                    out.push(Cmd::View(Action::Seek(f * duration, true)));
+                    out.push(Cmd::View(Action::Seek(id, f * duration, true)));
                 }
                 ui.add_space(8.0);
                 let (icon, tip) = if muted { (Icon::Muted, "Sound on (M)") } else { (Icon::Sound, "Mute (M)") };
@@ -444,6 +450,7 @@ impl Viewer {
                 }
             });
         });
+        self.seek_drag = held.then_some(t);
     }
 
     /// "Jump to…": a slider over the whole slideshow, above the video bar
