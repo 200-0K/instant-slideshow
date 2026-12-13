@@ -107,13 +107,26 @@ a damaged or hostile file costs one slide, not the app.
 - A JPEG XL photo above about 38 MP (25 MP with 16-bit alpha) needs more
   than the decode budget while it decodes, up to four times as much, so
   such photos decode one at a time, in the window and the web view
-  together (`media/turn.rs`: a lock in the process, and between processes
-  a lock file in a folder of the user's own, the runtime or cache folder,
-  never a shared /tmp). The cost per pixel depends on the colour type and
-  bit depth. The two processes take turns: each looks at the lock file
-  every 100 ms while it waits, and leaves it alone for a moment after its
-  own turn, so neither waits for more than the decode under way. In a
-  process, a decode that waits (copying, a web conversion) goes before the
+  together. `media/turn.rs` holds the turn: a lock in the process, and
+  between processes a lock file next to the settings. Every process that
+  shows the user's slideshows shares that folder, however it was started,
+  and no other user's file can be in the way there, as in a shared /tmp;
+  a lock file the user cannot write (left by a run as root) still locks.
+  The cost per pixel depends on the colour type and bit depth. Processes
+  wait for the turn in line, first come, first served: each of the seven
+  places in line is a lock file too, a process holds its place and moves
+  up when the place ahead is free (it looks every 100 ms), so none can
+  pass another, and after its turn it joins at the back. So with up to
+  eight processes none waits for more than one turn of each other, as
+  long as a turn lasts longer than the line takes to move up, up to
+  100 ms a place; big decodes take seconds. A process that ends, however
+  it ends, gives up its place with its files, and a window whose loader
+  has no worker left to ask again (all busy with other files) leaves the
+  line and joins it again at the back. Not promised: more processes than
+  that wait beyond the line and go in no order, and one stopped (not
+  ended) while in line holds up those behind it, as one stopped with the
+  turn holds up all. In a process, decodes that wait (copying, web
+  conversions) have the turn in the order they came, and before the
   loader, which asks again. The loader keeps such a decode in its queue,
   not on a worker, until its turn: other files decode meanwhile, the turn
   goes to the most urgent one still wanted, and one no longer wanted never
@@ -285,11 +298,14 @@ common change has one place to start:
   JPEG XL photos one at a time and what each colour type costs,
   animations and their loop lengths, truncated and damaged files);
 - the big-decode turn: held by another process through the lock file,
-  taken in turns by two processes, a decode that waits going before one
-  that asks, and the lock file in a folder of the user's own;
+  taken in turns by two processes and in line by four, the process first
+  in line going first unless it ends, a loader no longer asking leaving
+  the line, decodes that wait going in the order they came and before one
+  that asks, and the lock files next to the settings, in a folder of the
+  user's own, also when this user cannot write them;
 - the loader's queue replacement, one size of a file at a time, and big
   decodes waiting in the queue for the turn by urgency, giving up when no
-  longer wanted;
+  longer wanted, and their place in line with them;
 - the viewer keeping its slide, or its failure, across a rebuild, and the
   picture held before a video that opens, failed sharper decodes, vector
   zoom steps, which files count as failed, a deleted file that was already
