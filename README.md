@@ -85,7 +85,10 @@ You can also drop a folder or file onto the window, or a shortcut to one
 on Windows. Of several at once, whether dropped onto the window or onto
 the exe, sent to it from Explorer or given on the command line, the first
 that holds something to play opens, with a note saying so: a list or
-folder with no pictures or videos in it is passed over.
+folder with no pictures or videos in it is passed over. Explorer's "Open
+with" (or Enter) on several selected files starts the program once for
+each; the window that opens first takes the others' files and they exit,
+so one slideshow opens, not one per file.
 
 ### Keys and mouse
 

@@ -35,6 +35,7 @@ src/
     picker.rs        the start screen
     place.rs         where the window opens; its place, saved
     source.rs        opening a folder, list or file as a session
+    handoff.rs       Windows: one window for Explorer's several launches
     ops.rs           blocking file operations on their own thread
     texture.rs       GPU textures, freed only between frames
     bench.rs         scripted runs for BENCHMARKS.md (hidden --bench)
@@ -202,6 +203,21 @@ loader are seen to load and play on Windows before a user tries. At start,
 (`SetDllDirectoryW("")`, which keeps PATH): "Open with" makes it the
 folder of the picture opened, where a planted `mpv-2.dll` or
 `vulkan-1.dll` would otherwise load with the user's rights.
+
+"Open with" on several selected files, and Enter on them, start the
+program once for each file, all within a moment. A launch given paths and
+no options first offers them over a named pipe of the user's own
+(`\\.\pipe\InstantSlideshow-<session>-<SID>`; under its default access
+rights other users' programs cannot write to it, and a launch hands over
+only to a window that runs as the same user, since any program may make a
+pipe of any name first); when a window takes them, the launch exits.
+Otherwise it makes the pipe (the first to do so wins) and, for 3 s after
+it started, takes other launches' paths (`app/handoff.rs`): the window
+then opens what all of them together would, if its own path holds nothing
+to play, and otherwise notes the others as a drop of several does. Later
+launches open windows of their own, as before, and anything that fails
+leaves each launch to open its own. CI starts two launches of the zip's
+program to see the second hand over to the first.
 
 **One settings file, many writers.** The window and the web server may run
 at the same time. Every change goes through `Store::edit`, a locked
@@ -373,8 +389,10 @@ common change has one place to start:
   folder checked within a time limit, and on Windows following a shortcut
   (`app/source.rs`);
 - several paths on the command line, of which the first known to hold
-  something to play opens, and `--last` and `--serve` refusing them
-  (`main.rs`), and why libmpv did not load (`media/mpv.rs`);
+  something to play opens, paths another launch handed over, only
+  launches with nothing but paths handing them over, and `--last` and
+  `--serve` refusing them (`main.rs`), the hand-over's message
+  (`app/handoff.rs`), and why libmpv did not load (`media/mpv.rs`);
 - where the window opens (`app/place.rs`) and which character a key
   stands for in shortcuts;
 - restoring from a trash on another filesystem or mount, with the file's

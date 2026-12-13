@@ -19,7 +19,7 @@ pub(crate) const AVAILABLE_WAIT: Duration = Duration::from_millis(1500);
 /// `f`'s answer, worked out on a thread of its own, if it comes by
 /// `deadline`.  A drive that does not answer (asleep, or out of reach)
 /// would otherwise hold up the window; the thread is left to finish.
-fn within<T: Send + 'static>(deadline: Instant, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(crate) fn within<T: Send + 'static>(deadline: Instant, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::channel();
     let run = move || {
         let _ = tx.send(f());

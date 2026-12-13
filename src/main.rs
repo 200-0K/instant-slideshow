@@ -11,6 +11,7 @@ use std::time::Instant;
 use clap::Parser;
 use winit::event_loop::{EventLoop, EventLoopProxy};
 
+use instant_slideshow::app::handoff::{self, Begin};
 use instant_slideshow::app::{self, App, Launch, Options, source};
 use instant_slideshow::collection::Sort;
 use instant_slideshow::store::{self, Store};
@@ -84,6 +85,13 @@ fn run(started: Instant) {
         message_box(level, &e.to_string());
         e.exit()
     });
+    // Explorer's "Open with" on several files, or Enter on them, starts
+    // the program once for each: the first window takes them all.
+    let arrivals = match only_paths(&cli).then(|| handoff::begin(&cli.paths, started)) {
+        Some(Begin::HandedOver) => return,
+        Some(Begin::Taking(arrivals)) => Some(arrivals),
+        Some(Begin::Alone) | None => None,
+    };
 
     let store = Store::default_location();
     if let Some(store) = &store {
@@ -168,6 +176,9 @@ fn run(started: Instant) {
     let mut app = App::new(&event_loop, store, state, Options { bench: cli.bench }, started);
     // Scanning and decoding start before the window exists.
     app.launch(launch);
+    if let Some(arrivals) = arrivals {
+        app.listen(arrivals, cli.paths.clone());
+    }
     // The terminal may close while the window stays: let go of it, or
     // closing it would end the slideshow unsaved.  Logs and benchmark
     // results still need it.
@@ -180,6 +191,13 @@ fn run(started: Instant) {
     if let Some(e) = app.failure() {
         fatal(&format!("Instant Slideshow cannot start: {e}"));
     }
+}
+
+/// Whether the command line holds paths and nothing else, as Explorer's
+/// launches do: only those take part in a hand-over (see `handoff`).
+fn only_paths(cli: &Cli) -> bool {
+    let Cli { paths, duration, sort, last: _, no_recursive, recursive, import, serve: _, host: _, port: _, token: _, bench } = cli;
+    !paths.is_empty() && duration.is_none() && sort.is_none() && !no_recursive && !recursive && import.is_none() && bench.is_none()
 }
 
 fn apply_cli(cli: &Cli, s: &mut store::Session) {
@@ -445,6 +463,17 @@ mod tests {
     }
 
     #[test]
+    fn only_a_launch_with_nothing_but_paths_hands_over() {
+        assert!(only_paths(&parse(&["a.jpg"]).unwrap()));
+        assert!(only_paths(&parse(&["a.jpg", r"C:\Photos"]).unwrap()));
+        for args in
+            [&[][..], &["-d", "5", "a.jpg"], &["a.jpg", "-s", "name"], &["--no-recursive", "a.jpg"], &["--bench", "startup", "a.jpg"]]
+        {
+            assert!(!only_paths(&parse(args).unwrap()), "{args:?}");
+        }
+    }
+
+    #[test]
     fn the_first_path_that_plays_opens_with_a_note() {
         let dir = tempfile::tempdir().unwrap();
         for name in ["b.jpg", "c.png", "notes.docx"] {
@@ -501,5 +530,31 @@ mod tests {
         assert_eq!((none.0, none.2.as_str()), (at("notes.txt"), "Opened notes.txt: drop one folder or file at a time"));
         assert_eq!(first(&["empty"]).unwrap(), (at("empty"), None, String::new()));
         assert!(first(&["gone.jpg", "nope"]).unwrap_err().contains("gone.jpg"));
+    }
+
+    /// Paths another launch hands over move the window on only when what
+    /// it opened for its own could not play.
+    #[test]
+    fn handed_over_paths_open_only_what_the_window_could_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir_all(at("x")).unwrap();
+        for name in ["a.jpg", "b.jpg", "x/c.png"] {
+            std::fs::write(at(name), b"").unwrap();
+        }
+        std::fs::write(at("notes.txt"), "milk\n").unwrap();
+        let rechoose = |names: &[&str], on_screen: Option<PathBuf>| {
+            let paths: Vec<PathBuf> = names.iter().map(|n| at(n)).collect();
+            app::rechoose(&paths, on_screen.as_deref()).map(|(t, note)| (t.map(|t| t.source), note))
+        };
+        let note = |name: &str| format!("Opened {name}: drop one folder or file at a time");
+        // Its own picture plays: what arrives is only noted.
+        assert_eq!(rechoose(&["a.jpg", "b.jpg"], Some(dir.path().into())), Some((None, note("a.jpg"))));
+        assert_eq!(rechoose(&["x", "a.jpg"], Some(at("x"))), Some((None, note("x"))));
+        // Its own did not open, or holds nothing: the first that plays opens.
+        assert_eq!(rechoose(&["gone.jpg", "x/c.png"], None), Some((Some(at("x")), note("c.png"))));
+        assert_eq!(rechoose(&["notes.txt", "b.jpg"], Some(at("notes.txt"))), Some((Some(dir.path().to_path_buf()), note("b.jpg"))));
+        // Nothing opens at all: nothing changes.
+        assert_eq!(rechoose(&["gone.jpg", "nope"], None), None);
     }
 }

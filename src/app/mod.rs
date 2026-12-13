@@ -10,6 +10,7 @@ mod awake;
 pub mod bench;
 pub mod chrome;
 mod gfx;
+pub mod handoff;
 pub(crate) mod ops;
 mod picker;
 mod place;
@@ -19,7 +20,7 @@ mod texture;
 mod video;
 mod viewer;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -203,6 +204,8 @@ pub struct App {
     asking: bool,
     /// Files dropped this turn: winit reports each item on its own.
     dropped: Vec<PathBuf>,
+    /// The launch's paths, while other launches may still add theirs.
+    batch: Option<Batch>,
     cursor_hidden: bool,
     resize_cursor: Option<ResizeDirection>,
     deadline: Option<Instant>,
@@ -288,6 +291,15 @@ enum Pressed {
     Other,
 }
 
+/// The paths this window was launched with, and those other launches of
+/// the same gesture handed over so far (see `handoff`), while more may
+/// come; and the folder or list it opened for them (None: none).
+struct Batch {
+    arrivals: handoff::Arrivals,
+    paths: Vec<PathBuf>,
+    on_screen: Option<PathBuf>,
+}
+
 /// A finger on the picture: where and when it touched down, where it is
 /// now, and whether the chrome showed then.
 struct Finger {
@@ -343,6 +355,7 @@ impl App {
             answers: channel(),
             asking: false,
             dropped: Vec::new(),
+            batch: None,
             cursor_hidden: false,
             resize_cursor: None,
             deadline: None,
@@ -362,6 +375,13 @@ impl App {
             Launch::Error(e) => self.picker.error = Some(e),
             Launch::Show(session, start, note) => self.show_noted(session, start, note),
         }
+    }
+
+    /// Take the paths that other launches of the same gesture hand over
+    /// (see `handoff`); `paths` are this window's own.
+    pub fn listen(&mut self, arrivals: handoff::Arrivals, paths: Vec<PathBuf>) {
+        arrivals.wake_with(self.wake.clone());
+        self.batch = Some(Batch { arrivals, paths, on_screen: self.showing() });
     }
 
     /// Why the window could not be made, if it could not.
@@ -439,6 +459,35 @@ impl App {
         let s = source::open_session(t, &self.state, None);
         let start = source::start_opened(t, &s);
         self.show_noted(s, start, note);
+    }
+
+    /// The folder or list on screen; None on the start screen.
+    fn showing(&self) -> Option<PathBuf> {
+        match &self.screen {
+            Screen::Viewer(v) => Some(v.session.source.clone()),
+            Screen::Picker => None,
+        }
+    }
+
+    /// Paths that other launches handed over: the slideshow is what all of
+    /// them together open, unless the user has moved on.
+    fn arrived(&mut self, b: &mut Batch, paths: Vec<PathBuf>) {
+        b.paths.extend(paths);
+        if self.showing() != b.on_screen {
+            return;
+        }
+        match rechoose(&b.paths, b.on_screen.as_deref()) {
+            Some((Some(t), note)) => {
+                b.on_screen = Some(t.source.clone());
+                self.open(&t, Some(note));
+            }
+            Some((None, note)) => {
+                if let Screen::Viewer(v) = &mut self.screen {
+                    v.toast(note);
+                }
+            }
+            None => {}
+        }
     }
 
     /// Save the slideshow's position and free its textures.
@@ -1461,6 +1510,13 @@ impl ApplicationHandler<UserEvent> for App {
             let dropped = std::mem::take(&mut self.dropped);
             self.open_paths(dropped);
         }
+        if let Some(mut b) = self.batch.take() {
+            let (paths, more) = b.arrivals.take();
+            if !paths.is_empty() {
+                self.arrived(&mut b, paths);
+            }
+            self.batch = more.then_some(b);
+        }
         // Once the turn's events are in: a maximise moves the window before
         // the system says it is maximised.
         if std::mem::take(&mut self.place_changed) {
@@ -1605,6 +1661,16 @@ pub fn first_playable(paths: &[PathBuf]) -> Result<(source::Target, Option<Strin
         Some((t, path)) => Ok((t, note(path))),
         None => Err(error.unwrap_or_else(|| "Nothing to open".into())),
     }
+}
+
+/// What paths that other launches handed over change (see `handoff`):
+/// `paths` are the window's own and every one that arrived, `on_screen`
+/// the folder or list it shows.  The slideshow to open instead, if any,
+/// and the note naming what plays.
+pub fn rechoose(paths: &[PathBuf], on_screen: Option<&Path>) -> Option<(Option<source::Target>, String)> {
+    let (t, note) = first_playable(paths).ok()?;
+    let other = Some(t.source.as_path()) != on_screen;
+    Some((other.then_some(t), note?))
 }
 
 /// Parse a sort order name from the command line.
