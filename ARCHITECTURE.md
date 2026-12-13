@@ -148,7 +148,10 @@ frames there at random.
   moving on. A seek never goes past the last frame, where mpv may stop
   without ever saying the file ended (libmpv 0.37 with sound, after such a
   seek while paused); a file that plays, near its end, and has not moved
-  for 1.5 seconds counts as ended all the same.
+  for 1.5 seconds counts as ended all the same. So does one whose playback
+  stopped anywhere for 10 seconds (mpv's core idle, not waiting for a
+  network cache), as a cut-off file does after a paused seek past its real
+  end; its seek bar then ends where it stopped.
 - A seek bar belongs to its file, and while its handle is held the slide
   stays and its video neither replays nor moves on. From where it is put,
   a video plays to its end before the slideshow moves on.
@@ -284,9 +287,9 @@ common change has one place to start:
   picture held before a video that opens, failed sharper decodes, vector
   zoom steps, which files count as failed, a deleted file that was already
   gone and a held seek bar keeping the slide (`app/viewer.rs`), where a
-  seek in a video lands and when one that stopped at its end counts as
-  ended (`app/video.rs`), and an animation waiting for its decoder
-  (`app/slides.rs`);
+  seek in a video lands and when one that stopped, at its end or short of
+  it, counts as ended (`app/video.rs`), and an animation waiting for its
+  decoder (`app/slides.rs`);
 - presses and what follows them, as a table: a double-click leaving the
   slide, its clock and its pause as they were, also after a press that
   only brought the window to the front or closed a menu; a single click

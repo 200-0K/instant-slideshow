@@ -30,15 +30,24 @@ const P_HEIGHT: u64 = 5;
 const P_ROTATE: u64 = 6;
 /// Not observed: read once the file plays, to learn whether it has a picture.
 const P_VID: u64 = 7;
+/// mpv's playback core stopped: paused, opening or seeking, or at an end.
+const P_IDLE: u64 = 8;
+/// mpv paused to fill its cache (a network stream).
+const P_CACHE: u64 = 9;
 
 /// A file that shows nothing this long after it was asked for is given up,
-/// so the slideshow never stops on it.
+/// so the slideshow never stops on it; one whose playback stopped this long
+/// has ended (see `NEAR_END`).
 const STALL: Duration = Duration::from_secs(10);
 
-/// mpv may stop at the very end of a file without ever saying it ended
-/// (libmpv 0.37 with sound, when a seek while paused landed at or past the
-/// last frame).  A file that plays this near its end (seconds) and whose
-/// position has not moved for `STUCK` has ended all the same.
+/// mpv may stop without ever saying the file ended (libmpv 0.37): at the
+/// very end of a file with sound, when a seek while paused landed at or past
+/// the last frame, or at the real end of a file cut off before the end its
+/// header claims, after a seek while paused past that.  A file that plays
+/// this near its end (seconds) and whose position has not moved for `STUCK`
+/// has ended all the same.  So has one, anywhere, whose position has not
+/// moved for `STALL` while mpv's core stopped (not paused, nor filling its
+/// cache): a still picture keeps the core busy, with sound or without.
 const NEAR_END: f64 = 0.5;
 const STUCK: Duration = Duration::from_millis(1500);
 /// A seek goes no nearer the end than this (seconds), so it lands on a
@@ -96,6 +105,10 @@ pub struct Video {
     /// When the position last moved, or playing was last asked for (see
     /// `ended_at`).
     moved_at: Instant,
+    /// mpv's core stopped, and whether to fill its cache.  mpv's own state,
+    /// kept from file to file: it only reports changes.
+    idle: bool,
+    buffering: bool,
     pub duration: f64,
     pub position: f64,
     /// Played to the end: mpv holds the last frame.
@@ -156,6 +169,8 @@ impl Video {
             (P_WIDTH, "dwidth", Value::Int(0)),
             (P_HEIGHT, "dheight", Value::Int(0)),
             (P_ROTATE, "video-out-params/rotate", Value::Int(0)),
+            (P_IDLE, "core-idle", Value::Flag(false)),
+            (P_CACHE, "paused-for-cache", Value::Flag(false)),
         ] {
             mpv.observe(id, name, &v)?;
         }
@@ -177,6 +192,8 @@ impl Video {
             asked_at: Instant::now(),
             paused: false,
             moved_at: Instant::now(),
+            idle: false,
+            buffering: false,
             duration: 0.0,
             position: 0.0,
             eof: false,
@@ -286,11 +303,15 @@ impl Video {
         (self.item.is_some() && !self.has_picture()).then_some(self.asked_at + STALL)
     }
 
-    /// When the current file counts as ended though mpv has not said so:
-    /// it plays, near its end, and stopped moving (see `NEAR_END`).
+    /// When the current file counts as ended though mpv has not said so: it
+    /// plays, and stopped (see `NEAR_END`).
     fn ended_at(&self) -> Option<Instant> {
         let playing = self.phase == Phase::Playing && (self.live || self.no_video) && !self.paused;
-        if playing && !self.eof && self.error.is_none() { stuck_at(self.position, self.duration, self.moved_at) } else { None }
+        if playing && !self.eof && self.error.is_none() {
+            stopped_at(self.position, self.duration, (self.idle, self.buffering), self.moved_at)
+        } else {
+            None
+        }
     }
 
     /// The next moment the player changes on its own, with no word from
@@ -314,7 +335,10 @@ impl Video {
         }
         // As at a real end: the viewer plays it again or moves on.
         if self.ended_at().is_some_and(|t| now >= t) {
-            log::info!("the video stopped {:.2} s before its end: taken as its end", self.duration - self.position);
+            log::info!("the video stopped at {:.2} s of {:.2} s: taken as its end", self.position, self.duration);
+            // The file ends there, whatever its header said: the seek bar
+            // shows what there is to see.
+            self.duration = self.position;
             self.eof = true;
             self.plays += 1;
             redraw = true;
@@ -410,6 +434,8 @@ impl Video {
             (P_WIDTH, v) => self.out.0 = int(v),
             (P_HEIGHT, v) => self.out.1 = int(v),
             (P_ROTATE, v) => self.out.2 = int(v),
+            (P_IDLE, Value::Flag(b)) => self.idle = b,
+            (P_CACHE, Value::Flag(b)) => self.buffering = b,
             // The rest describe the file playing, which may not be ours yet.
             _ if self.phase != Phase::Playing => {}
             (P_DURATION, Value::Double(d)) => self.duration = d,
@@ -549,10 +575,16 @@ fn free(gfx: &mut Gfx, t: Target) {
 }
 
 /// When a file playing at `position` of `duration` seconds, whose position
-/// last moved at `moved_at`, has ended though mpv has not said so; None
-/// while it is not near its end (or its length is unknown).
-fn stuck_at(position: f64, duration: f64, moved_at: Instant) -> Option<Instant> {
-    (duration > 0.0 && position >= duration - NEAR_END).then_some(moved_at + STUCK)
+/// last moved at `moved_at`, has ended though mpv has not said so: soon near
+/// its end, and later anywhere while mpv's core is `idle`, other than to
+/// fill its cache (`buffering`).  None while it plays on, or may be waiting
+/// on a slow disk.
+fn stopped_at(position: f64, duration: f64, (idle, buffering): (bool, bool), moved_at: Instant) -> Option<Instant> {
+    if duration > 0.0 && position >= duration - NEAR_END {
+        Some(moved_at + STUCK)
+    } else {
+        (idle && !buffering).then_some(moved_at + STALL)
+    }
 }
 
 /// Where a seek to `seconds` goes in a file of `duration` seconds (0 when
@@ -594,10 +626,25 @@ mod tests {
     fn a_file_that_stops_moving_at_its_end_has_ended() {
         let t = Instant::now();
         // Where a seek to the very end lands, and mpv stopped there.
-        assert_eq!(stuck_at(seek_target(8.0, 8.0), 8.0, t), Some(t + STUCK));
-        assert_eq!(stuck_at(1199.99, 1200.0, t), Some(t + STUCK));
-        // Anywhere else it may be loading or waiting on a slow disk.
-        assert_eq!(stuck_at(4.0, 8.0, t), None);
-        assert_eq!(stuck_at(0.0, 0.0, t), None);
+        for idle in [false, true] {
+            assert_eq!(stopped_at(seek_target(8.0, 8.0), 8.0, (idle, false), t), Some(t + STUCK));
+            assert_eq!(stopped_at(1199.99, 1200.0, (idle, false), t), Some(t + STUCK));
+        }
+        // Anywhere else, while mpv plays on (a still picture, with sound or
+        // without) or fills its cache, it may be waiting on a slow disk.
+        for state in [(false, false), (true, true), (false, true)] {
+            assert_eq!(stopped_at(4.0, 8.0, state, t), None);
+            assert_eq!(stopped_at(0.0, 0.0, state, t), None);
+        }
+    }
+
+    #[test]
+    fn a_file_whose_playback_stopped_short_of_its_end_has_ended() {
+        let t = Instant::now();
+        // A file cut off at 4.933 s of the 10.02 s its header claims: a seek
+        // while paused to 8 s shows its last frame, and playing on stops.
+        assert_eq!(stopped_at(4.933, 10.02, (true, false), t), Some(t + STALL));
+        // Of a length not known, too.
+        assert_eq!(stopped_at(4.933, 0.0, (true, false), t), Some(t + STALL));
     }
 }
