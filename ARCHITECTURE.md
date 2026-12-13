@@ -78,7 +78,10 @@ latest wishes are decoded. JPEGs decode at 1/2, 1/4 or 1/8 scale inside the
 DCT when the screen is smaller, and the GPU does the final scaling. The
 embedded EXIF thumbnail has its own lane, so a blurry preview appears within
 milliseconds while the full decode runs. Zooming in asks for at most what
-a texture holds, and every decoder refuses an image whose claimed size
+a texture holds; vector art (SVG) is drawn again only once per doubling of
+the zoom, up to 64 megapixels. A file is decoded at one size at a time, and
+a sharper decode that fails leaves the picture on screen rather than failing
+the slide. Every decoder refuses an image whose claimed size
 would need more than the decode budget, before allocating it: a damaged or
 hostile file costs one slide, not the app.
 
@@ -205,7 +208,7 @@ common change has one place to start:
 - list parsing (encodings and code pages, cleaned and relative lines);
 - decoders (orientation in every container, scaled JPEG, size limits,
   animations and their loop lengths, truncated files);
-- the loader's queue replacement;
+- the loader's queue replacement, one size of a file at a time;
 - the store's edits, backup copy and legacy import, checkpoint merges and
   settings changes, and session summaries;
 - opening, reordering and the start screen's defaults, and on Windows

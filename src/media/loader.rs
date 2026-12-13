@@ -97,13 +97,17 @@ impl Loader {
     }
 
     /// Replace everything still queued with `jobs`, most urgent first.
-    /// Jobs already being decoded are not queued twice.
+    /// A file already being decoded in a lane is not queued there again,
+    /// at any size: a decode cannot be stopped, and two of one file (a zoom
+    /// step after another) would only add up in memory.  The caller asks
+    /// again once the running one is done.
     pub fn request(&self, jobs: impl IntoIterator<Item = Job>) {
         let mut q = self.shared.q.lock().unwrap();
         q.stills.clear();
         q.thumbs.clear();
         for job in jobs {
-            if q.running.contains(&(job.id, job.want)) {
+            let thumb = job.want == Want::Thumb;
+            if q.running.iter().any(|&(id, want)| id == job.id && (want == Want::Thumb) == thumb) {
                 continue;
             }
             if job.want == Want::Thumb {
@@ -275,6 +279,25 @@ mod tests {
         assert!(ids.contains(&99));
         // At most the jobs already started (one per worker) ran besides it.
         assert!(ids.len() <= 3, "replaced jobs were run: {ids:?}");
+    }
+
+    #[test]
+    fn a_file_is_decoded_at_one_size_at_a_time() {
+        let (l, _) = loader();
+        let job = |id, want| Job { id, path: PathBuf::from("/nonexistent/x.png"), format: Format::Png, want };
+        let running = (1, Want::Fit(100, 100));
+        l.shared.q.lock().unwrap().running.insert(running);
+        // A zoom step while file 1 decodes: not a second decode of it.  Its
+        // thumbnail has a lane of its own.
+        l.request([job(1, Want::Fit(2000, 2000)), job(2, Want::Fit(100, 100)), job(1, Want::Thumb)]);
+        let mut got = [l.wait(Duration::from_secs(10)).unwrap(), l.wait(Duration::from_secs(10)).unwrap()];
+        got.sort_by_key(|d| d.id);
+        assert_eq!([(got[0].id, got[0].want), (got[1].id, got[1].want)], [(1, Want::Thumb), (2, Want::Fit(100, 100))]);
+        assert!(l.wait(Duration::from_millis(300)).is_none());
+        // Once it is done, the next size is decoded.
+        l.shared.q.lock().unwrap().running.remove(&running);
+        l.request([job(1, Want::Fit(2000, 2000))]);
+        assert_eq!(l.wait(Duration::from_secs(10)).map(|d| d.want), Some(Want::Fit(2000, 2000)));
     }
 
     #[test]

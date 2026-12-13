@@ -118,6 +118,9 @@ pub struct Viewer {
     keep: Vec<u32>,
     plan_needed: bool,
     planned_at: Instant,
+    /// Decodes of the current slide that came back (or failed): asking for
+    /// one again would give the same.
+    tried: Vec<Want>,
     /// When the scan last found something.
     grew_at: Instant,
     /// When the current slide's picture first appeared (the slide clock).
@@ -182,6 +185,7 @@ impl Viewer {
             keep: Vec::new(),
             plan_needed: true,
             planned_at: now,
+            tried: Vec::new(),
             grew_at: now,
             shown_at: None,
             nav_at: now,
@@ -397,6 +401,7 @@ impl Viewer {
         self.dirty = true;
         self.session_dirty = true;
         self.paused_elapsed = Duration::ZERO;
+        self.tried.clear();
         let Some(id) = self.nav.current else { return };
         // A file that failed may be readable now (a cloud file finished
         // downloading): try it again when it comes round.
@@ -618,15 +623,16 @@ impl Viewer {
     }
 
     /// What decode the current slide still needs at the current zoom and
-    /// turn, if what is cached is not sharp enough.  Never more than a
-    /// texture holds.
+    /// turn, if what is cached is not sharp enough and asking would give
+    /// more.  Never more than a texture holds.
     fn wanted(&self, id: u32) -> Option<Want> {
         let zoom = self.view.zoom.max(1.0);
         let max = self.max_texture;
         let bound = turned(self.bound, self.view.turns);
-        let target = (((bound.0 as f32 * zoom) as u32).min(max), ((bound.1 as f32 * zoom) as u32).min(max));
         // Vector art is rendered at the size shown; pixels are never upscaled.
         let vector = self.src.coll.format(id) == Format::Svg;
+        let scale = if vector { vector_scale(zoom, bound) } else { zoom };
+        let target = (((bound.0 as f32 * scale) as u32).min(max), ((bound.1 as f32 * scale) as u32).min(max));
         if let Some(e) = self.cache.peek(id) {
             let need = fit(e.full_size, target, vector);
             let have = e.img.size();
@@ -636,18 +642,29 @@ impl Viewer {
         }
         // Zoomed pixels are decoded as large as a texture allows, once,
         // rather than again at every zoom step.
-        Some(if zoom > 1.01 && !vector { Want::Fit(max, max) } else { Want::Fit(target.0, target.1) })
+        let want = if zoom > 1.01 && !vector { Want::Fit(max, max) } else { Want::Fit(target.0, target.1) };
+        (!self.tried.contains(&want)).then_some(want)
     }
 
     fn on_decoded(&mut self, done: loader::Done, gfx: Option<&mut Gfx>) {
         let id = done.id;
         let current = self.nav.current == Some(id);
         log::debug!("decoded {id} {:?} in {:.1} ms", done.want, done.elapsed.as_secs_f64() * 1e3);
+        if current && done.want != Want::Thumb {
+            self.tried.push(done.want);
+            // The zoom may have moved on meanwhile, and the loader decodes
+            // one size of a file at a time.
+            self.plan_needed = true;
+        }
         match done.output {
             Output::Still(s) => {
                 self.failed_files.remove(&id);
                 // A decode settles whether a GIF, WebP or PNG animates.
                 self.dirty |= self.src.coll.set_category(id, Category::Image);
+                // A smaller one than is cached came too late to be of use.
+                if self.cache.peek(id).is_some_and(|e| covers(e.img.size(), (s.pixels.width, s.pixels.height))) {
+                    return;
+                }
                 let mut img = Img::Cpu(s.pixels);
                 if let Some(gfx) = gfx {
                     img.upload(gfx, true);
@@ -676,6 +693,11 @@ impl Viewer {
                 if self.keep.contains(&id) && !self.players.contains_key(&id) {
                     self.players.insert(id, AnimPlayer::new(stream));
                 }
+            }
+            // A sharper decode (zooming in) that failed leaves the picture
+            // shown as it is: the file itself is fine.
+            Output::Failed(e) if done.want != Want::Thumb && self.cache.contains(id) => {
+                log::info!("{}: no sharper picture: {e}", self.src.coll.path(id).display());
             }
             Output::Failed(e) => {
                 log::info!("{}: {e}", self.src.coll.path(id).display());
@@ -981,6 +1003,25 @@ impl Viewer {
     }
 }
 
+/// Vector art is drawn this large at most (pixels: 256 MB), however far
+/// it is zoomed into.
+const VECTOR_PIXELS: f32 = 64e6;
+
+/// How many times the screen's size to draw vector art at for `zoom`: the
+/// whole doublings, so a zoom gesture draws it once or twice rather than at
+/// every step, and never more than `VECTOR_PIXELS`.
+fn vector_scale(zoom: f32, bound: (u32, u32)) -> f32 {
+    let most = (VECTOR_PIXELS / (bound.0 as f32 * bound.1 as f32).max(1.0)).sqrt().max(1.0);
+    // A little slack for zoom factors that multiply back to about 1.
+    let doublings = (zoom.log2() - 0.01).ceil().max(0.0);
+    doublings.exp2().min(most)
+}
+
+/// Whether a picture of size `have` is at least as large as `other`.
+fn covers(have: (u32, u32), other: (u32, u32)) -> bool {
+    have.0 >= other.0 && have.1 >= other.1
+}
+
 /// Count `id` as failed, unless it already is; says whether it was new.
 fn note_failure(failed: &mut HashMap<u32, Instant>, id: u32) -> bool {
     let new = !failed.contains_key(&id);
@@ -1003,6 +1044,7 @@ pub fn file_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::still::{Pixels, Still};
     use crate::store::SourceKind;
     use std::sync::Arc;
 
@@ -1029,6 +1071,38 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         v.current().filter(|_| v.shown_at.is_some()).expect("a slide on screen")
+    }
+
+    #[test]
+    fn a_sharper_decode_that_fails_leaves_the_picture_and_is_not_asked_again() {
+        let dir = folder();
+        let mut v = viewer(dir.path(), Sort::Name, "a.png");
+        let id = shown(&mut v);
+        v.apply(Action::Zoom(4.0, None));
+        let want = v.wanted(id).expect("a sharper decode");
+        v.on_decoded(loader::Done { id, want, output: Output::Failed("too large".into()), elapsed: Duration::ZERO }, None);
+        assert!(v.failed_files.is_empty() && v.cache.failed.is_empty() && v.has_picture(id));
+        assert_eq!(v.slide_due(), v.shown_at.map(|t| t + v.duration()));
+        assert_eq!(v.wanted(id), None);
+        // A late, smaller result does not replace the picture either.
+        let small = Still { pixels: Pixels { width: 8, height: 8, channels: 1, data: vec![0; 64] }, full_size: (256, 256) };
+        let done = loader::Done { id, want: Want::Fit(8, 8), output: Output::Still(small), elapsed: Duration::ZERO };
+        v.on_decoded(done, None);
+        assert_eq!(v.cache.peek(id).map(|e| e.img.size()), Some((64, 64)));
+    }
+
+    #[test]
+    fn vector_art_is_drawn_again_per_doubling_of_the_zoom_up_to_a_size() {
+        let hd = (1920, 1080);
+        assert_eq!(vector_scale(1.0, hd), 1.0);
+        assert_eq!(vector_scale(1.0 / 0.8 * 0.8, hd), 1.0);
+        assert_eq!(vector_scale(1.25, hd), 2.0);
+        assert_eq!(vector_scale(2.0, hd), 2.0);
+        assert_eq!(vector_scale(3.0, hd), 4.0);
+        let most = vector_scale(64.0, hd);
+        assert!(most > 4.0 && most * most * 1920.0 * 1080.0 <= VECTOR_PIXELS * 1.001);
+        // A 4K screen gets fewer doublings.
+        assert!(vector_scale(4.0, (3840, 2160)) < 3.0);
     }
 
     #[test]
