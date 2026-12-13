@@ -14,8 +14,8 @@
 //!   its subfolders.  The scanner walks folders in this same order, so the
 //!   first items are final as soon as the folders before them are read
 //!   ("settled", see `Collection::is_settled`).
-//! * `Date` - newest modification time first (ties in name order); final
-//!   once the scan ends.
+//! * `Date` - newest modification time first (ties by folder, then by
+//!   name); final once the scan ends.
 //! * `Native` - list file order, or the order the file system returns
 //!   folder entries in (the fastest: nothing is sorted).
 
@@ -239,20 +239,23 @@ impl Store {
         let by_order = match self.sort {
             Sort::Random => x.hash.cmp(&y.hash),
             // Equal times (a burst, an unzipped folder) must not fall back
-            // to the order the scan happened to deliver them in.
-            Sort::Date => y.mtime.cmp(&x.mtime).then_with(|| self.by_path(a, b)),
-            Sort::Name => self.by_path(a, b),
+            // to the order the scan happened to deliver them in.  Any fixed
+            // folder order will do, and a byte compare is cheap: a big tree
+            // in Date order compares tied paths about 20 times per item.
+            Sort::Date => y.mtime.cmp(&x.mtime).then_with(|| self.by_path(a, b, str::cmp)),
+            Sort::Name => self.by_path(a, b, natural::compare),
             Sort::Native if self.list_mode || x.dir == y.dir => x.seq.cmp(&y.seq),
             Sort::Native => self.dir(a).seqpath.cmp(&self.dir(b).seqpath),
         };
         by_order.then(a.cmp(&b))
     }
 
-    /// Natural order of the full path: by folder, then by name.
-    fn by_path(&self, a: u32, b: u32) -> Ordering {
+    /// By folder, in the order `dirs` puts their paths, then by name in
+    /// natural order.
+    fn by_path(&self, a: u32, b: u32, dirs: fn(&str, &str) -> Ordering) -> Ordering {
         let same_dir = self.items[a as usize].dir == self.items[b as usize].dir;
-        let dirs = if same_dir { Ordering::Equal } else { natural::compare(&self.dir(a).path, &self.dir(b).path) };
-        dirs.then_with(|| natural::compare(self.name(a), self.name(b)))
+        let by_dir = if same_dir { Ordering::Equal } else { dirs(&self.dir(a).path, &self.dir(b).path) };
+        by_dir.then_with(|| natural::compare(self.name(a), self.name(b)))
     }
 }
 
@@ -1157,6 +1160,25 @@ mod tests {
             last: true,
         }));
         assert_eq!(names(&c), ["new.jpg", "mid1.jpg", "mid2.jpg", "old.jpg"]);
+    }
+
+    #[test]
+    fn date_ties_across_folders_do_not_depend_on_delivery() {
+        let build = |first_b: bool| {
+            let (mut c, root) = Collection::for_folder("/r", Sort::Date, 0);
+            c.apply(batch(root, "/r", &[], &[], vec![sub(1, "/r/b", &[0]), sub(2, "/r/a10", &[1]), sub(3, "/r/a9", &[2])]));
+            let mut dirs = vec![batch(1, "/r/b", &[0], &["y.jpg", "x.jpg"], vec![]), batch(2, "/r/a10", &[1], &["z.jpg"], vec![])];
+            dirs.push(batch(3, "/r/a9", &[2], &["w.jpg"], vec![]));
+            if !first_b {
+                dirs.reverse();
+            }
+            dirs.into_iter().for_each(|m| c.apply(m));
+            (0..c.count(0xff)).map(|k| c.path(c.at_rank(k, 0xff).unwrap())).collect::<Vec<_>>()
+        };
+        // Every time is 0: folders in byte order, names naturally within.
+        let order = ["/r/a10/z.jpg", "/r/a9/w.jpg", "/r/b/x.jpg", "/r/b/y.jpg"].map(PathBuf::from);
+        assert_eq!(build(true), order);
+        assert_eq!(build(false), order);
     }
 
     #[test]
