@@ -78,9 +78,10 @@ latest wishes are decoded. JPEGs decode at 1/2, 1/4 or 1/8 scale inside the
 DCT when the screen is smaller, and the GPU does the final scaling. The
 embedded EXIF thumbnail has its own lane, so a blurry preview appears within
 milliseconds while the full decode runs. Zooming in asks for at most what
-a texture holds, and every decoder refuses an image whose claimed size
-would need more than the decode budget, before allocating it: a damaged or
-hostile file costs one slide, not the app.
+a texture holds; a JPEG too big for the decode budget at full size is
+decoded at the largest DCT scale that fits. Every decoder refuses an image
+whose claimed size would need more than the budget, before allocating it:
+a damaged or hostile file costs one slide, not the app.
 
 **Bounded memory.**
 - Decoded stills go into a least-recently-used cache with a byte budget

@@ -261,14 +261,35 @@ fn decode_jpeg(data: &[u8], bound: Option<(u32, u32)>) -> Result<Still> {
         Some(bound) => {
             // The target in stored (pre-rotation) pixels.
             let swaps = (5..=8).contains(&meta.orientation);
-            let (tw, th) = fit(stored, if swaps { (bound.1, bound.0) } else { bound }, false);
-            let (sw, sh) = dec.scale(u16::try_from(tw).unwrap_or(u16::MAX), u16::try_from(th).unwrap_or(u16::MAX)).map_err(err)?;
+            let target = fit(stored, if swaps { (bound.1, bound.0) } else { bound }, false);
+            let eighths = dct_eighths(stored, target, channels);
+            let size = |len: u32| u16::try_from(dct_scaled(len, eighths)).unwrap_or(u16::MAX);
+            let (sw, sh) = dec.scale(size(stored.0), size(stored.1)).map_err(err)?;
             (u32::from(sw), u32::from(sh))
         }
         None => stored,
     };
     let data = dec.decode().map_err(err)?;
     upright(Pixels { width: w, height: h, channels, data }, stored, bound, &[meta.orientation])
+}
+
+/// The DCT scale, in eighths (1, 2, 4 or 8), at which to decode a JPEG of
+/// `stored` size for `target`: the smallest that reaches the target, as
+/// jpeg-decoder would pick, or the largest that fits the decode budget when
+/// that one does not.  Zooming into a gigapixel panorama then shows it at
+/// half or a quarter of its size rather than failing.
+fn dct_eighths(stored: (u32, u32), target: (u32, u32), channels: u8) -> u32 {
+    let reaches = |s: u32| dct_scaled(stored.0, s) >= target.0 || dct_scaled(stored.1, s) >= target.1;
+    let mut s = [1, 2, 4].into_iter().find(|&s| reaches(s)).unwrap_or(8);
+    while s > 1 && u64::from(dct_scaled(stored.0, s)) * u64::from(dct_scaled(stored.1, s)) * u64::from(channels) > MAX_ALLOC {
+        s /= 2;
+    }
+    s
+}
+
+/// A side of `len` pixels decoded at `eighths`/8 scale.
+fn dct_scaled(len: u32, eighths: u32) -> u32 {
+    (len * eighths).div_ceil(8)
 }
 
 /// How many DCT coefficients a progressive decode of this JPEG keeps: 64
@@ -615,6 +636,21 @@ mod tests {
         // Three bits flipped in the AV1 data of a 64x64 RGBA AVIF: rav1d
         // 1.1.0 panicked inside its C API on this, which aborts.
         assert!(decode(&fixture("damaged.avif"), Format::Avif, Some((1920, 1080))).is_err());
+    }
+
+    #[test]
+    fn jpeg_dct_scale_stays_within_budget() {
+        // The smallest scale that reaches the target, as jpeg-decoder picks.
+        assert_eq!(dct_eighths((6000, 4000), (1620, 1080), 3), 4);
+        assert_eq!(dct_eighths((6000, 4000), (750, 500), 3), 1);
+        assert_eq!(dct_eighths((6000, 4000), (6000, 4000), 3), 8);
+        // A 25000x15000 panorama zoomed to a 16384 texture: full scale is
+        // 1.125 GB, half scale (12500x7500) fits.
+        assert_eq!(dct_eighths((25000, 15000), (16384, 9830), 3), 4);
+        assert_eq!(dct_eighths((25000, 15000), (16384, 9830), 1), 8);
+        // The largest JPEG there can be, at full size, steps down to 1/4.
+        assert_eq!(dct_eighths((65535, 65535), (65535, 65535), 3), 2);
+        assert_eq!((dct_scaled(25000, 4), dct_scaled(7, 1)), (12500, 1));
     }
 
     #[test]
