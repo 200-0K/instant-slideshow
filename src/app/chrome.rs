@@ -173,14 +173,6 @@ impl Viewer {
             None if coll.done && coll.count(self.nav.mask) == 0 && !coll.is_empty() => {
                 (format!("No {} here", filter_label(self.nav.mask).to_lowercase()), "Press 0 to show everything".to_owned())
             }
-            None if coll.done
-                && coll.is_empty()
-                && !self.session.recursive
-                && self.session.kind == SourceKind::Folder
-                && coll.stats.failure.is_none() =>
-            {
-                ("No images or videos found".to_owned(), "Subfolders are left out: see Include subfolders in the menu".to_owned())
-            }
             None if coll.done => (
                 "No images or videos found".to_owned(),
                 coll.stats.why_empty().unwrap_or_else(|| self.session.source.display().to_string()),

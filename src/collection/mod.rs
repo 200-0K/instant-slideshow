@@ -14,8 +14,8 @@
 //!   its subfolders.  The scanner walks folders in this same order, so the
 //!   first items are final as soon as the folders before them are read
 //!   ("settled", see `Collection::is_settled`).
-//! * `Date` - newest modification time first (ties in name order); final
-//!   once the scan ends.
+//! * `Date` - newest modification time first (ties by folder, then by
+//!   name); final once the scan ends.
 //! * `Native` - list file order, or the order the file system returns
 //!   folder entries in (the fastest: nothing is sorted).
 
@@ -123,10 +123,12 @@ pub enum Msg {
     Unreadable(PathBuf),
     /// Files left out: online-only placeholders that opening would
     /// download, and others that cannot be shown (names that are not valid
-    /// Unicode, broken links, unreadable entries).
+    /// Unicode, broken links, unreadable entries).  `folders` counts the
+    /// subfolders not read because the session leaves subfolders out.
     Skipped {
         online_only: u32,
         other: u32,
+        folders: u32,
     },
     /// The source failed as a whole (list file missing, root unreadable).
     Failed(String),
@@ -140,6 +142,8 @@ pub struct Stats {
     pub online_only: u32,
     pub skipped: u32,
     pub non_media_lines: u32,
+    /// Subfolders not read, because the session leaves them out.
+    pub folders_left_out: u32,
     pub failure: Option<String>,
 }
 
@@ -176,7 +180,10 @@ impl Stats {
             return Some(format!("{} of the list: no pictures or videos", count(self.non_media_lines, "line", "lines")));
         }
         let notes = self.notes();
-        (!notes.is_empty()).then(|| notes.join(", "))
+        if !notes.is_empty() {
+            return Some(notes.join(", "));
+        }
+        (self.folders_left_out > 0).then(|| "Subfolders are left out: see Include subfolders in the menu".to_owned())
     }
 }
 
@@ -239,20 +246,23 @@ impl Store {
         let by_order = match self.sort {
             Sort::Random => x.hash.cmp(&y.hash),
             // Equal times (a burst, an unzipped folder) must not fall back
-            // to the order the scan happened to deliver them in.
-            Sort::Date => y.mtime.cmp(&x.mtime).then_with(|| self.by_path(a, b)),
-            Sort::Name => self.by_path(a, b),
+            // to the order the scan happened to deliver them in.  Any fixed
+            // folder order will do, and a byte compare is cheap: a big tree
+            // in Date order compares tied paths about 20 times per item.
+            Sort::Date => y.mtime.cmp(&x.mtime).then_with(|| self.by_path(a, b, str::cmp)),
+            Sort::Name => self.by_path(a, b, natural::compare),
             Sort::Native if self.list_mode || x.dir == y.dir => x.seq.cmp(&y.seq),
             Sort::Native => self.dir(a).seqpath.cmp(&self.dir(b).seqpath),
         };
         by_order.then(a.cmp(&b))
     }
 
-    /// Natural order of the full path: by folder, then by name.
-    fn by_path(&self, a: u32, b: u32) -> Ordering {
+    /// By folder, in the order `dirs` puts their paths, then by name in
+    /// natural order.
+    fn by_path(&self, a: u32, b: u32, dirs: fn(&str, &str) -> Ordering) -> Ordering {
         let same_dir = self.items[a as usize].dir == self.items[b as usize].dir;
-        let dirs = if same_dir { Ordering::Equal } else { natural::compare(&self.dir(a).path, &self.dir(b).path) };
-        dirs.then_with(|| natural::compare(self.name(a), self.name(b)))
+        let by_dir = if same_dir { Ordering::Equal } else { dirs(&self.dir(a).path, &self.dir(b).path) };
+        by_dir.then_with(|| natural::compare(self.name(a), self.name(b)))
     }
 }
 
@@ -463,9 +473,10 @@ impl Collection {
             Msg::Dir(batch) => self.apply_dir(batch),
             Msg::Paths { first_seq, paths } => self.apply_paths(first_seq, paths),
             Msg::Unreadable(_) => self.stats.unreadable_dirs += 1,
-            Msg::Skipped { online_only, other } => {
+            Msg::Skipped { online_only, other, folders } => {
                 self.stats.online_only += online_only;
                 self.stats.skipped += other;
+                self.stats.folders_left_out += folders;
             }
             Msg::Failed(why) => {
                 self.stats.failure = Some(why);
@@ -643,11 +654,14 @@ impl Collection {
         true
     }
 
-    /// While a media filter is on: have the headers of the GIF, WebP and
-    /// PNG files found so far read on a thread of their own (see `probe`),
-    /// and refile those read since the last call.  Returns whether any
-    /// category changed.
-    pub fn check_categories(&mut self, wake: &Wake) -> bool {
+    /// While filter `mask` tells images from animations: have the headers
+    /// of the GIF, WebP and PNG files found so far read on a thread of
+    /// their own (see `probe`), and refile those read since the last call.
+    /// Returns whether any category changed.
+    pub fn check_categories(&mut self, mask: Mask, wake: &Wake) -> bool {
+        if !tells_animations_apart(mask) {
+            return false;
+        }
         let probe = self.probe.get_or_insert_with(|| Probe::start(wake.clone()));
         let new = probe.next..self.st.items.len();
         probe.next = new.end;
@@ -658,13 +672,13 @@ impl Collection {
 
     /// `check_categories` for everything at once, waiting for the reads
     /// (the web view, which builds a playlist in one go).
-    pub fn check_categories_now(&mut self) {
-        for id in 0..self.st.items.len() as u32 {
-            if let Some((id, path, format)) = self.st.may_animate(id)
-                && let Some(cat) = probe::category(&path, format)
-            {
-                self.set_category(id, cat);
-            }
+    pub fn check_categories_now(&mut self, mask: Mask) {
+        if !tells_animations_apart(mask) {
+            return;
+        }
+        let files: Vec<_> = (0..self.st.items.len() as u32).filter_map(|id| self.st.may_animate(id)).collect();
+        for (id, cat) in probe::categories(&files) {
+            self.set_category(id, cat);
         }
     }
 
@@ -808,6 +822,13 @@ impl Collection {
     }
 }
 
+/// Whether filter `mask` shows images or animations but not both: only
+/// then does it matter which GIF, WebP and PNG files animate.
+fn tells_animations_apart(mask: Mask) -> bool {
+    let shows = |cat: Category| mask & (1 << cat as u8) != 0;
+    shows(Category::Image) != shows(Category::Animation)
+}
+
 /// Modification time in nanoseconds since the epoch, 0 if unknown.  Whole
 /// seconds would tie photos taken in the same second.
 pub(crate) fn modified_ns(meta: std::io::Result<std::fs::Metadata>) -> i64 {
@@ -946,6 +967,7 @@ impl Navigator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::format::ALL_CATEGORIES;
 
     fn batch(id: u32, path: &str, seqpath: &[u32], files: &[&str], subdirs: Vec<NewDir>) -> Msg {
         Msg::Dir(DirBatch {
@@ -1160,6 +1182,25 @@ mod tests {
     }
 
     #[test]
+    fn date_ties_across_folders_do_not_depend_on_delivery() {
+        let build = |first_b: bool| {
+            let (mut c, root) = Collection::for_folder("/r", Sort::Date, 0);
+            c.apply(batch(root, "/r", &[], &[], vec![sub(1, "/r/b", &[0]), sub(2, "/r/a10", &[1]), sub(3, "/r/a9", &[2])]));
+            let mut dirs = vec![batch(1, "/r/b", &[0], &["y.jpg", "x.jpg"], vec![]), batch(2, "/r/a10", &[1], &["z.jpg"], vec![])];
+            dirs.push(batch(3, "/r/a9", &[2], &["w.jpg"], vec![]));
+            if !first_b {
+                dirs.reverse();
+            }
+            dirs.into_iter().for_each(|m| c.apply(m));
+            (0..c.count(0xff)).map(|k| c.path(c.at_rank(k, 0xff).unwrap())).collect::<Vec<_>>()
+        };
+        // Every time is 0: folders in byte order, names naturally within.
+        let order = ["/r/a10/z.jpg", "/r/a9/w.jpg", "/r/b/x.jpg", "/r/b/y.jpg"].map(PathBuf::from);
+        assert_eq!(build(true), order);
+        assert_eq!(build(false), order);
+    }
+
+    #[test]
     fn an_unreadable_folder_does_not_hold_back_its_siblings() {
         let (mut c, root) = Collection::for_folder("/r", Sort::Name, 1);
         c.apply(batch(root, "/r", &[], &[], vec![sub(1, "/r/a", &[0]), sub(2, "/r/b", &[1])]));
@@ -1221,21 +1262,34 @@ mod tests {
         let wake: Wake = Arc::new(|| {});
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while animated(&c) != ["anim2.png", "anim3.webp"] && std::time::Instant::now() < until {
-            c.check_categories(&wake);
+            c.check_categories(anim, &wake);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(animated(&c), ["anim2.png", "anim3.webp"]);
         // The web view's way: all at once.
         let mut c = Collection::for_list(Sort::Native, 0);
         c.apply(lines(&paths.iter().map(|p| &**p).collect::<Vec<_>>()));
-        c.check_categories_now();
+        c.check_categories_now(anim);
         assert_eq!(animated(&c), ["anim2.png", "anim3.webp"]);
+        // Videos only, or images and animations alike: which is which does
+        // not change what shows, so nothing is read.
+        for mask in [1 << Category::Video as u8, ALL_CATEGORIES & !(1 << Category::Video as u8), ALL_CATEGORIES] {
+            let mut c = Collection::for_list(Sort::Native, 0);
+            c.apply(lines(&paths.iter().map(|p| &**p).collect::<Vec<_>>()));
+            c.check_categories_now(mask);
+            assert!(!c.check_categories(mask, &wake));
+            assert_eq!(animated(&c), ["still.webp", "anim3.webp"], "{mask}");
+        }
     }
 
     #[test]
     fn says_what_was_left_out() {
         let mut st = Stats::default();
         assert_eq!(st.why_empty(), None);
+        // Left-out subfolders explain an empty folder only when nothing
+        // else does.
+        st.folders_left_out = 3;
+        assert!(st.why_empty().unwrap().starts_with("Subfolders are left out"));
         st.unreadable_dirs = 2;
         st.skipped = 1204;
         assert_eq!(st.notes(), ["2 folders unreadable", "1,204 files unreadable"]);

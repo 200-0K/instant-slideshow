@@ -60,8 +60,10 @@ up front and shown at once. Scanning never opens files, because opening is
 what is slow under antivirus and what downloads cloud placeholders. The file
 type comes from the extension, and the decoder checks the contents. The
 one exception is the media filter: whether a GIF, WebP or PNG animates is in
-its headers, so while a filter is on, `collection/probe.rs` reads them on a
-thread of its own and refiles what the extension guessed wrong.
+its headers, so while a filter shows images or animations but not both,
+`collection/probe.rs` reads them on a thread of its own and refiles what the
+extension guessed wrong (the web view, which needs the whole playlist at
+once, reads them eight at a time).
 
 A new order or subfolder setting builds the slideshow again, starting at the
 current file as at a saved position. The slide on screen is carried across
@@ -84,11 +86,12 @@ DCT when the screen is smaller, and the GPU does the final scaling. The
 embedded EXIF thumbnail has its own lane, so a blurry preview appears within
 milliseconds while the full decode runs. Zooming in asks for at most what
 a texture holds; vector art (SVG) is drawn again only once per doubling of
-the zoom, up to 64 megapixels. A file is decoded at one size at a time, and
-a sharper decode that fails leaves the picture on screen rather than failing
-the slide. Every decoder refuses an image whose claimed size
-would need more than the decode budget, before allocating it: a damaged or
-hostile file costs one slide, not the app.
+the zoom, up to 64 megapixels, and a JPEG too big for the decode budget at
+full size is decoded at the largest DCT scale that fits. A file is decoded
+at one size at a time, and a sharper decode that fails leaves the picture on
+screen rather than failing the slide. Every decoder refuses an image whose
+claimed size would need more than the decode budget, before allocating it:
+a damaged or hostile file costs one slide, not the app.
 
 **Bounded memory.**
 - Decoded stills go into a least-recently-used cache with a byte budget
@@ -209,10 +212,11 @@ common change has one place to start:
 `cargo test` covers:
 - natural ordering, the ordered index under random inserts and removals,
   and collection orders and filters;
-- the scanner against real temporary trees (links, unreadable folders);
+- the scanner against real temporary trees (links, links into linked
+  folders in every order, unreadable folders);
 - list parsing (encodings and code pages, cleaned and relative lines);
 - decoders (orientation in every container, scaled JPEG, size limits,
-  animations and their loop lengths, truncated files);
+  animations and their loop lengths, truncated and damaged files);
 - the loader's queue replacement, one size of a file at a time;
 - the viewer keeping its slide across a rebuild, failed sharper decodes,
   vector zoom steps and which files count as failed (`app/viewer.rs`), and

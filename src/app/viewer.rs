@@ -334,7 +334,7 @@ impl Viewer {
             self.backlog = self.src.inbox.drain(DRAIN_BUDGET, |m| coll.apply(m));
         }
         // A filter needs GIF, WebP and PNG files filed by what they are.
-        let refiled = self.nav.mask != ALL_CATEGORIES && self.src.coll.check_categories(&self.wake);
+        let refiled = self.src.coll.check_categories(self.nav.mask, &self.wake);
         let grew = (self.src.coll.len(), self.src.coll.done) != before || refiled;
         if grew {
             self.dirty = true; // the position counter

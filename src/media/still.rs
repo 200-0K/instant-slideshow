@@ -119,6 +119,17 @@ pub(crate) fn limits() -> Limits {
     l
 }
 
+/// jxl-oxide counts its own working memory against the limit, not just the
+/// output: it keeps every channel as f32 planes, 25 to 30 bytes a pixel, so
+/// `MAX_ALLOC` would stop it at about 40 MP.  Four times that covers about
+/// 150 MP.  The output is still held to the budget by `from_decoder`,
+/// before anything is decoded.
+fn jxl_limits() -> Limits {
+    let mut l = limits();
+    l.max_alloc = Some(4 * MAX_ALLOC);
+    l
+}
+
 /// Refuse a decode that needs more than `MAX_ALLOC` bytes.  A damaged
 /// header can claim 65535x65535 pixels, and a failed allocation aborts the
 /// whole app instead of failing one slide.
@@ -153,7 +164,7 @@ pub fn decode(path: &Path, format: Format, bound: Option<(u32, u32)>) -> Result<
         Format::Jxl => {
             let file = std::fs::File::open(path).map_err(err)?;
             let mut dec = jxl_oxide::integration::JxlDecoder::new(BufReader::new(file)).map_err(err)?;
-            dec.set_limits(limits()).map_err(err)?;
+            dec.set_limits(jxl_limits()).map_err(err)?;
             // Already upright: jxl-oxide applies the codestream's orientation,
             // which the format makes authoritative.  The Exif copy that
             // `orientation()` would apply again is only kept for rebuilding
@@ -250,14 +261,35 @@ fn decode_jpeg(data: &[u8], bound: Option<(u32, u32)>) -> Result<Still> {
         Some(bound) => {
             // The target in stored (pre-rotation) pixels.
             let swaps = (5..=8).contains(&meta.orientation);
-            let (tw, th) = fit(stored, if swaps { (bound.1, bound.0) } else { bound }, false);
-            let (sw, sh) = dec.scale(u16::try_from(tw).unwrap_or(u16::MAX), u16::try_from(th).unwrap_or(u16::MAX)).map_err(err)?;
+            let target = fit(stored, if swaps { (bound.1, bound.0) } else { bound }, false);
+            let eighths = dct_eighths(stored, target, channels);
+            let size = |len: u32| u16::try_from(dct_scaled(len, eighths)).unwrap_or(u16::MAX);
+            let (sw, sh) = dec.scale(size(stored.0), size(stored.1)).map_err(err)?;
             (u32::from(sw), u32::from(sh))
         }
         None => stored,
     };
     let data = dec.decode().map_err(err)?;
     upright(Pixels { width: w, height: h, channels, data }, stored, bound, &[meta.orientation])
+}
+
+/// The DCT scale, in eighths (1, 2, 4 or 8), at which to decode a JPEG of
+/// `stored` size for `target`: the smallest that reaches the target, as
+/// jpeg-decoder would pick, or the largest that fits the decode budget when
+/// that one does not.  Zooming into a gigapixel panorama then shows it at
+/// half or a quarter of its size rather than failing.
+fn dct_eighths(stored: (u32, u32), target: (u32, u32), channels: u8) -> u32 {
+    let reaches = |s: u32| dct_scaled(stored.0, s) >= target.0 || dct_scaled(stored.1, s) >= target.1;
+    let mut s = [1, 2, 4].into_iter().find(|&s| reaches(s)).unwrap_or(8);
+    while s > 1 && u64::from(dct_scaled(stored.0, s)) * u64::from(dct_scaled(stored.1, s)) * u64::from(channels) > MAX_ALLOC {
+        s /= 2;
+    }
+    s
+}
+
+/// A side of `len` pixels decoded at `eighths`/8 scale.
+fn dct_scaled(len: u32, eighths: u32) -> u32 {
+    (len * eighths).div_ceil(8)
 }
 
 /// How many DCT coefficients a progressive decode of this JPEG keeps: 64
@@ -431,10 +463,7 @@ fn decode_raw(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
 
 fn decode_avif(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
     let data = std::fs::read(path).map_err(err)?;
-    // The AV1 decoder allocates whatever size the stream claims.
-    let av1 = avif_parse::read_avif(&mut &data[..]).and_then(|a| a.primary_item_metadata()).map_err(err)?;
-    let claimed = (av1.max_frame_width.get(), av1.max_frame_height.get());
-    check_alloc(u64::from(claimed.0) * u64::from(claimed.1) * 4, claimed)?;
+    check_avif_claims(&avif_parse::read_avif(&mut &data[..]).map_err(err)?)?;
     let img = avif_decode::Decoder::from_avif(&data).map_err(err)?.to_image().map_err(err)?;
     let px = match img {
         avif_decode::Image::Rgb8(i) => {
@@ -468,6 +497,19 @@ fn decode_avif(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
     // The decoder ignores the container's rotation and mirroring, which is
     // where converters put a phone photo's orientation.
     upright(px, stored, bound, &heif::transforms(&data))
+}
+
+/// The AV1 decoder allocates whatever size a stream claims, and the colour
+/// and the alpha image are separate streams.  Above 8 bits the decoder's
+/// output has two bytes a sample.
+fn check_avif_claims(avif: &avif_parse::AvifData) -> Result<()> {
+    let alpha = avif.alpha_item_metadata().map_err(err)?;
+    for m in std::iter::once(avif.primary_item_metadata().map_err(err)?).chain(alpha) {
+        let (w, h) = (m.max_frame_width.get(), m.max_frame_height.get());
+        let sample = if m.bit_depth > 8 { 2 } else { 1 };
+        check_alloc(u64::from(w) * u64::from(h) * 4 * sample, (w, h))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -574,6 +616,41 @@ mod tests {
         let path = dir.path().join("huge.jpg");
         std::fs::write(&path, &jpeg).unwrap();
         assert!(decode(&path, Format::Jpeg, Some((1920, 1080))).is_err());
+        // A 300x300 JPEG XL whose size header was rewritten to 8192x65535.
+        assert!(too_large(decode(&fixture("huge.jxl"), Format::Jxl, Some((1920, 1080)))));
+        // A 64x64 AVIF whose alpha stream claims 65535x65535: the colour
+        // stream alone passes.
+        assert!(too_large(decode(&fixture("huge_alpha.avif"), Format::Avif, Some((1920, 1080)))));
+    }
+
+    #[test]
+    fn jpeg_xl_beyond_40_mp_decodes() {
+        // 8256x5504 in one flat colour (6 KB): jxl-oxide's own working set
+        // for it is about a gigabyte, more than the output budget.
+        let s = decode(&fixture("flat45mp.jxl"), Format::Jxl, Some((1920, 1080))).unwrap();
+        assert_eq!(((s.pixels.width, s.pixels.height), s.full_size), ((1620, 1080), (8256, 5504)));
+    }
+
+    #[test]
+    fn damaged_avif_fails_without_aborting() {
+        // Three bits flipped in the AV1 data of a 64x64 RGBA AVIF: rav1d
+        // 1.1.0 panicked inside its C API on this, which aborts.
+        assert!(decode(&fixture("damaged.avif"), Format::Avif, Some((1920, 1080))).is_err());
+    }
+
+    #[test]
+    fn jpeg_dct_scale_stays_within_budget() {
+        // The smallest scale that reaches the target, as jpeg-decoder picks.
+        assert_eq!(dct_eighths((6000, 4000), (1620, 1080), 3), 4);
+        assert_eq!(dct_eighths((6000, 4000), (750, 500), 3), 1);
+        assert_eq!(dct_eighths((6000, 4000), (6000, 4000), 3), 8);
+        // A 25000x15000 panorama zoomed to a 16384 texture: full scale is
+        // 1.125 GB, half scale (12500x7500) fits.
+        assert_eq!(dct_eighths((25000, 15000), (16384, 9830), 3), 4);
+        assert_eq!(dct_eighths((25000, 15000), (16384, 9830), 1), 8);
+        // The largest JPEG there can be, at full size, steps down to 1/4.
+        assert_eq!(dct_eighths((65535, 65535), (65535, 65535), 3), 2);
+        assert_eq!((dct_scaled(25000, 4), dct_scaled(7, 1)), (12500, 1));
     }
 
     #[test]
