@@ -150,6 +150,9 @@ pub struct Viewer {
     pub last_drawn: Option<u32>,
     pub paused: bool,
     paused_elapsed: Duration,
+    /// When a click on the picture steps back, once no second click has
+    /// made it a double click (see `step_back_at`).
+    pub back_at: Option<Instant>,
     pub view: View,
     /// Centre of the area the slide is laid out in, from the last frame
     /// (zooming about the pointer needs it).
@@ -212,6 +215,7 @@ impl Viewer {
             last_drawn: None,
             paused: false,
             paused_elapsed: Duration::ZERO,
+            back_at: None,
             view: View { zoom: 1.0, ..View::default() },
             stage_center: None,
             activity: now,
@@ -376,6 +380,10 @@ impl Viewer {
             self.dirty = true;
         }
 
+        if self.back_at.is_some_and(|t| now >= t) {
+            self.back_at = None;
+            self.step(false, now);
+        }
         if let Some(due) = self.slide_due()
             && now >= due
         {
@@ -399,6 +407,9 @@ impl Viewer {
         let mut d: Option<Instant> = None;
         let mut at = |t: Instant| d = Some(d.map_or(t, |x| x.min(t)));
         if let Some(t) = self.slide_due() {
+            at(t);
+        }
+        if let Some(t) = self.back_at {
             at(t);
         }
         if let Some(p) = self.nav.current.and_then(|id| self.players.get(&id))
@@ -468,6 +479,8 @@ impl Viewer {
     /// Bookkeeping after the current slide changed.
     fn went_to(&mut self, now: Instant) {
         self.shown_at = None;
+        // A click's step back was meant for the slide it was made on.
+        self.back_at = None;
         self.seek_drag = None;
         self.nav_at = now;
         self.view = View { zoom: 1.0, ..View::default() };
@@ -588,8 +601,10 @@ impl Viewer {
         }
     }
 
+    /// When the slide timer moves on.  Not while a click's step back waits:
+    /// the click was made on this slide.
     fn slide_due(&self) -> Option<Instant> {
-        if self.paused || self.scrub.is_some() {
+        if self.paused || self.scrub.is_some() || self.back_at.is_some() {
             return None;
         }
         let id = self.nav.current?;
@@ -623,6 +638,18 @@ impl Viewer {
             self.shown_at = Some(now);
         }
         moved.is_some()
+    }
+
+    /// Step back at `at`, for a click on the picture that may yet turn out
+    /// to be the first of a double click: then the app calls it off
+    /// (`back_at`), and the slide, its video and its clock stay as they
+    /// were.  Any other change of slide calls it off too.  One still
+    /// waiting is taken now: the click after it was no double click.
+    pub fn step_back_at(&mut self, at: Instant) {
+        if self.back_at.take().is_some() {
+            self.step(false, Instant::now());
+        }
+        self.back_at = Some(at);
     }
 
     fn jump_rank(&mut self, rank: usize) {
@@ -1158,7 +1185,8 @@ pub mod tests {
         v.current().filter(|_| v.shown_at.is_some()).expect("a slide on screen")
     }
 
-    fn name(v: &Viewer) -> String {
+    /// The file on screen.
+    pub fn name(v: &Viewer) -> String {
         v.current().map(|id| file_name(&v.src.coll.path(id))).unwrap_or_default()
     }
 
@@ -1238,6 +1266,26 @@ pub mod tests {
         assert!(most > 4.0 && most * most * 1920.0 * 1080.0 <= VECTOR_PIXELS * 1.001);
         // A 4K screen gets fewer doublings.
         assert!(vector_scale(4.0, (3840, 2160)) < 3.0);
+    }
+
+    #[test]
+    fn a_click_waiting_to_step_back_holds_the_slide_timer_and_goes_with_its_slide() {
+        let dir = folder();
+        let mut v = viewer(dir.path(), Sort::Name, "b.png");
+        shown(&mut v);
+        // The slide's time runs out while the click waits: the click wins.
+        let due = v.slide_due().expect("a slide timer");
+        v.step_back_at(due + Duration::from_millis(100));
+        v.pump(None, due);
+        assert_eq!(name(&v), "b.png");
+        v.pump(None, due + Duration::from_millis(100));
+        assert_eq!(name(&v), "a.png");
+        // Any other change of slide calls it off.
+        let t = Instant::now();
+        v.step_back_at(t + Duration::from_millis(400));
+        v.apply(Action::Next);
+        v.pump(None, t + Duration::from_secs(1));
+        assert_eq!(name(&v), "b.png");
     }
 
     #[test]

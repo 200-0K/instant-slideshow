@@ -83,7 +83,7 @@ on Windows. Of several dropped at once, the first opens.
 | Input | Action |
 | --- | --- |
 | Right arrow, right click, wheel down | Next slide |
-| Left arrow, left click, wheel up | Previous slide |
+| Left arrow, left click, wheel up | Previous slide (a click waits a moment, in case it is a double-click) |
 | Space, middle click | Pause or resume |
 | Home / End | First / last slide |
 | Page Up / Page Down | 100 slides back / forward |
@@ -95,7 +95,7 @@ on Windows. Of several dropped at once, the first opens.
 | `M` | Mute video |
 | Delete, Ctrl+Z | Move to the Recycle Bin or Trash; undo |
 | Ctrl+C | Copy the picture (a video's path) |
-| `F`, F11, double-click | Fullscreen, and leave it |
+| `F`, F11, double-click | Fullscreen, and leave it; the slide stays as it was, a video included |
 | Esc | Close the scrubber or a menu, leave fullscreen, or go back to the start screen |
 | Ctrl+O | Start screen |
 | Ctrl+Q, Ctrl+W | Quit |

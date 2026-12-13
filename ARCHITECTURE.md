@@ -74,7 +74,8 @@ nothing blinks or starts over.
 **The event loop sleeps.** `App::about_to_wait` gathers the next moment
 anything changes on its own and sleeps until then, or until input or a
 worker result arrives through the event proxy. The candidates are the slide
-timer, an animation frame, the controls fading and egui's own requests. A
+timer, an animation frame, the controls fading, a click on the picture
+waiting to be sure it is no double-click, and egui's own requests. A
 paused or idle slideshow draws nothing. Nothing waits inside the loop
 either: file dialogs run on a thread of their own, owned by the window so
 they stay in front of it, and their answer comes back as a command
@@ -242,6 +243,9 @@ common change has one place to start:
   sharper decodes, vector zoom steps and which files count as failed
   (`app/viewer.rs`), and an animation waiting for its decoder
   (`app/slides.rs`);
+- a double-click leaving the slide, its clock and its pause as they were,
+  and a single click stepping back once, after the double-click time
+  (`app/mod.rs`);
 - the controls taking the pointer only where they are drawn
   (`app/chrome.rs`), and the start screen's help line staying in view
   however long the Recent list (`app/picker.rs`);

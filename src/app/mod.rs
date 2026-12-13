@@ -232,11 +232,10 @@ const SWIPE: f32 = 60.0;
 /// Width of the invisible frame that resizes the borderless window.
 const RESIZE_BORDER: f64 = 6.0;
 
-/// A left click on the picture: when, where, and which slide was showing.
+/// A left press on the picture: when, and where (points).
 struct Click {
     at: Instant,
-    pos: PhysicalPosition<f64>,
-    from: Option<u32>,
+    pos: egui::Pos2,
 }
 
 /// A finger on the picture: where and when it touched down, where it is
@@ -956,24 +955,19 @@ impl App {
             }
             return;
         }
-        let Screen::Viewer(v) = &self.screen else { return };
-        let (zoomed, cur) = (v.view.zoom > 1.0, v.nav.current);
-        if button == MouseButton::Left
-            && let Some(first) = self.double_click(cur)
-        {
-            // Fullscreen, and back to the slide the first click left.
-            self.run(Cmd::Fullscreen, event_loop);
-            if first.from != cur {
-                self.run(Cmd::View(Action::Next), event_loop);
+        let pos = self.cursor.map(|c| self.points(c));
+        let Screen::Viewer(v) = &mut self.screen else { return };
+        if button == MouseButton::Left {
+            let zoomed = v.view.zoom > 1.0;
+            if press_picture(&mut self.last_click, v, Instant::now(), pos) {
+                self.run(Cmd::Fullscreen, event_loop);
+            } else if zoomed {
+                self.panning = self.cursor;
             }
             return;
         }
         let action = match button {
-            MouseButton::Left if zoomed => {
-                self.panning = self.cursor;
-                None
-            }
-            MouseButton::Left | MouseButton::Back => Some(Action::Prev),
+            MouseButton::Back => Some(Action::Prev),
             MouseButton::Right | MouseButton::Forward => Some(Action::Next),
             MouseButton::Middle => Some(Action::TogglePause),
             _ => None,
@@ -981,20 +975,6 @@ impl App {
         if let Some(a) = action {
             self.run(Cmd::View(a), event_loop);
         }
-    }
-
-    /// The click before, if this left press on slide `cur` makes a double
-    /// click with it.
-    fn double_click(&mut self, cur: Option<u32>) -> Option<Click> {
-        let (at, pos) = (Instant::now(), self.cursor?);
-        let first = self
-            .last_click
-            .take()
-            .filter(|c| at.duration_since(c.at) < DOUBLE_CLICK && (self.points(pos) - self.points(c.pos)).length() < DOUBLE_CLICK_SLOP);
-        if first.is_none() {
-            self.last_click = Some(Click { at, pos, from: cur });
-        }
-        first
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta, event_loop: &ActiveEventLoop) {
@@ -1081,6 +1061,26 @@ impl App {
             None
         }
     }
+}
+
+/// A left press on the picture at `pos` (points), as the slideshow takes
+/// it: whether it is the second press of a double click, which toggles
+/// fullscreen and leaves the slide as it is, video and clock included.  A
+/// single click steps back, but only once the time for a second click has
+/// passed, so that a double click never shows the slide before for a
+/// moment and then starts this one over.  Zoomed in, a press pans instead.
+fn press_picture(last: &mut Option<Click>, v: &mut Viewer, at: Instant, pos: Option<egui::Pos2>) -> bool {
+    let double =
+        last.take().zip(pos).is_some_and(|(c, pos)| at.duration_since(c.at) < DOUBLE_CLICK && (pos - c.pos).length() < DOUBLE_CLICK_SLOP);
+    if double {
+        v.back_at = None;
+    } else {
+        *last = pos.map(|pos| Click { at, pos });
+        if v.view.zoom <= 1.0 {
+            v.step_back_at(at + DOUBLE_CLICK);
+        }
+    }
+    double
 }
 
 /// The window's icon.  On Windows, the exe's (build.rs puts it there in
@@ -1232,6 +1232,11 @@ impl ApplicationHandler<UserEvent> for App {
                 let activation = pressed && self.activation_click();
                 if !pressed || !(consumed || popup || activation) {
                     self.on_click(button, pressed, event_loop);
+                } else if let Some(v) = self.viewer() {
+                    // A press on the controls (or one that closes a menu or
+                    // brings the window to the front) calls off a click's
+                    // step back still waiting: the user has moved on.
+                    v.back_at = None;
                 }
             }
             WindowEvent::Touch(t) => self.on_touch(t, consumed, event_loop),
@@ -1377,7 +1382,69 @@ pub fn parse_sort(s: &str) -> Result<Sort, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use egui::{pos2, vec2};
     use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+
+    use super::{DOUBLE_CLICK, press_picture};
+    use crate::app::viewer::Action;
+    use crate::app::viewer::tests::{folder, name, shown, viewer};
+    use crate::collection::Sort;
+
+    #[test]
+    fn a_double_click_leaves_the_slide_its_clock_and_its_pause() {
+        let dir = folder();
+        let mut v = viewer(dir.path(), Sort::Name, "b.png");
+        shown(&mut v);
+        let mut last = None;
+        for paused in [false, true] {
+            if paused {
+                v.apply(Action::TogglePause);
+            }
+            let (clock, elapsed) = (v.shown_at, v.paused_elapsed());
+            let t = Instant::now();
+            assert!(!press_picture(&mut last, &mut v, t, Some(pos2(300.0, 200.0))));
+            // Nothing moves while a second click may still come.
+            v.pump(None, t + DOUBLE_CLICK / 2);
+            assert_eq!(name(&v), "b.png");
+            assert!(press_picture(&mut last, &mut v, t + DOUBLE_CLICK / 2, Some(pos2(302.0, 201.0))));
+            v.pump(None, t + DOUBLE_CLICK * 3);
+            assert_eq!((name(&v).as_str(), v.shown_at, v.paused_elapsed(), v.paused), ("b.png", clock, elapsed, paused));
+        }
+    }
+
+    #[test]
+    fn a_single_click_steps_back_once_no_second_click_can_come() {
+        let dir = folder();
+        let mut v = viewer(dir.path(), Sort::Name, "c.png");
+        shown(&mut v);
+        let (mut last, at) = (None, pos2(100.0, 100.0));
+        let t = Instant::now();
+        assert!(!press_picture(&mut last, &mut v, t, Some(at)));
+        v.pump(None, t + DOUBLE_CLICK - Duration::from_millis(1));
+        assert_eq!(name(&v), "c.png");
+        v.pump(None, t + DOUBLE_CLICK);
+        assert_eq!(name(&v), "b.png");
+        v.pump(None, t + DOUBLE_CLICK * 2);
+        assert_eq!(name(&v), "b.png");
+
+        // Two quick clicks far apart are two single clicks: the second
+        // takes the first's step at once.
+        let t = Instant::now() + DOUBLE_CLICK;
+        assert!(!press_picture(&mut last, &mut v, t, Some(at)));
+        assert!(!press_picture(&mut last, &mut v, t + Duration::from_millis(100), Some(at + vec2(200.0, 0.0))));
+        assert_eq!(name(&v), "a.png");
+        v.pump(None, t + Duration::from_millis(100) + DOUBLE_CLICK);
+        assert_eq!(name(&v), "c.png");
+
+        // Zoomed in, a press pans and steps nowhere.
+        v.apply(Action::Zoom(2.0, None));
+        let t = t + DOUBLE_CLICK * 2;
+        assert!(!press_picture(&mut last, &mut v, t, Some(at)));
+        v.pump(None, t + DOUBLE_CLICK * 2);
+        assert_eq!(name(&v), "c.png");
+    }
 
     fn shortcut(typed: &str, place: KeyCode) -> Option<char> {
         super::shortcut_char(&Key::Character(typed.into()), PhysicalKey::Code(place))
