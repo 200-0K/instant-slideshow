@@ -140,6 +140,7 @@ fn refusal(e: &trash::Error) -> Option<&'static str> {
 
 /// Why a file did not come back from the trash.
 pub struct RestoreError {
+    /// Said after the file's name, so short and without it.
     pub message: String,
     /// The file is still in the trash, so trying again may work (once the
     /// file in its place has moved, say).
@@ -206,6 +207,7 @@ pub(crate) fn restore(path: &Path) -> Result<(), RestoreError> {
     let modified = take_modified(path);
     let restored = latest(path).and_then(|item| put_back(item, modified));
     if let Err(e) = &restored {
+        log::warn!("could not restore {}: {e}", path.display());
         // Still in the trash: the next try gives the time back too.
         if let Some(t) = modified.filter(|_| e.retry) {
             keep_modified(path, t);
@@ -261,12 +263,12 @@ fn put_back_by(
     let trashed = trashed.ok_or_else(RestoreError::gone)?;
     let meta = trashed.symlink_metadata().map_err(|e| match e.kind() {
         ErrorKind::NotFound => RestoreError::gone(),
-        _ => io_failure(&trashed, e),
+        _ => io_failure(e),
     })?;
     let to = item.original_path();
     // Its folder may have gone meanwhile, as `restore_all` allows for.
-    std::fs::create_dir_all(&item.original_parent).map_err(|e| io_failure(&item.original_parent, e))?;
-    let folder = std::fs::metadata(&item.original_parent).map_err(|e| io_failure(&item.original_parent, e))?;
+    std::fs::create_dir_all(&item.original_parent).map_err(io_failure)?;
+    let folder = std::fs::metadata(&item.original_parent).map_err(io_failure)?;
     if meta.is_file() && meta.dev() != folder.dev() {
         return copy_back(&trashed, &to, &info, modified);
     }
@@ -296,7 +298,7 @@ fn put_back_by(
 fn copy_back(from: &Path, to: &Path, info: &Path, modified: Option<SystemTime>) -> Result<(), RestoreError> {
     let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(to).map_err(|e| match e.kind() {
         std::io::ErrorKind::AlreadyExists => RestoreError::failed(TAKEN),
-        _ => io_failure(to, e),
+        _ => io_failure(e),
     })?;
     let copied = std::fs::File::open(from).and_then(|mut file| {
         std::io::copy(&mut file, &mut out)?;
@@ -322,9 +324,11 @@ fn copy_back(from: &Path, to: &Path, info: &Path, modified: Option<SystemTime>) 
     Ok(())
 }
 
+/// A file system error, said without its path: the message follows the
+/// file's name, and a path in the trash would only make it long.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-fn io_failure(path: &Path, e: std::io::Error) -> RestoreError {
-    RestoreError::failed(format!("{}: {e}", path.display()))
+fn io_failure(e: std::io::Error) -> RestoreError {
+    RestoreError::failed(e.to_string())
 }
 
 /// A trash error, said plainly: the crate's own text is a debug dump.
@@ -333,7 +337,8 @@ fn failure(e: trash::Error) -> RestoreError {
     match e {
         trash::Error::RestoreCollision { .. } => RestoreError::failed(TAKEN),
         #[cfg(not(target_os = "windows"))]
-        trash::Error::FileSystem { path, source } => io_failure(&path, source),
+        trash::Error::FileSystem { source, .. } => io_failure(source),
+        trash::Error::Os { description, .. } | trash::Error::Unknown { description } => RestoreError::failed(description),
         e => RestoreError::failed(e.to_string()),
     }
 }
@@ -509,12 +514,12 @@ mod tests {
         assert!(!trash.join("files/a.jpg").exists());
         assert!(!trash.join("info/a.jpg.trashinfo").exists());
 
-        // Refused for another reason: nothing is left under the name, and
-        // the file stays in the trash.
+        // Refused for another reason: nothing is left under the name, the
+        // file stays in the trash, and the message is the reason alone.
         std::fs::write(trash.join("files/b.jpg"), b"picture").unwrap();
         let denied = fail(std::io::ErrorKind::PermissionDenied);
         let e = put_back_by(trashed(trash, photos, "b.jpg"), None, denied).err().unwrap();
-        assert!(e.retry);
+        assert_eq!((e.message.as_str(), e.retry), ("permission denied", true));
         assert!(photos.join("b.jpg").symlink_metadata().is_err());
         assert!(trash.join("files/b.jpg").exists());
     }
