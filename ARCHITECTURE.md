@@ -233,7 +233,8 @@ common change has one place to start:
   (`app/viewer.rs`), and an animation waiting for its decoder
   (`app/slides.rs`);
 - the controls taking the pointer only where they are drawn
-  (`app/chrome.rs`);
+  (`app/chrome.rs`), and the start screen's help line staying in view
+  however long the Recent list (`app/picker.rs`);
 - the store's edits, backup copy and legacy import, checkpoint merges and
   settings changes, and session summaries;
 - opening, reordering and the start screen's defaults, and on Windows

@@ -63,6 +63,9 @@ impl Picker {
             }
             screen.show(ui, |ui| {
                 let top = ui.cursor().top();
+                // The height left below what is laid out so far, less the
+                // spacing that follows the next item.
+                let below = |ui: &egui::Ui| room - (ui.cursor().top() - top) - ui.spacing().item_spacing.y;
                 self.header(ui, state, out);
                 if state.recents.is_empty() {
                     ui.label(
@@ -79,7 +82,9 @@ impl Picker {
                             ui.push_id((&s.source, s.sort), |ui| recent_row(ui, i, s, out));
                         }
                     };
-                    let list = room - (ui.cursor().top() - top) - FOOTER;
+                    // A long list scrolls by itself, in what is left once the
+                    // help line and the spacing after the list are set aside.
+                    let list = below(ui) - ui.spacing().item_spacing.y - FOOTER;
                     if list >= MIN_LIST {
                         let mut area = egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(list);
                         if to_top {
@@ -91,7 +96,7 @@ impl Picker {
                     }
                 }
                 // The help line at the foot, where there is room for it.
-                let left = room - (ui.cursor().top() - top) - ui.spacing().item_spacing.y;
+                let left = below(ui);
                 if left >= FOOTER {
                     ui.allocate_ui_with_layout(vec2(ui.available_width(), left), Layout::bottom_up(Align::Min), |ui| {
                         ui.label(
@@ -273,6 +278,39 @@ fn row_text(ui: &mut egui::Ui, s: &Session) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Whether the start screen in a window of `size`, with `n` recent
+    /// slideshows, shows all of the help line.
+    fn help_shown(size: egui::Vec2, n: usize) -> bool {
+        let mut state = State::default();
+        for i in 0..n {
+            state.recents.push(Session::new(PathBuf::from(format!("/photos/{i}")), SourceKind::Folder, Sort::Name, 5.0, true));
+        }
+        let (ctx, mut picker) = (egui::Context::default(), Picker::default());
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
+            shapes = ctx.run_ui(input, |ui| picker.ui(ui, &mut state, &mut Vec::new(), false)).shapes;
+        }
+        shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("Esc returns here") && c.clip_rect.contains_rect(t.visual_bounding_rect()),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn the_help_line_shows_however_long_the_recent_list() {
+        for n in [0, 2, 5, 30] {
+            for h in [560.0, 680.0, 800.0, 1000.0] {
+                assert!(help_shown(egui::vec2(1088.0, h), n), "{n} recents, {h} high");
+            }
+        }
+        // Too short for it and two rows of the list, it is left out.
+        assert!(!help_shown(egui::vec2(1088.0, 360.0), 5));
+    }
+
     #[test]
     fn slide_time_reads_as_shown() {
         for text in ["5", "5 s", "5s", " 5 S "] {
