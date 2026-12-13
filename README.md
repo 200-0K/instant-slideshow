@@ -11,8 +11,10 @@ files or a million. It is written in Rust and draws with OpenGL.
   - Stills: JPEG, PNG, WebP, AVIF, JPEG XL, TIFF, BMP, TGA, PCX, ICO, QOI,
     PNM and SVG, plus camera raw (via its embedded preview).
   - Animations: animated GIF, WebP and APNG.
-  - Video: MP4, MKV, WebM, MOV, AVI and more, through libmpv with hardware
-    decoding.
+  - Video: MP4, MKV, WebM, MOV, AVI, camcorder (MTS, M2TS, M2T, TOD, DV),
+    DVD (VOB) and more, through libmpv with hardware decoding. Camcorder
+    `.MOD` and `.ts` files are left out, because Go modules, tracker music
+    and TypeScript share those names; rename them to `.mpg` and `.m2ts`.
   - Phone photos are shown upright.
 - **Playback rules.** Each slide shows for its slide time. An animation or a
   video always plays to its end first, then loops until the slide time is up.

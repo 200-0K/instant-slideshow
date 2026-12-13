@@ -64,7 +64,10 @@ one exception is the media filter: whether a GIF, WebP or PNG animates is in
 its headers, so while a filter shows images or animations but not both,
 `collection/probe.rs` reads them on a thread of its own and refiles what the
 extension guessed wrong (the web view, which needs the whole playlist at
-once, reads them eight at a time).
+once, reads them eight at a time). For the same reason camcorder `.mod`
+and `.ts` files are left out: Go modules, tracker music and TypeScript
+share those names, and only opening a file tells them apart (a cold scan
+of 48,000 TypeScript files took 70 ms, and 1 s when it looked inside each).
 
 A new order or subfolder setting builds the slideshow again, starting at the
 current file as at a saved position. The slide on screen is carried across

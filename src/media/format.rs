@@ -53,7 +53,10 @@ pub fn filter_label(mask: u8) -> &'static str {
     }
 }
 
-/// Every file extension handled, lower case, and its format.
+/// Every file extension handled, lower case, and its format.  Not `.mod` or
+/// `.ts`, though camcorders write them: Go modules, tracker music and
+/// TypeScript sources share those names, and telling them apart means opening
+/// every such file (see the module comment).
 pub const EXTENSIONS: &[(&str, Format)] = &[
     ("jpg", Format::Jpeg),
     ("jpeg", Format::Jpeg),
@@ -104,8 +107,11 @@ pub const EXTENSIONS: &[(&str, Format)] = &[
     ("x3f", Format::Raw),
     ("3g2", Format::Video),
     ("3gp", Format::Video),
+    ("asf", Format::Video),
     ("avi", Format::Video),
+    ("dv", Format::Video),
     ("flv", Format::Video),
+    ("m2t", Format::Video),
     ("m2ts", Format::Video),
     ("m4v", Format::Video),
     ("mkv", Format::Video),
@@ -115,6 +121,8 @@ pub const EXTENSIONS: &[(&str, Format)] = &[
     ("mpg", Format::Video),
     ("mts", Format::Video),
     ("ogv", Format::Video),
+    ("tod", Format::Video),
+    ("vob", Format::Video),
     ("webm", Format::Video),
     ("wmv", Format::Video),
 ];
@@ -178,6 +186,17 @@ mod tests {
         assert_eq!(Format::from_name("jpg"), None);
         assert_eq!(Format::from_name("archive.tar.gz"), None);
         assert_eq!(Format::from_name("写真.jpeg"), Some(Format::Jpeg));
+    }
+
+    #[test]
+    fn dvd_and_camcorder_files_are_videos() {
+        for name in ["VTS_01_1.VOB", "MOV001.TOD", "tape01.dv", "hdv01.m2t", "clip.ASF"] {
+            assert_eq!(Format::from_name(name), Some(Format::Video), "{name}");
+        }
+        // Left out on purpose: see `EXTENSIONS`.
+        for name in ["MOV001.MOD", "go.mod", "index.ts", "types.d.ts"] {
+            assert_eq!(Format::from_name(name), None, "{name}");
+        }
     }
 
     #[test]
