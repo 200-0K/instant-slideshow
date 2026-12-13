@@ -67,8 +67,9 @@ once, reads them eight at a time).
 
 A new order or subfolder setting builds the slideshow again, starting at the
 current file as at a saved position. The slide on screen is carried across
-(`Viewer::carry`, `Viewer::adopt`): its picture, animation or playing video,
-the pause, the slide timer and the zoom, so nothing blinks or starts over.
+(`Viewer::carry`, `Viewer::adopt`): its picture, animation or playing video
+(or why it cannot be shown), the pause, the slide timer and the zoom, so
+nothing blinks or starts over.
 
 **The event loop sleeps.** `App::about_to_wait` gathers the next moment
 anything changes on its own and sleeps until then, or until input or a
@@ -227,9 +228,10 @@ common change has one place to start:
 - decoders (orientation in every container, scaled JPEG, size limits,
   animations and their loop lengths, truncated and damaged files);
 - the loader's queue replacement, one size of a file at a time;
-- the viewer keeping its slide across a rebuild, failed sharper decodes,
-  vector zoom steps and which files count as failed (`app/viewer.rs`), and
-  an animation waiting for its decoder (`app/slides.rs`);
+- the viewer keeping its slide, or its failure, across a rebuild, failed
+  sharper decodes, vector zoom steps and which files count as failed
+  (`app/viewer.rs`), and an animation waiting for its decoder
+  (`app/slides.rs`);
 - the controls taking the pointer only where they are drawn
   (`app/chrome.rs`);
 - the store's edits, backup copy and legacy import, checkpoint merges and

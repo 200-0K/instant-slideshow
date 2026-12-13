@@ -59,6 +59,31 @@ pub struct Entry {
     used: u64,
 }
 
+/// All a cache knows of one file (see `Cache::take`): its picture, or what
+/// its decodes found instead.  It moves to another cache whole, with the
+/// list of decodes that came back: a slide that kept the list without what
+/// they found would wait for a picture never asked for again.
+#[derive(Default)]
+pub struct Known {
+    still: Option<Entry>,
+    thumb: Option<Img>,
+    no_thumb: bool,
+    /// Why it cannot be shown.
+    failed: Option<String>,
+}
+
+impl Known {
+    /// Free its textures: the file is not on screen any more.
+    pub fn bury(self, g: &mut Graveyard) {
+        if let Some(e) = self.still {
+            e.img.bury(g);
+        }
+        if let Some(t) = self.thumb {
+            t.bury(g);
+        }
+    }
+}
+
 /// Decoded stills by item id, least recently used dropped first.
 pub struct Cache {
     map: HashMap<u32, Entry>,
@@ -129,13 +154,29 @@ impl Cache {
         self.thumbs.insert(id, img);
     }
 
-    /// Take `id`'s still and thumbnail out, to move them to another cache.
-    pub fn take(&mut self, id: u32) -> (Option<Entry>, Option<Img>) {
-        let entry = self.map.remove(&id);
-        if let Some(e) = &entry {
+    /// Take out all that is known of `id`, to move it to another cache.
+    pub fn take(&mut self, id: u32) -> Known {
+        let still = self.map.remove(&id);
+        if let Some(e) = &still {
             self.bytes -= e.img.bytes();
         }
-        (entry, self.thumbs.remove(&id))
+        Known { still, thumb: self.thumbs.remove(&id), no_thumb: self.no_thumb.remove(&id), failed: self.failed.remove(&id) }
+    }
+
+    /// Hold what `take` took out of another cache, as `id`.
+    pub fn put(&mut self, id: u32, k: Known, keep: &[u32], g: &mut Graveyard) {
+        if let Some(e) = k.still {
+            self.insert(id, e.img, e.full_size, keep, g);
+        }
+        if let Some(t) = k.thumb {
+            self.insert_thumb(id, t, keep, g);
+        }
+        if k.no_thumb {
+            self.no_thumb.insert(id);
+        }
+        if let Some(e) = k.failed {
+            self.failed.insert(id, e);
+        }
     }
 
     pub fn remove(&mut self, id: u32, g: &mut Graveyard) {

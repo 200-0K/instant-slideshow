@@ -12,7 +12,7 @@ use crate::store::{self, Session, Settings};
 
 use super::gfx::Gfx;
 use super::ops::{self, Ops, Reply, Request};
-use super::slides::{AnimPlayer, Cache, Entry, Img};
+use super::slides::{AnimPlayer, Cache, Img, Known};
 use super::source::{self, Source};
 use super::texture::Graveyard;
 use super::video::Video;
@@ -80,14 +80,17 @@ pub struct Refusal {
 pub struct Carry {
     /// The slide on screen, by its old item number and its file.
     slide: Option<(u32, PathBuf)>,
-    still: Option<Entry>,
-    thumb: Option<Img>,
+    /// Its picture, or why it has none.
+    known: Known,
     player: Option<AnimPlayer>,
     video: Option<Result<Video, String>>,
     paused: bool,
     paused_elapsed: Duration,
     shown_at: Option<Instant>,
     view: View,
+    /// When it last failed, for the count of failed files.
+    failed_at: Option<Instant>,
+    /// The decodes that came back, which `known` holds the outcome of.
     tried: Vec<Want>,
 }
 
@@ -241,19 +244,18 @@ impl Viewer {
     /// Hand the slide on screen over to the same slideshow rebuilt (see
     /// `adopt`); this one is about to be left.
     pub fn carry(&mut self) -> Carry {
-        let slide = self.nav.current.map(|id| (id, self.src.coll.path(id)));
-        let (still, thumb) = slide.as_ref().map_or((None, None), |&(id, _)| self.cache.take(id));
+        let id = self.nav.current;
         Carry {
-            still,
-            thumb,
-            player: slide.as_ref().and_then(|(id, _)| self.players.remove(id)),
+            slide: id.map(|id| (id, self.src.coll.path(id))),
+            known: id.map(|id| self.cache.take(id)).unwrap_or_default(),
+            player: id.and_then(|id| self.players.remove(&id)),
             video: self.video.take(),
             paused: self.paused,
             paused_elapsed: self.paused_elapsed,
             shown_at: self.shown_at,
             view: self.view,
+            failed_at: id.and_then(|id| self.failed_files.remove(&id)),
             tried: std::mem::take(&mut self.tried),
-            slide,
         }
     }
 
@@ -274,26 +276,18 @@ impl Viewer {
         }
         let Some((id, _)) = same else {
             // It starts elsewhere: what was on screen goes.
-            let g = &mut self.graveyard;
-            if let Some(e) = c.still {
-                e.img.bury(g);
-            }
-            if let Some(t) = c.thumb {
-                t.bury(g);
-            }
+            c.known.bury(&mut self.graveyard);
             if let Some(p) = c.player {
-                p.bury(g);
+                p.bury(&mut self.graveyard);
             }
             return;
         };
-        if let Some(e) = c.still {
-            self.cache.insert(id, e.img, e.full_size, &[id], &mut self.graveyard);
-        }
-        if let Some(t) = c.thumb {
-            self.cache.insert_thumb(id, t, &[id], &mut self.graveyard);
-        }
+        self.cache.put(id, c.known, &[id], &mut self.graveyard);
         if let Some(p) = c.player {
             self.players.insert(id, p);
+        }
+        if let Some(at) = c.failed_at {
+            self.failed_files.insert(id, at);
         }
         self.shown_at = c.shown_at;
         self.paused_elapsed = c.paused_elapsed;
@@ -1180,6 +1174,27 @@ pub mod tests {
         x.adopt(w.carry());
         assert_eq!(name(&x), "c.png");
         assert!(x.paused && x.paused_elapsed() == Duration::ZERO && x.cache.peek(id).is_none());
+    }
+
+    #[test]
+    fn a_rebuilt_slideshow_keeps_a_failed_slide_failed() {
+        let dir = folder();
+        std::fs::write(dir.path().join("b.png"), [7u8; 2000]).unwrap();
+        let mut v = viewer(dir.path(), Sort::Name, "b.png");
+        let old = shown(&mut v);
+        assert!(v.cache.failed.contains_key(&old));
+        v.apply(Action::TogglePause);
+
+        let mut w = viewer(dir.path(), Sort::Random, "b.png");
+        w.adopt(v.carry());
+        let id = w.current().expect("the same slide");
+        // Its error stays on screen, rather than "Loading…" for a decode
+        // never asked for again, and it still counts.
+        assert!(w.cache.failed.contains_key(&id) && w.has_picture(id));
+        assert!(w.counter().ends_with("1 file failed"));
+        // Playing again, it is passed by as soon as any failed slide.
+        w.apply(Action::TogglePause);
+        assert_eq!(w.slide_due(), w.shown_at.map(|t| t + FAILED_SLIDE.min(w.duration())));
     }
 
     #[test]
