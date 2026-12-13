@@ -630,7 +630,7 @@
     blocked: false,     // the browser refused to start its video: a tap starts it
     pressing: false,    // a header button is held: freeze, like the desktop
     durationDirty: false,   // changed here, so saves carry it (see flushSession)
-    items: new Map(),   // index -> {name, path, hold_ms, kind}
+    items: new Map(),   // index -> {name, path, hold_ms, kind, g, f}
   };
   const preloaded = new Set();
   let viewerOpen = false;
@@ -638,14 +638,17 @@
 
   const wrap = (i) => ((i % state.total) + state.total) % state.total;
 
-  function mediaPath(i) {
-    // The version keeps URLs unique per index mapping: without it a delete
-    // would leave the browser cache serving the old slide for shifted indices.
+  // A slide's picture or video, by the playlist build and file id its item
+  // names rather than by position: deletes and undos elsewhere renumber
+  // positions, and a video playing here must keep its address for the byte
+  // ranges still to come.  The address is unique per file and build, so the
+  // browser cache never serves another file under it.
+  function mediaPath(item) {
     return '/api/image?id=' + encodeURIComponent(state.id) +
            '&sort=' + encodeURIComponent(state.sort) +
-           '&v=' + encodeURIComponent(state.version) + '&i=' + i;
+           '&g=' + encodeURIComponent(item.g) + '&f=' + item.f;
   }
-  const imageUrl = (i) => withK(mediaPath(i));
+  const imageUrl = (item) => withK(mediaPath(item));
 
   function playlistUrl(id, sort) {
     return '/api/playlist?id=' + encodeURIComponent(id) + '&sort=' + encodeURIComponent(sort);
@@ -658,7 +661,7 @@
 
   // Slide i's picture, downloading (or already downloaded: the browser
   // keeps it).  A preload still under way is shared.
-  function loadImage(i) {
+  function loadImage(i, item) {
     let im = loading.get(i);
     if (!im) {
       const fresh = im = new Image();
@@ -666,7 +669,7 @@
       im.addEventListener('load', done);
       im.addEventListener('error', done);
       loading.set(i, im);
-      im.src = imageUrl(i);
+      im.src = imageUrl(item);
     }
     return im;
   }
@@ -689,7 +692,7 @@
     const version = state.version;
     fetchItem(n).then((item) => {
       // Moving on, or a new mapping, may have dropped it meanwhile.
-      if (item.kind !== 'video' && preloaded.has(n) && state.version === version) loadImage(n);
+      if (item.kind !== 'video' && preloaded.has(n) && state.version === version) loadImage(n, item);
     }, () => {});
   }
 
@@ -870,23 +873,23 @@
     };
     // The server's reason for a picture or video that did not load, or the
     // browser's lack of support for one it sent.
-    const explain = (video) => mediaFailure(i, video).then((why) => settle(false, false, why), failed);
+    const explain = (item, video) => mediaFailure(item, video).then((why) => settle(false, false, why), failed);
     fetchItem(i).then((item) => {
       if (seq !== loadSeq) return;
-      if (item.kind === 'video') return loadVideo(imageUrl(i), settle, () => explain(true));
-      const im = loadImage(i);
+      if (item.kind === 'video') return loadVideo(imageUrl(item), settle, () => explain(item, true));
+      const im = loadImage(i, item);
       im.onload = () => { if (settle(true, false)) els.slideImg.src = im.src; };
-      im.onerror = () => explain(false);
+      im.onerror = () => explain(item, false);
     }, failed);
   }
 
-  // Why slide i's media did not load.  One byte is enough to learn whether
+  // Why an item's media did not load.  One byte is enough to learn whether
   // the server sent the file (its error answers are JSON); rejects when the
   // PC cannot be reached.  No time limit: a picture that failed to convert
   // is converted again, which can be slow.
-  async function mediaFailure(i, video) {
+  async function mediaFailure(item, video) {
     try {
-      await getJSON(mediaPath(i), { headers: { Range: 'bytes=0-0' }, timeout: 0 });
+      await getJSON(mediaPath(item), { headers: { Range: 'bytes=0-0' }, timeout: 0 });
     } catch (e) {
       if (e.offline || e.status === 409 || e.status === 410) throw e;
       return e.message;
@@ -1187,7 +1190,8 @@
     deleteSlide(state.index);
   });
   els.mediaBtn.addEventListener('click', () => {
-    if (state.ready) window.open(imageUrl(state.index), '_blank', 'noopener');
+    const item = state.items.get(state.index);
+    if (state.ready && item) window.open(imageUrl(item), '_blank', 'noopener');
   });
 
   // -- the image area: the desktop's mouse mapping, plus touch --

@@ -5,12 +5,15 @@
 //!   `X-Auth-Token` header, or the cookie the page sets).  It is generated
 //!   once and kept in `web_token.txt` next to the settings, so a bookmark
 //!   keeps working across restarts.
-//! - Media is addressed as "session + position": the server resolves the
-//!   file from its own playlist, so a URL can never name an arbitrary file.
+//! - Slides are addressed as "session + position", and their pictures and
+//!   videos as "session + build + file id": the server resolves the file from
+//!   its own playlist, so a URL can never name an arbitrary file.
 //! - A playlist is built by the same collection code as the desktop, so the
 //!   order and the saved positions agree.  Its `version` changes whenever
 //!   position → file does; requests that carry a stale version are refused
-//!   (409) instead of acting on whatever file the position names now.
+//!   (409) instead of acting on whatever file the position names now.  A
+//!   file id keeps naming its file until the playlist is built again, so a
+//!   delete elsewhere does not cut off a video that is playing.
 //! - Formats browsers cannot show (TIFF, PCX, TGA, QOI, JPEG XL, camera raw,
 //!   ...) are converted on the way out, a few at a time.  Videos are served
 //!   with byte ranges so the browser can seek.
@@ -33,6 +36,7 @@ use if_addrs::IfAddr;
 use image::ImageEncoder;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use xxhash_rust::xxh3::Xxh3Default;
 
 use crate::app::ops;
 use crate::collection::{Collection, Sort};
@@ -67,6 +71,10 @@ const FILES: [(&str, &[u8], &str); 3] = [
     ("/keepawake.webm", include_bytes!("../assets/keepawake.webm"), "video/webm"),
 ];
 const FORBIDDEN: &str = "forbidden - open the full URL printed by the server (it contains your token)";
+/// The answer to a request made against an older playlist (409).
+const CHANGED: &str = "the slideshow changed since it was loaded; reload it and try again";
+/// What this computer's trash is called.
+const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "trash" };
 
 /// The page, with its settings filled in: the limits it shares with the
 /// desktop, and what this computer's trash is called and can do.
@@ -77,7 +85,7 @@ static PAGE: LazyLock<String> = LazyLock::new(|| {
         "max_duration": store::MAX_DURATION,
         "loader_delay_ms": 300,
         "can_undo": ops::CAN_RESTORE,
-        "trash": if cfg!(windows) { "Recycle Bin" } else { "trash" },
+        "trash": TRASH,
     });
     include_str!("../assets/web_ui.html").replacen(slot, &slot.replace("{}", &config.to_string()), 1)
 });
@@ -233,14 +241,26 @@ impl Args {
         self.0.get(name)?.as_str()
     }
 
-    /// The slide position `i`, a number in a body or text in a query.
-    fn index(&self) -> Result<usize, ApiError> {
-        let i = match self.0.get("i") {
-            Some(Value::Number(n)) => n.as_u64(),
-            Some(Value::String(s)) => s.parse().ok(),
+    /// A whole number, in a body or as text in a query.
+    fn number(&self, name: &str) -> Option<u64> {
+        match self.0.get(name)? {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.parse().ok(),
             _ => None,
-        };
-        i.and_then(|i| usize::try_from(i).ok()).ok_or_else(|| api(400, "missing or invalid \"i\""))
+        }
+    }
+
+    /// The slide position `i`.
+    fn index(&self) -> Result<usize, ApiError> {
+        self.number("i").and_then(|i| usize::try_from(i).ok()).ok_or_else(|| api(400, "missing or invalid \"i\""))
+    }
+
+    /// A file of one playlist build, as `item` names it: the build `g`
+    /// (hexadecimal) and the file's id `f`.
+    fn file(&self) -> Result<(u64, u32), ApiError> {
+        let build = self.str("g").and_then(|g| u64::from_str_radix(g, 16).ok());
+        let id = self.number("f").and_then(|f| u32::try_from(f).ok());
+        build.zip(id).ok_or_else(|| api(400, "missing or invalid \"g\" or \"f\""))
     }
 }
 
@@ -440,6 +460,9 @@ struct Playlist {
     holds: HashMap<u32, u64>,
     /// A rescan is under way (see `with_playlist`).
     rebuilding: bool,
+    /// A file came back from the trash that this build never listed: scan
+    /// again at the next open, whatever the clock says.
+    rescan: bool,
 }
 
 /// One position of a playlist, looked up.
@@ -456,10 +479,11 @@ impl Playlist {
     }
 
     fn stale(&self) -> bool {
-        match self.kind {
-            SourceKind::List => modified(&self.source) != self.stamp,
-            SourceKind::Folder => self.built.elapsed() > FOLDER_REFRESH,
-        }
+        self.rescan
+            || match self.kind {
+                SourceKind::List => modified(&self.source) != self.stamp,
+                SourceKind::Folder => self.built.elapsed() > FOLDER_REFRESH,
+            }
     }
 
     fn total(&self) -> usize {
@@ -469,36 +493,120 @@ impl Playlist {
     /// The file at position `i`, checked against the client's version.
     fn at(&self, i: usize, version: Option<&str>) -> Result<Slide, ApiError> {
         if version.is_some_and(|v| v != self.version()) {
-            return Err(api(409, "the slideshow changed since it was loaded; reload it and try again"));
+            return Err(api(409, CHANGED));
         }
         let id = self.coll.at_rank(i, self.mask).ok_or_else(|| api(404, "position out of range"))?;
         Ok(Slide { id, path: self.coll.path(id), format: self.coll.format(id), generation: self.generation })
     }
 
+    /// The file `item` named as `id` of build `generation`.  Unlike a
+    /// position, deletes and undos leave it alone, so a video's later byte
+    /// ranges still find it; only a new build makes it stale.
+    fn file(&self, generation: u64, id: u32) -> Result<(PathBuf, Format), ApiError> {
+        if generation != self.generation {
+            return Err(api(409, CHANGED));
+        }
+        // Indexed: still listed, so not deleted.  It also checks the id is
+        // in range before `matches` looks it up.
+        if !(self.coll.is_indexed(id) && self.coll.matches(id, self.mask)) {
+            return Err(api(404, format!("this file was moved to the {TRASH}")));
+        }
+        Ok((self.coll.path(id), self.coll.format(id)))
+    }
+
+    /// Take slide `i` out before its file goes to the trash, checked against
+    /// the client's version.  The version moves on at once, so a second
+    /// delete of the same slide (a double tap, another phone) gets 409
+    /// instead of trashing the file again.
+    fn take(&mut self, i: usize, version: &str) -> Result<Slide, ApiError> {
+        let sl = self.at(i, Some(version))?;
+        self.coll.remove(sl.id);
+        self.changes += 1;
+        Ok(sl)
+    }
+
+    /// Finish a delete begun by `take`: a failed one puts the slide back.  A
+    /// rescan swapped in meanwhile may list the file again, having read its
+    /// folder before the file left; there it is found by path and taken out.
+    /// Returns the build and id the file left, for undo.
+    fn finish_delete(&mut self, sl: &Slide, trashed: bool) -> (u64, u32) {
+        if self.generation == sl.generation {
+            if !trashed {
+                self.coll.restore(sl.id);
+                self.changes += 1;
+            }
+        } else if trashed && let Some((_, id)) = self.search(self.is(&sl.path)) {
+            self.coll.remove(id);
+            self.changes += 1;
+            return (self.generation, id);
+        }
+        (sl.generation, sl.id)
+    }
+
+    /// Put back a file whose delete was undone, and return its position.
+    /// Ids name files only within one build: in another, the file is found
+    /// by path, and if that build's scan missed it while it was in the
+    /// trash, the next open scans again.
+    fn finish_undo(&mut self, d: &Deleted) -> Option<usize> {
+        let id = if self.generation == d.generation {
+            self.coll.restore(d.id);
+            self.changes += 1;
+            Some(d.id)
+        } else {
+            let found = self.search(self.is(&d.path)).map(|(_, id)| id);
+            self.rescan |= found.is_none();
+            found
+        };
+        id.and_then(|id| self.coll.rank(id, self.mask))
+    }
+
     /// Where the session resumes: its saved file if still there, else its
     /// saved position.
     fn resume(&self, s: &Session) -> usize {
-        let total = self.total();
-        let hint = s.last_index.unwrap_or(0).min(total.saturating_sub(1));
+        let hint = s.last_index.unwrap_or(0).min(self.total().saturating_sub(1));
         let Some(want) = s.last_path.as_ref().filter(|p| p.is_file()) else { return hint };
-        let key = crate::collection::path_key(&want.to_string_lossy());
-        let name = crate::collection::path_key(&want.file_name().unwrap_or_default().to_string_lossy());
-        // The name first: it needs no allocation (outside Windows).
-        let is_want = |id: u32| {
-            let n = self.coll.name(id);
-            (if cfg!(windows) { n.to_lowercase() == name } else { n == name })
-                && crate::collection::path_key(&self.coll.path(id).to_string_lossy()) == key
-        };
+        let is_want = self.is(want);
         // Usually the saved position still holds the file, or the file is
         // the one registered when the playlist was built; searching every
         // position is the rare fallback.
-        if self.coll.at_rank(hint, self.mask).is_some_and(is_want) {
+        if self.coll.at_rank(hint, self.mask).is_some_and(&is_want) {
             return hint;
         }
         if let Some(k) = self.start.filter(|&id| is_want(id)).and_then(|id| self.coll.rank(id, self.mask)) {
             return k;
         }
-        (0..total).find(|&k| self.coll.at_rank(k, self.mask).is_some_and(is_want)).unwrap_or(hint)
+        self.search(is_want).map_or(hint, |(k, _)| k)
+    }
+
+    /// Whether a file is `want`, as this system compares paths.  The name
+    /// first: it needs no allocation (outside Windows).
+    fn is(&self, want: &Path) -> impl Fn(u32) -> bool + '_ {
+        let key = crate::collection::path_key(&want.to_string_lossy());
+        let name = crate::collection::path_key(&want.file_name().unwrap_or_default().to_string_lossy());
+        move |id| {
+            let n = self.coll.name(id);
+            (if cfg!(windows) { n.to_lowercase() == name } else { n == name })
+                && crate::collection::path_key(&self.coll.path(id).to_string_lossy()) == key
+        }
+    }
+
+    /// The first position (and id) whose file passes `test`, trying every
+    /// position: about a microsecond each.
+    fn search(&self, test: impl Fn(u32) -> bool) -> Option<(usize, u32)> {
+        (0..self.total()).find_map(|k| self.coll.at_rank(k, self.mask).filter(|&id| test(id)).map(|id| (k, id)))
+    }
+
+    /// A fingerprint of the files listed, in order: two builds with the same
+    /// one list the same files in the same order.  About a microsecond a
+    /// file.
+    fn listing(&self) -> u64 {
+        let mut h = Xxh3Default::new();
+        for id in (0..self.total()).filter_map(|k| self.coll.at_rank(k, self.mask)) {
+            h.update(self.coll.path(id).as_os_str().as_encoded_bytes());
+            // No path holds a NUL, so this keeps paths apart.
+            h.update(&[0]);
+        }
+        h.digest()
     }
 }
 
@@ -530,14 +638,15 @@ fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
         changes: 0,
         holds: HashMap::new(),
         rebuilding: false,
+        rescan: false,
     })
 }
 
 /// Run `f` on the session's playlist, built first if need be.  With
 /// `refresh`, one whose source may have changed is rescanned in the
 /// background: a big folder takes a while, and until the new playlist is
-/// swapped in the old one serves.  The new version then makes clients
-/// reload, staying on the file they show.
+/// swapped in (see `adopt`) the old one serves.  The new version then makes
+/// clients reload, staying on the file they show.
 fn with_playlist<T>(
     shared: &Shared,
     s: &Session,
@@ -564,17 +673,56 @@ fn with_playlist<T>(
         None => *p = Some(build(s, settings)?),
         Some(old) if refresh && !old.rebuilding && old.stale() => {
             old.rebuilding = true;
+            let since = (old.generation, old.changes);
             let (slot, s, settings) = (slot.clone(), s.clone(), settings.clone());
             std::thread::spawn(move || {
-                let fresh = build(&s, &settings);
-                // A failed scan (the source is gone) drops the playlist, so
-                // the next request builds it again and reports why.
-                *lock_slot(&slot) = fresh.ok();
+                // Fingerprinted here, outside the lock, like the scan.
+                let fresh = build(&s, &settings).map(|p| {
+                    let listing = p.listing();
+                    (p, listing)
+                });
+                adopt(&mut lock_slot(&slot), fresh, since);
             });
         }
         Some(_) => {}
     }
     f(p.as_mut().expect("built above"))
+}
+
+/// Put a rescan's playlist (and its `listing`) in the slot, in place of the
+/// one it was started from (`since`: that one's generation and changes),
+/// unless that would lose something:
+/// - Deletes or undos landed during the scan, which may have read their
+///   folders before them: the old playlist stays.  It is still stale, so
+///   the next open scans again.
+/// - The scan found the same files in the same order: the old playlist
+///   stays, so clients keep their version and their videos play on.
+/// - Another build took its place (a request panicked): that one is as new.
+///
+/// A failed scan (the source is gone) drops the playlist, so the next
+/// request builds it again and reports why.
+fn adopt(slot: &mut Option<Playlist>, fresh: Result<(Playlist, u64), ApiError>, since: (u64, u32)) {
+    let Some(old) = slot.as_mut() else {
+        *slot = fresh.ok().map(|(p, _)| p);
+        return;
+    };
+    if old.generation != since.0 {
+        return;
+    }
+    old.rebuilding = false;
+    if old.changes != since.1 {
+        return;
+    }
+    match fresh {
+        // The old listing is read under the lock, but only when the counts
+        // agree: about a microsecond a file.
+        Ok((new, listing)) if new.total() == old.total() && listing == old.listing() => {
+            old.built = new.built;
+            old.stamp = new.stamp;
+            old.rescan = false;
+        }
+        fresh => *slot = fresh.ok().map(|(p, _)| p),
+    }
 }
 
 /// A playlist's slot, locked.  A request that panicked while holding it may
@@ -591,14 +739,6 @@ fn lock_slot(slot: &Slot) -> MutexGuard<'_, Option<Playlist>> {
 /// Lock a mutex whose data a panic cannot leave half changed.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Slide `i` of the session the request names.
-fn slide(shared: &Shared, args: &Args, version: Option<&str>) -> Result<(Session, Settings, Slide), ApiError> {
-    let (s, settings) = session(shared, args)?;
-    let i = args.index()?;
-    let slide = with_playlist(shared, &s, &settings, false, |p| p.at(i, version))?;
-    Ok((s, settings, slide))
 }
 
 // --- API -----------------------------------------------------------------------
@@ -657,7 +797,9 @@ fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
 }
 
 fn item(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
-    let (s, settings, sl) = slide(shared, args, args.str("v"))?;
+    let (s, settings) = session(shared, args)?;
+    let i = args.index()?;
+    let sl = with_playlist(shared, &s, &settings, false, |p| p.at(i, args.str("v")))?;
     // An animation holds its slide for one full loop (the client shows the
     // slide for whichever is longer, this or the slide time).  Read once,
     // outside the playlist's lock: a GIF is read to its end.
@@ -671,12 +813,15 @@ fn item(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     Ok(json_reply(
         200,
         &json!({
-            "i": args.index()?,
+            "i": i,
             "name": sl.path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
             "path": sl.path.to_string_lossy(),
             "exists": sl.path.is_file(),
             "hold_ms": hold,
             "kind": if sl.format.is_video() { "video" } else { "image" },
+            // Where `media` finds its picture or video.
+            "g": format!("{:x}", sl.generation),
+            "f": sl.id,
         }),
     ))
 }
@@ -702,16 +847,19 @@ fn native_type(path: &Path, format: Format) -> Option<&'static str> {
     })
 }
 
+/// A slide's picture or video, by build and file id (see `Playlist::file`).
 fn media(shared: &Shared, req: &Request, args: &Args) -> Result<Reply, ApiError> {
-    let (_, _, Slide { path, format, .. }) = slide(shared, args, args.str("v"))?;
+    let (s, settings) = session(shared, args)?;
+    let (generation, id) = args.file()?;
+    let (path, format) = with_playlist(shared, &s, &settings, false, |p| p.file(generation, id))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let file = File::open(&path).map_err(|_| api(404, format!("file not found: {name}")))?;
     let meta = file.metadata().map_err(|e| api(500, e.to_string()))?;
     let len = meta.len();
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     let etag = format!("\"{mtime:x}-{len:x}\"");
-    // No max-age: after a delete a position names another file, so the
-    // browser must revalidate (cheaply, with the ETag) every time.
+    // No max-age: the file may be edited on the PC under the same name, so
+    // the browser revalidates (cheaply, with the ETag) every time.
     let cache = [
         header("Cache-Control", "private, no-cache"),
         header("ETag", &etag),
@@ -817,41 +965,41 @@ impl Drop for Turn {
 }
 
 fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
+    let (s, settings) = session(shared, args)?;
+    let i = args.index()?;
     // The version is required: a missing one never matches, so a delete
     // cannot land on whatever file the position names by now.
-    let (s, settings, sl) = slide(shared, args, Some(args.str("v").unwrap_or("")))?;
+    let sl = with_playlist(shared, &s, &settings, false, |p| p.take(i, args.str("v").unwrap_or("")))?;
     // Trashed outside the playlist's lock: the Recycle Bin can be slow.
-    trash::delete(&sl.path).map_err(|e| api(500, format!("could not delete {}: {e}", sl.path.display())))?;
+    let trashed = trash::delete(&sl.path);
+    let finished = with_playlist(shared, &s, &settings, false, |p| Ok((p.finish_delete(&sl, trashed.is_ok()), p.total(), p.version())));
+    trashed.map_err(|e| api(500, format!("could not delete {}: {e}", sl.path.display())))?;
     log::info!("moved to the trash: {}", sl.path.display());
+    // Remembered even if the playlist is gone by now: the file is in the
+    // trash all the same.
+    let (generation, id) = finished.as_ref().map_or((sl.generation, sl.id), |f| f.0);
     let undo = {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let undo = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut deleted = lock(&shared.deleted);
-        deleted.push_back(Deleted { undo, key: playlist_key(&s), id: sl.id, path: sl.path.clone(), generation: sl.generation });
+        deleted.push_back(Deleted { undo, key: playlist_key(&s), id, path: sl.path.clone(), generation });
         if deleted.len() > UNDO_DEPTH {
             deleted.pop_front();
         }
         undo
     };
-    let i = args.index()?;
-    with_playlist(shared, &s, &settings, false, |p| {
-        // A playlist rebuilt meanwhile no longer lists the file.
-        if p.generation == sl.generation && p.coll.remove(sl.id) {
-            p.changes += 1;
-        }
-        let total = p.total();
-        Ok(json_reply(
-            200,
-            &json!({
-                "ok": true,
-                "total": total,
-                "index": if i < total { i } else { 0 },
-                "version": p.version(),
-                "path": sl.path.to_string_lossy(),
-                "undo": undo,
-            }),
-        ))
-    })
+    let (_, total, version) = finished?;
+    Ok(json_reply(
+        200,
+        &json!({
+            "ok": true,
+            "total": total,
+            "index": if i < total { i } else { 0 },
+            "version": version,
+            "path": sl.path.to_string_lossy(),
+            "undo": undo,
+        }),
+    ))
 }
 
 /// Bring back a file this server deleted, as the window's Ctrl+Z does.
@@ -870,14 +1018,8 @@ fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     ops::restore(&d.path).map_err(|e| api(500, format!("could not restore {}: {e}", d.path.display())))?;
     log::info!("restored from the trash: {}", d.path.display());
     with_playlist(shared, &s, &settings, false, |p| {
-        // Ids name files only within one build: a playlist rebuilt
-        // meanwhile finds the file at its next rescan.
-        let index = (p.generation == d.generation).then(|| {
-            p.coll.restore(d.id);
-            p.changes += 1;
-            p.coll.rank(d.id, p.mask)
-        });
-        Ok(json_reply(200, &json!({ "ok": true, "total": p.total(), "index": index.flatten(), "version": p.version() })))
+        let index = p.finish_undo(&d);
+        Ok(json_reply(200, &json!({ "ok": true, "total": p.total(), "index": index, "version": p.version() })))
     })
 }
 
@@ -1045,5 +1187,119 @@ mod tests {
         let q = Args::from_query("id=a%20b+c&i=7");
         assert_eq!(q.str("id"), Some("a b c"));
         assert_eq!(q.index().ok(), Some(7));
+        assert_eq!(Args::from_query("g=1f&f=3").file().ok(), Some((0x1f, 3)));
+        assert!(Args::from_query("g=zz&f=3").file().is_err());
+        assert!(Args::from_query("g=1f").file().is_err());
+    }
+
+    /// A playlist of `paths`, as build `generation`.
+    fn listed(paths: &[&str], generation: u64) -> Playlist {
+        use crate::collection::Msg;
+        let mut coll = Collection::for_list(Sort::Native, 0);
+        coll.apply(Msg::Paths { first_seq: 0, paths: paths.iter().map(|p| (p.to_string(), 0)).collect() });
+        coll.apply(Msg::Done);
+        Playlist {
+            source: PathBuf::from("/nowhere/list.txt"),
+            kind: SourceKind::List,
+            mask: ALL_CATEGORIES,
+            coll,
+            start: None,
+            stamp: None,
+            built: Instant::now(),
+            generation,
+            changes: 0,
+            holds: HashMap::new(),
+            rebuilding: false,
+            rescan: false,
+        }
+    }
+
+    fn names(p: &Playlist) -> Vec<&str> {
+        (0..p.total()).map(|k| p.coll.name(p.coll.at_rank(k, p.mask).unwrap())).collect()
+    }
+
+    fn deleted(sl: &Slide, (generation, id): (u64, u32)) -> Deleted {
+        Deleted { undo: 1, key: (String::new(), SourceKind::List, Sort::Native, 0, false, 0), id, path: sl.path.clone(), generation }
+    }
+
+    #[test]
+    fn files_outlive_deletes_but_not_builds() {
+        let mut p = listed(&["/m/a.jpg", "/m/b.mp4", "/m/c.jpg"], 7);
+        let video = p.at(1, None).ok().unwrap();
+        let first = p.take(0, &p.version()).ok().unwrap();
+        p.finish_delete(&first, true);
+        // The video moved from position 1 to 0, but its address still holds.
+        assert_eq!(p.file(7, video.id).ok().map(|(path, _)| path), Some(PathBuf::from("/m/b.mp4")));
+        assert_eq!(p.file(7, first.id).err().map(|e| e.0), Some(404));
+        assert_eq!(p.file(7, 999).err().map(|e| e.0), Some(404));
+        assert_eq!(p.file(8, video.id).err().map(|e| e.0), Some(409));
+    }
+
+    #[test]
+    fn a_delete_takes_its_slide_at_once() {
+        let mut p = listed(&["/m/a.jpg", "/m/b.jpg"], 7);
+        let v = p.version();
+        let sl = p.take(0, &v).ok().unwrap();
+        // A second tap, or another phone, with the same version: refused,
+        // rather than trashing what now sits at that position.
+        assert_eq!(p.take(0, &v).err().map(|e| e.0), Some(409));
+        assert_eq!(names(&p), ["b.jpg"]);
+        // The trash refused it: it is back, under a new version.
+        p.finish_delete(&sl, false);
+        assert_eq!(names(&p), ["a.jpg", "b.jpg"]);
+        assert_ne!(p.version(), v);
+    }
+
+    #[test]
+    fn deletes_and_undos_follow_a_rescan() {
+        let mut old = listed(&["/m/a.jpg", "/m/b.jpg", "/m/c.jpg"], 1);
+        let sl = old.take(1, &old.version()).ok().unwrap();
+        // A rescan that read the folder before the file left was swapped in
+        // while it went to the trash: the file is found there by path.
+        let mut fresh = listed(&["/m/a.jpg", "/m/b.jpg", "/m/c.jpg"], 2);
+        let left = fresh.finish_delete(&sl, true);
+        assert_eq!(names(&fresh), ["a.jpg", "c.jpg"]);
+        assert_eq!(left.0, 2);
+        // Undo puts it back into the build it left.
+        assert_eq!(fresh.finish_undo(&deleted(&sl, left)), Some(1));
+        assert_eq!(names(&fresh), ["a.jpg", "b.jpg", "c.jpg"]);
+        // A build whose scan missed it while it was in the trash: the next
+        // open scans again.
+        let mut later = listed(&["/m/a.jpg", "/m/c.jpg"], 3);
+        assert!(!later.stale());
+        assert_eq!(later.finish_undo(&deleted(&sl, left)), None);
+        assert!(later.stale());
+    }
+
+    #[test]
+    fn rescans_keep_what_they_would_lose() {
+        let rescan = |old: Playlist, files: &[&str], since: (u64, u32)| {
+            let fresh = listed(files, 2);
+            let listing = fresh.listing();
+            let mut slot = Some(old);
+            adopt(&mut slot, Ok((fresh, listing)), since);
+            slot.map(|p| (p.generation, p.rebuilding))
+        };
+        let old = || {
+            let mut p = listed(&["/m/a.jpg", "/m/b.jpg"], 1);
+            p.rebuilding = true;
+            p
+        };
+        // Nothing new: the old build stays, so clients keep their URLs.
+        assert_eq!(rescan(old(), &["/m/a.jpg", "/m/b.jpg"], (1, 0)), Some((1, false)));
+        // Something new, or the same files in another order: swapped in.
+        assert_eq!(rescan(old(), &["/m/a.jpg", "/m/b.jpg", "/m/c.jpg"], (1, 0)), Some((2, false)));
+        assert_eq!(rescan(old(), &["/m/b.jpg", "/m/a.jpg"], (1, 0)), Some((2, false)));
+        // A delete landed during the scan: kept, to be scanned again.
+        let mut changed = old();
+        let sl = changed.take(0, &changed.version()).ok().unwrap();
+        changed.finish_delete(&sl, true);
+        assert_eq!(rescan(changed, &["/m/a.jpg", "/m/b.jpg"], (1, 0)), Some((1, false)));
+        // Built again meanwhile: that build is as new.
+        assert_eq!(rescan(listed(&["/m/a.jpg"], 9), &["/m/a.jpg", "/m/b.jpg"], (1, 0)), Some((9, false)));
+        // The source is gone: dropped, so the next request says why.
+        let mut slot = Some(old());
+        adopt(&mut slot, Err(api(404, "gone")), (1, 0));
+        assert!(slot.is_none());
     }
 }
