@@ -152,18 +152,26 @@ the network) or a decoder that panics holds up only its own request. It
 builds each session's playlist with the same collection code as the window,
 so positions mean the same file in both.
 
-- **Addressing.** Media is addressed as session + position, never by path,
-  so a URL cannot name an arbitrary file.
+- **Addressing.** Slides are addressed as session + position, and their
+  pictures and videos as session + build + file id, never by path, so a URL
+  cannot name an arbitrary file.
 - **Version check.** Each playlist has a `version` that changes whenever the
   position-to-file mapping changes, for example after a delete. A delete that
   carries a stale version gets 409, rather than trashing whatever now sits
-  at that position. The page then reloads the playlist, naming the file it
-  shows, and stays on that file.
+  at that position; the slide leaves the playlist before its file goes to
+  the trash, so a second delete of it gets 409 too. The page then reloads
+  the playlist, naming the file it shows, and stays on that file. A file id
+  holds until the playlist is built again, so a delete or undo elsewhere
+  does not cut off a video that is playing.
 - **Undo.** The server remembers its 20 latest deletes. Undo names one of
-  them, so a client cannot restore anything else from the trash.
+  them, so a client cannot restore anything else from the trash. The page
+  keeps them too, and after an undo offers the one before.
 - **Rescans.** A folder opened again after five minutes, or a list file
   that changed, is read again in the background; the old playlist serves
-  until the new one is swapped in.
+  until the new one is swapped in. A rescan that finds the same files in
+  the same order keeps the old playlist, so clients keep their version. One
+  during which a delete or undo landed is dropped, as its scan may have
+  read the folder before them; the next open scans again.
 - **Access.** Every API call needs the token, given as `?k=`, the
   `X-Auth-Token` header or the cookie the page sets. Tokens are compared in
   constant time. Changes (POST) must carry a JSON body and must not come
@@ -204,8 +212,9 @@ common change has one place to start:
   never stalls.
 - **A new setting.** Add a field to `store::Settings` with a default. Old
   files keep loading, because `#[serde(default)]` fills in missing fields.
-- **A new API call for the web view.** Add a route in `serve::route`. Media
-  must be resolved through `Playlist::at`, never from a client-supplied path.
+- **A new API call for the web view.** Add a route in `serve::route`. Files
+  must be resolved through `Playlist::at` or `Playlist::file`, never from a
+  client-supplied path.
 
 ## Tests
 
@@ -227,7 +236,8 @@ common change has one place to start:
   following a shortcut (`app/source.rs`);
 - where the window opens (`app/place.rs`) and which character a key
   stands for in shortcuts;
-- the server's range parsing, tokens and ids.
+- the server's range parsing, tokens and ids, deletes and undos across
+  rescans, and which rescans are swapped in.
 
 The window and the web page are checked by driving the real program. See
 BENCHMARKS.md for the scripted runs, which double as end-to-end tests.

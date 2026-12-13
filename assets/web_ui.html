@@ -46,6 +46,8 @@
     border: 0;
     padding: 0;
     cursor: pointer;
+    /* Two quick taps are two taps, never a zoom. */
+    touch-action: manipulation;
   }
   svg { display: block; }
   [hidden] { display: none !important; }
@@ -266,6 +268,7 @@
   .dur .ctl { width: 30px; margin: 0 -5px; color: #969696; }
   #durText { width: 50px; text-align: center; color: var(--icon); font-size: 16px; }
   .trash { color: #c87878; }
+  .trash:disabled { opacity: 0.4; cursor: default; }
   .trash:active { color: #ff3c3c; }
   .trash:active svg { background: #5a1919; border-radius: 4px; box-shadow: 0 0 0 3px #5a1919; }
 
@@ -415,31 +418,52 @@
   };
 
   // Filled in by the server: the limits shared with the desktop app
-  // (default_duration, max_duration, loader_delay_ms), whether a delete can
-  // be undone on the PC (can_undo) and what its trash is called (trash).
+  // (default_duration, max_duration, loader_delay_ms), its slide-time steps
+  // (duration_stops), whether a delete can be undone on the PC (can_undo),
+  // how many it keeps (undo_depth) and what its trash is called (trash).
   const CONFIG = JSON.parse($('config').textContent);
   const touchOnly = matchMedia('(hover: none)').matches;
 
   // ---------- helpers ----------
 
+  // A tap this soon after what is under the finger changed is most likely
+  // the second tap of a double tap, aimed at what was there before: the
+  // buttons that delete and restore ignore it.
+  const TAP_GUARD_MS = 600;
+
   // A message at the bottom: an error unless `info`, gone after 8 s unless
   // `sticky`, with an optional button: `action` = {label, run}.
   let bannerTimer = 0;
   let bannerOffline = false;     // the banner says the PC cannot be reached
+  let bannerAt = 0;              // when it last changed
+  let bannerRun = null;          // what its button does
   function showBanner(message, { sticky = false, info = false, action = null } = {}) {
     els.bannerText.textContent = message;
     els.bannerAction.hidden = !action;
-    if (action) {
-      els.bannerAction.textContent = action.label;
-      els.bannerAction.onclick = action.run;
-    }
+    if (action) els.bannerAction.textContent = action.label;
+    bannerRun = action && action.run;
     els.banner.classList.toggle('info', info);
     els.banner.hidden = false;
     bannerOffline = false;
+    bannerAt = performance.now();
     clearTimeout(bannerTimer);
     if (!sticky) bannerTimer = setTimeout(() => { els.banner.hidden = true; }, 8000);
   }
   els.banner.addEventListener('click', () => { els.banner.hidden = true; });
+  els.bannerAction.addEventListener('click', (e) => {
+    // An Undo that replaced the one just tapped stays for a deliberate tap.
+    if (performance.now() - bannerAt < TAP_GUARD_MS) e.stopPropagation();
+    else if (bannerRun) bannerRun();
+  });
+
+  // Something worked: an error left by an earlier failure (to open, restart
+  // or remove a slideshow) goes.  A message about a delete stays, for its
+  // Undo.
+  function clearError() {
+    if (els.banner.hidden || els.banner.classList.contains('info')) return;
+    clearTimeout(bannerTimer);
+    els.banner.hidden = true;
+  }
 
   // Said once, and taken back by the next request that gets through.
   function unreachable() {
@@ -603,6 +627,7 @@
     } catch (e) {
       keepAwake(false);
       showBanner('Could not restart: ' + e.message, { sticky: true });
+      if (e.status === 410) loadRecents();     // removed elsewhere: so is its row
     }
   }
 
@@ -630,7 +655,8 @@
     blocked: false,     // the browser refused to start its video: a tap starts it
     pressing: false,    // a header button is held: freeze, like the desktop
     durationDirty: false,   // changed here, so saves carry it (see flushSession)
-    items: new Map(),   // index -> {name, path, hold_ms, kind}
+    items: new Map(),   // index -> {name, path, hold_ms, kind, g, f}
+    shownAt: 0,         // when the slide at index appeared
   };
   const preloaded = new Set();
   let viewerOpen = false;
@@ -638,14 +664,17 @@
 
   const wrap = (i) => ((i % state.total) + state.total) % state.total;
 
-  function mediaPath(i) {
-    // The version keeps URLs unique per index mapping: without it a delete
-    // would leave the browser cache serving the old slide for shifted indices.
+  // A slide's picture or video, by the playlist build and file id its item
+  // names rather than by position: deletes and undos elsewhere renumber
+  // positions, and a video playing here must keep its address for the byte
+  // ranges still to come.  The address is unique per file and build, so the
+  // browser cache never serves another file under it.
+  function mediaPath(item) {
     return '/api/image?id=' + encodeURIComponent(state.id) +
            '&sort=' + encodeURIComponent(state.sort) +
-           '&v=' + encodeURIComponent(state.version) + '&i=' + i;
+           '&g=' + encodeURIComponent(item.g) + '&f=' + item.f;
   }
-  const imageUrl = (i) => withK(mediaPath(i));
+  const imageUrl = (item) => withK(mediaPath(item));
 
   function playlistUrl(id, sort) {
     return '/api/playlist?id=' + encodeURIComponent(id) + '&sort=' + encodeURIComponent(sort);
@@ -658,7 +687,7 @@
 
   // Slide i's picture, downloading (or already downloaded: the browser
   // keeps it).  A preload still under way is shared.
-  function loadImage(i) {
+  function loadImage(i, item) {
     let im = loading.get(i);
     if (!im) {
       const fresh = im = new Image();
@@ -666,19 +695,21 @@
       im.addEventListener('load', done);
       im.addEventListener('error', done);
       loading.set(i, im);
-      im.src = imageUrl(i);
+      im.src = imageUrl(item);
     }
     return im;
   }
 
+  // Stop the downloads of slides not in `keep`, and forget that they were
+  // preloaded, so each is preloaded again once it is a neighbour.
   function cancelLoads(keep) {
     for (const [n, im] of loading) {
       if (keep.includes(n)) continue;
       loading.delete(n);
-      preloaded.delete(n);
       im.onload = im.onerror = null;
       im.removeAttribute('src');     // stops the download
     }
+    for (const n of preloaded) if (!keep.includes(n)) preloaded.delete(n);
   }
 
   // Neighbours' details, and their pictures (videos stream when shown).
@@ -688,8 +719,14 @@
     preloaded.add(n);
     const version = state.version;
     fetchItem(n).then((item) => {
-      // Moving on, or a new mapping, may have dropped it meanwhile.
-      if (item.kind !== 'video' && preloaded.has(n) && state.version === version) loadImage(n);
+      if (item.kind === 'video' || !preloaded.has(n) || state.version !== version) return;
+      // Taps may have moved on while the details were on their way: a
+      // slide no longer next to the one on screen would share the link
+      // with it, and so would any while it is still loading.  The slide on
+      // screen preloads its neighbours again once it is up.
+      const near = n === wrap(state.index + 1) || n === wrap(state.index - 1);
+      if (near && state.ready) loadImage(n, item);
+      else preloaded.delete(n);
     }, () => {});
   }
 
@@ -764,6 +801,7 @@
         showBanner('This slideshow list is empty.');
         return;
       }
+      clearError();
       state.id = data.id;
       state.sort = data.sort;
       state.durationMs = Math.round((data.duration || CONFIG.default_duration) * 1000);
@@ -781,6 +819,7 @@
     } catch (e) {
       keepAwake(false);
       showBanner('Could not open slideshow: ' + e.message, { sticky: true });
+      if (e.status === 410) loadRecents();     // removed elsewhere: so is its row
     } finally {
       opening = false;
       opened();
@@ -848,6 +887,7 @@
       if (!video && !state.paused) keepAwake(true);     // a video before it may have kept the screen on
       renderMute();
       state.ready = true;
+      state.shownAt = performance.now();
       state.elapsed = 0;
       state.played = !video;     // a video has yet to play through once
       // The neighbours load once this slide is up: on a slow link they
@@ -870,23 +910,23 @@
     };
     // The server's reason for a picture or video that did not load, or the
     // browser's lack of support for one it sent.
-    const explain = (video) => mediaFailure(i, video).then((why) => settle(false, false, why), failed);
+    const explain = (item, video) => mediaFailure(item, video).then((why) => settle(false, false, why), failed);
     fetchItem(i).then((item) => {
       if (seq !== loadSeq) return;
-      if (item.kind === 'video') return loadVideo(imageUrl(i), settle, () => explain(true));
-      const im = loadImage(i);
+      if (item.kind === 'video') return loadVideo(imageUrl(item), settle, () => explain(item, true));
+      const im = loadImage(i, item);
       im.onload = () => { if (settle(true, false)) els.slideImg.src = im.src; };
-      im.onerror = () => explain(false);
+      im.onerror = () => explain(item, false);
     }, failed);
   }
 
-  // Why slide i's media did not load.  One byte is enough to learn whether
+  // Why an item's media did not load.  One byte is enough to learn whether
   // the server sent the file (its error answers are JSON); rejects when the
   // PC cannot be reached.  No time limit: a picture that failed to convert
   // is converted again, which can be slow.
-  async function mediaFailure(i, video) {
+  async function mediaFailure(item, video) {
     try {
-      await getJSON(mediaPath(i), { headers: { Range: 'bytes=0-0' }, timeout: 0 });
+      await getJSON(mediaPath(item), { headers: { Range: 'bytes=0-0' }, timeout: 0 });
     } catch (e) {
       if (e.offline || e.status === 409 || e.status === 410) throw e;
       return e.message;
@@ -941,10 +981,13 @@
   // The page's own pauses are told apart: its pause button sets
   // state.paused first, a video that ends is ended, one being replaced or
   // removed is not ready or hidden, and one paused while the page is in the
-  // background plays again when it returns (see visibilitychange).
+  // background plays again when it returns (see visibilitychange).  A video
+  // that failed (its download was cut off) is paused by the browser; the
+  // slide is loaded again or explained instead (see loadMedia), and the
+  // show goes on.
   els.slideVid.addEventListener('pause', () => {
     const v = els.slideVid;
-    if (!viewerOpen || v.hidden || v.ended || !state.ready || document.hidden || state.paused) return;
+    if (!viewerOpen || v.hidden || v.ended || v.error || !state.ready || document.hidden || state.paused) return;
     setPaused(true);
   });
   els.slideVid.addEventListener('play', () => {
@@ -1095,20 +1138,27 @@
     else playVideo();
   }
 
+  // Tenths only where there are any, as on the desktop: "3600s" fits.
   function renderDuration() {
-    els.durText.textContent = (state.durationMs / 1000).toFixed(1) + 's';
+    els.durText.textContent = +(state.durationMs / 1000).toFixed(1) + 's';
   }
 
-  // Same steps as the desktop (store::step_duration): whole seconds,
-  // stopping at 1s, without raising a shorter duration set on the PC.
-  function stepDuration(steps) {
-    const s = state.durationMs / 1000;
-    const floor = Math.min(s, 1);
-    state.durationMs = Math.round(Math.max(floor, Math.min(CONFIG.max_duration, s + steps)) * 1000);
+  // One step up (1) or down (-1) the desktop's ladder of slide times
+  // (store::step_duration), without raising a shorter one set on the PC.
+  function stepDuration(dir) {
+    const d = state.durationMs / 1000, stops = CONFIG.duration_stops;
+    const next = dir > 0 ? stops.find((s) => s > d + 1e-9) : [...stops].reverse().find((s) => s < d - 1e-9);
+    if (next === undefined) return;
+    state.durationMs = Math.round(Math.min(CONFIG.max_duration, next) * 1000);
     state.durationDirty = true;
     renderDuration();
     scheduleSessionSave();
   }
+
+  // The deletes that can still be undone, newest last, as the desktop's
+  // Ctrl+Z goes back through them.  The server keeps as many.
+  const undos = [];
+  const undoAction = (d) => (d ? { label: 'Undo', run: () => undoDelete(d) } : null);
 
   async function deleteSlide(i) {
     const id = state.id, sort = state.sort;
@@ -1117,14 +1167,17 @@
     // A slow Recycle Bin can outlast the viewer: an answer for a list that
     // is no longer open must not be applied to whatever is open now.
     const stillOpen = () => viewerOpen && state.id === id && state.sort === sort;
+    // One at a time: the second tap of a double tap must not delete again.
+    els.trashBtn.disabled = true;
     els.busy.hidden = false;
     try {
       const data = await post('/api/delete', { id, sort, i, v: state.version }, { timeout: 0 });
       // The desktop's toast, with its Ctrl+Z as a button.
-      const deleted = { id, sort, name, undo: data.undo };
+      const deleted = CONFIG.can_undo ? { id, sort, name, undo: data.undo } : null;
+      if (deleted && undos.push(deleted) > CONFIG.undo_depth) undos.shift();
       showBanner('Moved ' + name + ' to the ' + CONFIG.trash + (data.total ? '' : '. That was the last one.'), {
         info: true,
-        action: CONFIG.can_undo ? { label: 'Undo', run: () => undoDelete(deleted) } : null,
+        action: undoAction(deleted),
       });
       if (!stillOpen()) return;
       // The new version also makes the next session save go out even though
@@ -1139,14 +1192,23 @@
         showBanner('Delete failed: ' + e.message, { sticky: true });
       }
     } finally {
+      els.trashBtn.disabled = false;
       els.busy.hidden = true;
     }
   }
 
+  // Restore a delete; the message then offers the one before it, if any.
   async function undoDelete(d) {
+    const at = undos.indexOf(d);
+    if (at < 0) return;     // already restored
+    undos.splice(at, 1);
     try {
       const data = await post('/api/undo-delete', { id: d.id, sort: d.sort, undo: d.undo }, { timeout: 0 });
-      showBanner('Restored ' + d.name, { info: true });
+      const before = undos[undos.length - 1];
+      showBanner('Restored ' + d.name + (before ? '. Undo again to restore ' + before.name + '.' : ''), {
+        info: true,
+        action: undoAction(before),
+      });
       if (!viewerOpen) {
         loadRecents();
       } else if (state.id === d.id && state.sort === d.sort) {
@@ -1156,7 +1218,12 @@
         else applyPlaylist(data.total, data.version, data.index, true);
       }
     } catch (e) {
-      showBanner('Could not restore ' + d.name + ': ' + e.message, { sticky: true });
+      // Not reached: it is still in the trash, and can be tried again.
+      if (e.offline) undos.splice(at, 0, d);
+      showBanner('Could not restore ' + d.name + ': ' + e.message, {
+        sticky: true,
+        action: e.offline ? { label: 'Retry', run: () => undoDelete(d) } : null,
+      });
     }
   }
 
@@ -1178,8 +1245,10 @@
   // Both act on the slide on screen.  While the next one is still loading
   // the previous image is showing but state.index is already the new one,
   // so they wait until it lands (the timer is frozen while they are held).
+  // The trash also waits a moment after it lands: a double tap's second tap
+  // was meant for the slide before (see TAP_GUARD_MS).
   els.trashBtn.addEventListener('click', () => {
-    if (!state.ready) return;
+    if (!state.ready || performance.now() - state.shownAt < TAP_GUARD_MS) return;
     // Where the trash cannot give files back (macOS), there is no Undo, so
     // the button asks first.
     const shown = state.items.get(state.index);
@@ -1187,7 +1256,8 @@
     deleteSlide(state.index);
   });
   els.mediaBtn.addEventListener('click', () => {
-    if (state.ready) window.open(imageUrl(state.index), '_blank', 'noopener');
+    const item = state.items.get(state.index);
+    if (state.ready && item) window.open(imageUrl(item), '_blank', 'noopener');
   });
 
   // -- the image area: the desktop's mouse mapping, plus touch --
@@ -1243,7 +1313,8 @@
     else show(state.index + (delta > 0 ? 1 : -1));
   }, { passive: false });
 
-  // Keys: arrows, space and M.  Esc does nothing, as on the desktop.
+  // Keys: arrows, space and M, and Esc goes back to the list, as on the
+  // desktop.
   window.addEventListener('keydown', (e) => {
     if (!viewerOpen) return;
     if (!state.paused) keepAwake(true);     // if refused so far, a key allows it
@@ -1251,6 +1322,7 @@
     else if (e.key === 'ArrowLeft') { e.preventDefault(); show(state.index - 1); }
     else if (e.key === ' ' || e.key === 'Spacebar') { e.preventDefault(); togglePause(); }
     else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); toggleMute(); }
+    else if (e.key === 'Escape') { e.preventDefault(); history.back(); }     // as the back button does
   });
 
   // -- session sync --

@@ -136,13 +136,15 @@ it; closing that window stops the server. Open the link on your phone's
 network, then pick a slideshow:
 
 - Tap the left or right third of the screen, or swipe, to go back or
-  forward; tap the middle to pause.
+  forward; tap the middle to pause. On a computer, the arrow keys, Space
+  and Esc work as in the app.
+- The `-` and `+` buttons change the slide time in the app's steps.
 - The speaker button (or `M`) turns video sound on or off. Browsers start
   videos with sound only after a tap, so a video may start muted until you
   tap the speaker.
 - The trash button moves the slide's file to the Recycle Bin or Trash; the
-  message that follows has an Undo button (except on macOS, where it asks
-  first instead).
+  message that follows has an Undo button, and after an undo, one for the
+  delete before (except on macOS, where it asks first instead).
 - The screen stays on while a slideshow plays. Over the LAN link the page
   does it by playing a tiny silent video, which may pause music playing in
   another app.

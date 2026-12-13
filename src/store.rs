@@ -31,7 +31,7 @@ pub fn clamp_duration(seconds: f64) -> f64 {
 
 /// The durations the step controls move between: fine steps for short
 /// slides, coarse ones for long.
-const DURATION_STOPS: [f64; 27] = [
+pub const DURATION_STOPS: [f64; 27] = [
     0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 300.0,
     600.0, 900.0, 1800.0, 3600.0,
 ];
