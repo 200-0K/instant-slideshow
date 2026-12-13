@@ -25,6 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -42,7 +43,8 @@ use crate::app::ops;
 use crate::collection::{Collection, Sort};
 use crate::media::anim;
 use crate::media::format::Format;
-use crate::media::still;
+use crate::media::still::{self, Go};
+use crate::media::turn::BigTurn;
 use crate::store::{self, Session, Settings, SourceKind, Store};
 
 pub const DEFAULT_PORT: u16 = 8765;
@@ -945,11 +947,25 @@ fn byte_range(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
 /// Decode a picture browsers cannot show and encode it as JPEG (or PNG when
 /// it has transparency).
 fn convert(path: &Path, format: Format) -> Result<(Vec<u8>, &'static str), String> {
-    let _turn = Turn::take();
+    let mut slot = Some(Turn::take());
+    // A decode too big to run beside another waits for its turn without a
+    // slot, so smaller pictures convert meanwhile, and then decodes in one.
+    // The turn always comes first: a decode that holds a slot never waits
+    // for the turn, so neither can wait for the other for ever.
+    let go = &mut |big: bool| {
+        if !big {
+            return Go::Now(None);
+        }
+        drop(slot.take());
+        let turn = BigTurn::take();
+        slot.get_or_insert_with(Turn::take);
+        Go::Now(Some(turn))
+    };
     // A decoder bug must cost one picture, as in the window.
-    let px = std::panic::catch_unwind(|| still::decode(path, format, Some(CONVERT_BOUND)))
+    let px = std::panic::catch_unwind(AssertUnwindSafe(|| still::decode_when(path, format, Some(CONVERT_BOUND), go)))
         .map_err(|_| "the decoder crashed on this file".to_owned())?
         .map_err(|e| e.0)?
+        .expect("a conversion that waits for its turn goes on")
         .pixels;
     let color = match px.channels {
         1 => image::ExtendedColorType::L8,
@@ -1183,6 +1199,32 @@ mod tests {
             t.join().unwrap();
         }
         assert!(MOST.load(Ordering::SeqCst) <= CONVERSIONS);
+    }
+
+    #[test]
+    fn a_big_conversion_waits_for_its_turn_without_a_slot() {
+        let _serial = crate::media::turn::Serial::new();
+        let dir = tempfile::tempdir().unwrap();
+        // The window decodes a big photo.
+        let held = BigTurn::take();
+        // As many big conversions as there are slots wait for the turn.
+        let big: Vec<_> = (0..CONVERSIONS)
+            .map(|i| {
+                let path = crate::media::still::tests::big_header(dir.path(), &format!("{i}.jxl"));
+                std::thread::spawn(move || convert(&path, Format::Jxl).is_err())
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        // A small picture converts meanwhile.
+        let small = dir.path().join("small.tiff");
+        image::RgbImage::new(8, 8).save(&small).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(convert(&small, Format::Tiff).map(|(_, ctype)| ctype)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok("image/jpeg")));
+        drop(held);
+        for b in big {
+            assert!(b.join().unwrap(), "their files are cut short");
+        }
     }
 
     #[test]

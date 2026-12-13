@@ -211,7 +211,9 @@ so positions mean the same file in both.
   with ETag/304 and byte ranges for video seeking. A range is answered with
   at most 8 MB; the browser asks for the rest as it plays. Other formats are
   decoded and re-encoded as JPEG, or as PNG when they have alpha, two at a
-  time, as one decode may take up to a gigabyte.
+  time, as one decode may take up to a gigabyte. A big JPEG XL waits for
+  its turn without being one of the two, so smaller pictures convert
+  meanwhile.
 
 The page is `assets/web_ui.html`, one self-contained file compiled into the
 binary with `include_str!`; the font comes from `fonts/` the same way, and
@@ -284,8 +286,8 @@ common change has one place to start:
 - restoring from a trash on another filesystem or mount, with the file's
   own time, and a failed restore leaving nothing behind (`app/ops.rs`);
 - the server's range parsing, tokens and ids, deletes and undos across
-  rescans, failed undos kept for another try, and which rescans are
-  swapped in.
+  rescans, failed undos kept for another try, which rescans are swapped
+  in, and a big conversion waiting for its turn without a place.
 
 The window and the web page are checked by driving the real program. See
 BENCHMARKS.md for the scripted runs, which double as end-to-end tests.
