@@ -1,0 +1,15 @@
+==========================================================================
+SRT (libsrt), in libmpv-2.dll
+==========================================================================
+
+Source:  https://github.com/Haivision/srt.git
+Commit:  90afa5a8ea760c914b4d1552ee63c3596c69b8eb, 9 December 2026
+Licence: MPL-2.0
+
+-- srtcore/srt.h, its copyright lines ------------------------------------
+
+Copyright (c) 2018 Haivision Systems Inc.
+
+-- LICENSE ---------------------------------------------------------------
+
+[The Mozilla Public License, version 2.0: its full text is under that heading after the last library.]
