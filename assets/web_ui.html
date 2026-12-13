@@ -456,6 +456,15 @@
     else if (bannerRun) bannerRun();
   });
 
+  // Something worked: an error left by an earlier failure (to open, restart
+  // or remove a slideshow) goes.  A message about a delete stays, for its
+  // Undo.
+  function clearError() {
+    if (els.banner.hidden || els.banner.classList.contains('info')) return;
+    clearTimeout(bannerTimer);
+    els.banner.hidden = true;
+  }
+
   // Said once, and taken back by the next request that gets through.
   function unreachable() {
     if (bannerOffline) return;
@@ -618,6 +627,7 @@
     } catch (e) {
       keepAwake(false);
       showBanner('Could not restart: ' + e.message, { sticky: true });
+      if (e.status === 410) loadRecents();     // removed elsewhere: so is its row
     }
   }
 
@@ -783,6 +793,7 @@
         showBanner('This slideshow list is empty.');
         return;
       }
+      clearError();
       state.id = data.id;
       state.sort = data.sort;
       state.durationMs = Math.round((data.duration || CONFIG.default_duration) * 1000);
@@ -800,6 +811,7 @@
     } catch (e) {
       keepAwake(false);
       showBanner('Could not open slideshow: ' + e.message, { sticky: true });
+      if (e.status === 410) loadRecents();     // removed elsewhere: so is its row
     } finally {
       opening = false;
       opened();
