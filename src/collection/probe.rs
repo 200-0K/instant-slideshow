@@ -7,6 +7,7 @@
 //! their own.  Decoding a file settles its category too.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,6 +26,26 @@ pub fn category(path: &Path, format: Format) -> Option<Category> {
         }
     }
     Some(if anim::is_animated(path, format) { Category::Animation } else { Category::Image })
+}
+
+/// `category` for many files, on several threads: each read is a few
+/// round trips on a network drive, and the caller waits for all of them.
+pub fn categories(files: &[(u32, PathBuf, Format)]) -> Vec<(u32, Category)> {
+    const THREADS: usize = 8;
+    let next = AtomicUsize::new(0);
+    let read = || {
+        let mut found = Vec::new();
+        while let Some((id, path, format)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+            found.extend(category(path, *format).map(|cat| (*id, cat)));
+        }
+        found
+    };
+    thread::scope(|s| {
+        let workers: Vec<_> = (0..files.len().min(THREADS)).map(|_| s.spawn(read)).collect();
+        // A reader that panicked leaves its files filed by extension; the
+        // others carry on with the rest.
+        workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+    })
 }
 
 /// The header reader.  Dropping it stops the thread at its next file.

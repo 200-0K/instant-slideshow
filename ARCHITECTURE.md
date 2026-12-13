@@ -60,8 +60,10 @@ up front and shown at once. Scanning never opens files, because opening is
 what is slow under antivirus and what downloads cloud placeholders. The file
 type comes from the extension, and the decoder checks the contents. The
 one exception is the media filter: whether a GIF, WebP or PNG animates is in
-its headers, so while a filter is on, `collection/probe.rs` reads them on a
-thread of its own and refiles what the extension guessed wrong.
+its headers, so while a filter shows images or animations but not both,
+`collection/probe.rs` reads them on a thread of its own and refiles what the
+extension guessed wrong (the web view, which needs the whole playlist at
+once, reads them eight at a time).
 
 **The event loop sleeps.** `App::about_to_wait` gathers the next moment
 anything changes on its own and sleeps until then, or until input or a

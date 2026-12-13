@@ -646,11 +646,14 @@ impl Collection {
         true
     }
 
-    /// While a media filter is on: have the headers of the GIF, WebP and
-    /// PNG files found so far read on a thread of their own (see `probe`),
-    /// and refile those read since the last call.  Returns whether any
-    /// category changed.
-    pub fn check_categories(&mut self, wake: &Wake) -> bool {
+    /// While filter `mask` tells images from animations: have the headers
+    /// of the GIF, WebP and PNG files found so far read on a thread of
+    /// their own (see `probe`), and refile those read since the last call.
+    /// Returns whether any category changed.
+    pub fn check_categories(&mut self, mask: Mask, wake: &Wake) -> bool {
+        if !tells_animations_apart(mask) {
+            return false;
+        }
         let probe = self.probe.get_or_insert_with(|| Probe::start(wake.clone()));
         let new = probe.next..self.st.items.len();
         probe.next = new.end;
@@ -661,13 +664,13 @@ impl Collection {
 
     /// `check_categories` for everything at once, waiting for the reads
     /// (the web view, which builds a playlist in one go).
-    pub fn check_categories_now(&mut self) {
-        for id in 0..self.st.items.len() as u32 {
-            if let Some((id, path, format)) = self.st.may_animate(id)
-                && let Some(cat) = probe::category(&path, format)
-            {
-                self.set_category(id, cat);
-            }
+    pub fn check_categories_now(&mut self, mask: Mask) {
+        if !tells_animations_apart(mask) {
+            return;
+        }
+        let files: Vec<_> = (0..self.st.items.len() as u32).filter_map(|id| self.st.may_animate(id)).collect();
+        for (id, cat) in probe::categories(&files) {
+            self.set_category(id, cat);
         }
     }
 
@@ -811,6 +814,13 @@ impl Collection {
     }
 }
 
+/// Whether filter `mask` shows images or animations but not both: only
+/// then does it matter which GIF, WebP and PNG files animate.
+fn tells_animations_apart(mask: Mask) -> bool {
+    let shows = |cat: Category| mask & (1 << cat as u8) != 0;
+    shows(Category::Image) != shows(Category::Animation)
+}
+
 /// Modification time in nanoseconds since the epoch, 0 if unknown.  Whole
 /// seconds would tie photos taken in the same second.
 pub(crate) fn modified_ns(meta: std::io::Result<std::fs::Metadata>) -> i64 {
@@ -949,6 +959,7 @@ impl Navigator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::format::ALL_CATEGORIES;
 
     fn batch(id: u32, path: &str, seqpath: &[u32], files: &[&str], subdirs: Vec<NewDir>) -> Msg {
         Msg::Dir(DirBatch {
@@ -1243,15 +1254,24 @@ mod tests {
         let wake: Wake = Arc::new(|| {});
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while animated(&c) != ["anim2.png", "anim3.webp"] && std::time::Instant::now() < until {
-            c.check_categories(&wake);
+            c.check_categories(anim, &wake);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(animated(&c), ["anim2.png", "anim3.webp"]);
         // The web view's way: all at once.
         let mut c = Collection::for_list(Sort::Native, 0);
         c.apply(lines(&paths.iter().map(|p| &**p).collect::<Vec<_>>()));
-        c.check_categories_now();
+        c.check_categories_now(anim);
         assert_eq!(animated(&c), ["anim2.png", "anim3.webp"]);
+        // Videos only, or images and animations alike: which is which does
+        // not change what shows, so nothing is read.
+        for mask in [1 << Category::Video as u8, ALL_CATEGORIES & !(1 << Category::Video as u8), ALL_CATEGORIES] {
+            let mut c = Collection::for_list(Sort::Native, 0);
+            c.apply(lines(&paths.iter().map(|p| &**p).collect::<Vec<_>>()));
+            c.check_categories_now(mask);
+            assert!(!c.check_categories(mask, &wake));
+            assert_eq!(animated(&c), ["still.webp", "anim3.webp"], "{mask}");
+        }
     }
 
     #[test]
