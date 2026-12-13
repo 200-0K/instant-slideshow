@@ -232,7 +232,8 @@ common change has one place to start:
 - natural ordering, the ordered index under random inserts and removals,
   and collection orders and filters;
 - the scanner against real temporary trees (links, links into linked or
-  hidden folders in every order, unreadable folders);
+  hidden folders in every order, links past a folder that cannot be
+  listed, unreadable folders);
 - list parsing (encodings and code pages, cleaned and relative lines);
 - decoders (orientation in every container, scaled JPEG, size limits, big
   JPEG XL photos one at a time, animations and their loop lengths,

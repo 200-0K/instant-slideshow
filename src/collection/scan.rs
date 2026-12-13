@@ -335,15 +335,20 @@ impl Shared {
 
     /// Whether walking the folder `tree` reaches `target`, both real paths:
     /// not when `target` lies in a folder the walk leaves out (hidden,
-    /// online-only, unreadable, or not named in Unicode).  A link into such
-    /// a folder is the only way its files are shown.
+    /// online-only, not named in Unicode, or unreadable, as is one that can
+    /// be entered but not listed).  A link into such a folder is the only
+    /// way its files are shown.
     fn walk_reaches(&self, tree: &Path, target: &Path) -> bool {
         let Ok(rel) = target.strip_prefix(tree) else { return false };
         // Real paths: every step is a plain folder that `read_folder` meets.
         let mut at = tree.to_path_buf();
         rel.components().all(|step| {
+            // `read_folder` must list `at` to meet `step`; one it cannot
+            // list counts as unreadable, and the walk goes no further.
+            let listed = fs::read_dir(&at).is_ok();
             at.push(step);
-            step.as_os_str().to_str().is_some_and(|name| self.opts.include_hidden || !name.starts_with('.'))
+            listed
+                && step.as_os_str().to_str().is_some_and(|name| self.opts.include_hidden || !name.starts_with('.'))
                 && skip_by_attributes(|| fs::symlink_metadata(&at), &self.opts).is_none()
         })
     }
@@ -701,6 +706,23 @@ mod tests {
             assert_listed_once(&dir.path().join("r7"), include_hidden, &["s.jpg", "t.jpg", "x.jpg"]);
             assert_listed_once(&dir.path().join("r8"), include_hidden, &["s.jpg", "t.jpg", "x.jpg"]);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_past_a_folder_that_cannot_be_listed_is_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        make(dir.path(), &["top.jpg", "locked/sub/a.jpg"], &[("fav", "locked/sub")]);
+        // Entered, but not listed: the walk cannot reach `sub`, the link can.
+        let locked = dir.path().join("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o311)).unwrap();
+        let listed = fs::read_dir(&locked).is_ok();
+        let c = (!listed).then(|| run(dir.path(), Sort::Name, true));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let Some(c) = c else { return }; // running as root: everything is listed
+        assert_eq!(rel(&c, dir.path()), ["top.jpg", "fav/a.jpg"]);
+        assert_eq!(c.stats.unreadable_dirs, 1);
     }
 
     #[cfg(unix)]
