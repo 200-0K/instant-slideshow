@@ -107,7 +107,10 @@ fn handle(req: Request, clipboard: &mut Option<arboard::Clipboard>) -> Reply {
             Ok(()) => Reply::Deleted { path },
             Err(e) => match refusal(&e) {
                 Some(why) => Reply::Refused { id, path, why },
-                None => Reply::DeleteFailed { id, path, error: e.to_string() },
+                None => {
+                    log::warn!("could not delete {}: {e}", path.display());
+                    Reply::DeleteFailed { id, path, error: reason(&e) }
+                }
             },
         },
         Request::Restore { id, path } => match restore(&path) {
@@ -176,11 +179,115 @@ static MODIFIED: Mutex<Vec<(PathBuf, SystemTime)>> = Mutex::new(Vec::new());
 /// Move a file to the trash, noting its time for `restore`.
 pub(crate) fn delete(path: &Path) -> Result<(), trash::Error> {
     let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    trash::delete(path)?;
+    to_trash(path)?;
     if let Some(t) = modified {
         keep_modified(path, t);
     }
     Ok(())
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
+fn to_trash(path: &Path) -> Result<(), trash::Error> {
+    trash::delete(path)
+}
+
+/// The trash crate puts a file into a trash on another filesystem (the
+/// home trash, for a disk mounted where the user cannot write) by copying
+/// it there and then removing it.  When the file cannot be removed, the
+/// delete fails, yet the copy stays in the trash without its record, where
+/// no trash shows it: a video's worth of disk lost on every try.  (A rename
+/// that fails leaves the empty file that claimed the name.)  So a file its
+/// folder will not let go of is not handed to the trash, and whatever a
+/// failed delete still left in the home trash is removed.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn to_trash(path: &Path) -> Result<(), trash::Error> {
+    to_trash_by(path, home_trash(), |path| trash::delete(path))
+}
+
+/// `to_trash`, with `trash` the home trash and `delete` the trash crate's,
+/// or in tests one that fails as it can.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn to_trash_by(path: &Path, trash: Option<PathBuf>, delete: impl FnOnce(&Path) -> Result<(), trash::Error>) -> Result<(), trash::Error> {
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if let Err(source) = can_change(folder, path) {
+        return Err(trash::Error::FileSystem { path: path.into(), source });
+    }
+    let since = SystemTime::now();
+    let deleted = delete(path);
+    if deleted.is_err()
+        && path.symlink_metadata().is_ok()
+        && let Some(trash) = trash
+    {
+        clear_leftovers(&trash, path, since);
+    }
+    deleted
+}
+
+/// Whether this process may take `file` out of `folder`, as the system
+/// decides it: it needs to write and search the folder, and the folder's
+/// sticky bit must not keep it out.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn can_change(folder: &Path, file: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(folder.as_os_str().as_bytes()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    // SAFETY: a valid C string, only read.
+    if unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: no arguments, and it cannot fail.
+    let me = unsafe { libc::geteuid() };
+    match (folder.metadata(), file.symlink_metadata()) {
+        (Ok(folder), Ok(file)) if sticky_keeps(&folder, &file, me) => Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a folder with the sticky bit (as /tmp has) keeps user `me` from
+/// taking `file` out of it: only the file's owner and the folder's may, and
+/// root.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn sticky_keeps(folder: &std::fs::Metadata, file: &std::fs::Metadata, me: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    folder.mode() & 0o1000 != 0 && ![0, folder.uid(), file.uid()].contains(&me)
+}
+
+/// The home trash, found as the trash crate finds it.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn home_trash() -> Option<PathBuf> {
+    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    Some(set("XDG_DATA_HOME").or_else(|| set("HOME").map(|home| home.join(".local/share")))?.join("Trash"))
+}
+
+/// Remove what a failed delete of `path`, begun at `since`, left in
+/// `trash`: a file under its name (`a.jpg`, `a.jpg.2`...) made since then,
+/// with no record.  A record is written before its file, so a delete under
+/// way elsewhere is not touched.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn clear_leftovers(trash: &Path, path: &Path, since: SystemTime) {
+    let Some(name) = path.file_name() else { return };
+    // File times may lag the clock by a tick.
+    let since = since.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(since);
+    for n in 1.. {
+        let mut entry = name.to_os_string();
+        if n > 1 {
+            entry.push(format!(".{n}"));
+        }
+        let file = trash.join("files").join(&entry);
+        entry.push(".trashinfo");
+        let recorded = trash.join("info").join(&entry).symlink_metadata().is_ok();
+        let Ok(meta) = file.symlink_metadata() else {
+            if recorded {
+                continue;
+            }
+            break;
+        };
+        if !recorded && meta.is_file() && meta.modified().is_ok_and(|t| t >= since) {
+            match std::fs::remove_file(&file) {
+                Ok(()) => log::info!("removed {}, left in the trash by the failed delete", file.display()),
+                Err(e) => log::warn!("{} stays in the trash, left there by the failed delete: {e}", file.display()),
+            }
+        }
+    }
 }
 
 /// Note `t` as `path`'s time before its latest delete, for as many deletes
@@ -331,15 +438,28 @@ fn io_failure(e: std::io::Error) -> RestoreError {
     RestoreError::failed(e.to_string())
 }
 
-/// A trash error, said plainly: the crate's own text is a debug dump.
+/// A trash error, as the reason a restore failed.
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "android"))))]
 fn failure(e: trash::Error) -> RestoreError {
+    RestoreError::failed(reason(&e))
+}
+
+/// Why the trash failed, said plainly and without paths, to follow the
+/// file's name: the crate's own text is a debug dump that repeats them.
+pub(crate) fn reason(e: &trash::Error) -> String {
+    if let Some(why) = refusal(e) {
+        return why.into();
+    }
     match e {
-        trash::Error::RestoreCollision { .. } => RestoreError::failed(TAKEN),
-        #[cfg(not(target_os = "windows"))]
-        trash::Error::FileSystem { source, .. } => io_failure(source),
-        trash::Error::Os { description, .. } | trash::Error::Unknown { description } => RestoreError::failed(description),
-        e => RestoreError::failed(e.to_string()),
+        trash::Error::RestoreCollision { .. } => TAKEN.into(),
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+        trash::Error::FileSystem { source, .. } => source.to_string(),
+        // Windows' reasons come as "windows error: " and the system's text.
+        trash::Error::Os { description, .. } | trash::Error::Unknown { description } => {
+            description.strip_prefix("windows error: ").unwrap_or(description).trim().to_owned()
+        }
+        trash::Error::CanonicalizePath { .. } | trash::Error::CouldNotAccess { .. } => "its folder cannot be reached".into(),
+        _ => "the trash refused it".into(),
     }
 }
 
@@ -400,6 +520,24 @@ mod tests {
         assert_eq!(refusal(&os(0x8027_0027)), None);
         assert_eq!(refusal(&os(0x8027_0021)), None);
         assert_eq!(refusal(&trash::Error::Unknown { description: String::new() }), None);
+    }
+
+    #[test]
+    fn trash_errors_are_said_plainly_without_paths() {
+        let os = |code: u32, description: &str| trash::Error::Os { code: code as i32, description: description.into() };
+        let in_use = "windows error: The process cannot access the file because it is being used by another process. (0x80070020)\r\n";
+        assert_eq!(
+            reason(&os(0x8007_0020, in_use)),
+            "The process cannot access the file because it is being used by another process. (0x80070020)"
+        );
+        assert_eq!(reason(&os(0x8027_0036, "windows error: x")), "this drive has no Recycle Bin");
+        assert_eq!(reason(&trash::Error::CanonicalizePath { original: "/photos".into() }), "its folder cannot be reached");
+        assert_eq!(reason(&trash::Error::TargetedRoot), "the trash refused it");
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+        {
+            let denied = trash::Error::FileSystem { path: "/photos/a.jpg".into(), source: std::io::Error::from_raw_os_error(libc::EACCES) };
+            assert_eq!(reason(&denied), "Permission denied (os error 13)");
+        }
     }
 
     #[test]
@@ -540,6 +678,74 @@ mod tests {
         assert!(put_back(trashed(trash, photos, "b.jpg"), None).err().unwrap().retry);
         assert!(photos.join("b.jpg").symlink_metadata().is_err());
         assert!(trash.join("files/b.jpg").symlink_metadata().is_ok());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn a_file_its_folder_will_not_let_go_of_stays_out_of_the_trash() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let photos = dir.path().join("photos");
+        std::fs::create_dir(&photos).unwrap();
+        std::fs::write(photos.join("a.jpg"), b"picture").unwrap();
+        let mode = |m| std::fs::set_permissions(&photos, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        // Root may change it all the same.
+        let root = std::fs::write(photos.join("probe"), b"").is_ok();
+        if !root {
+            let e = to_trash_by(&photos.join("a.jpg"), None, |_| panic!("handed to the trash")).err().unwrap();
+            assert_eq!(reason(&e), "Permission denied (os error 13)");
+            assert_eq!(std::fs::read(photos.join("a.jpg")).unwrap(), b"picture");
+        }
+        mode(0o755);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn a_sticky_folder_keeps_other_users_files() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.jpg"), b"picture").unwrap();
+        let file = dir.path().join("a.jpg").symlink_metadata().unwrap();
+        let mode = |m| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap();
+            dir.path().metadata().unwrap()
+        };
+        // The folder and the file are this user's own.
+        let (owner, other) = (file.uid(), file.uid() + 1);
+        let sticky = mode(0o1777);
+        assert!(sticky_keeps(&sticky, &file, other));
+        assert!(!sticky_keeps(&sticky, &file, owner));
+        assert!(!sticky_keeps(&sticky, &file, 0), "root may");
+        assert!(!sticky_keeps(&mode(0o777), &file, other));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn what_a_failed_delete_left_in_the_trash_goes() {
+        let (trash, photos) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (trash, photos) = (trash.path(), photos.path());
+        make_trash(trash);
+        let a = photos.join("a.jpg");
+        std::fs::write(&a, b"picture").unwrap();
+        let file = |name: &str| trash.join("files").join(name);
+        // Trashed before, with its record: kept.
+        std::fs::write(file("a.jpg"), b"older").unwrap();
+        trashed(trash, photos, "a.jpg");
+        // Left without a record by an earlier failure: not this one's.
+        std::fs::write(file("a.jpg.2"), b"picture").unwrap();
+        std::fs::File::options().write(true).open(file("a.jpg.2")).unwrap().set_modified(at(BEFORE)).unwrap();
+        // Another file's, as new: kept.
+        std::fs::write(file("b.jpg"), b"other").unwrap();
+        // The trash crate copies the file in, then cannot remove it.
+        let copied_in = |path: &Path| {
+            std::fs::copy(path, file("a.jpg.3")).unwrap();
+            Err(trash::Error::FileSystem { path: path.into(), source: std::io::ErrorKind::PermissionDenied.into() })
+        };
+        assert!(to_trash_by(&a, Some(trash.into()), copied_in).is_err());
+        assert!(!file("a.jpg.3").exists(), "the copy goes");
+        assert!(file("a.jpg").exists() && file("a.jpg.2").exists() && file("b.jpg").exists());
+        assert_eq!(std::fs::read(&a).unwrap(), b"picture");
     }
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]

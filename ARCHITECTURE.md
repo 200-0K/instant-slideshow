@@ -194,7 +194,13 @@ so positions mean the same file in both.
   write) to the home trash, without its modified time, but only moves files
   back by renaming, which cannot cross filesystems or mount points (a bind
   mount of the same disk). So `ops::restore` copies those back itself, with
-  the time `ops::delete` noted before the delete.
+  the time `ops::delete` noted before the delete. Such a copy into the home
+  trash stays there, without its record, when the file then cannot be
+  removed, so `ops::delete` first checks that the file's folder lets it go
+  (write and search rights, and the sticky bit), and removes whatever a
+  failed delete still left in the home trash. A failure is told by its
+  reason alone, after the file's name, never the trash crate's own text,
+  which repeats the paths; the log has it all.
 - **Rescans.** A folder opened again after five minutes, or a list file
   that changed, is read again in the background; the old playlist serves
   until the new one is swapped in. A rescan that finds the same files in
@@ -284,7 +290,10 @@ common change has one place to start:
 - where the window opens (`app/place.rs`) and which character a key
   stands for in shortcuts;
 - restoring from a trash on another filesystem or mount, with the file's
-  own time, and a failed restore leaving nothing behind (`app/ops.rs`);
+  own time, and a failed restore leaving nothing behind; a delete the
+  file's folder refuses (or its sticky bit) never reaching the trash, what
+  a failed delete left in the trash removed, and trash errors said plainly
+  (`app/ops.rs`);
 - the server's range parsing, tokens and ids, deletes and undos across
   rescans, failed undos kept for another try, which rescans are swapped
   in, and a big conversion waiting for its turn without a place.

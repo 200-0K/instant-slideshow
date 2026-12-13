@@ -1016,7 +1016,11 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // Trashed outside the playlist's lock: the Recycle Bin can be slow.
     let trashed = ops::delete(&sl.path);
     let finished = with_playlist(shared, &s, &settings, false, |p| Ok((p.finish_delete(&sl, trashed.is_ok()), p.total(), p.version())));
-    trashed.map_err(|e| api(500, format!("could not delete {}: {e}", sl.path.display())))?;
+    // The reason alone, as the page puts the file's name before it.
+    trashed.map_err(|e| {
+        log::warn!("could not delete {}: {e}", sl.path.display());
+        api(500, ops::reason(&e))
+    })?;
     log::info!("moved to the trash: {}", sl.path.display());
     // Remembered even if the playlist is gone by now: the file is in the
     // trash all the same.

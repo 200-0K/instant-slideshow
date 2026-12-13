@@ -1212,7 +1212,7 @@
         showBanner('The slideshow changed (a file was deleted or added elsewhere), so ' +
                    'nothing was deleted. Check the picture and try again.');
       } else {
-        showBanner('Delete failed: ' + e.message, { sticky: true });
+        showBanner('Could not delete ' + name + ': ' + e.message, { sticky: true });
       }
     } finally {
       els.trashBtn.disabled = false;
