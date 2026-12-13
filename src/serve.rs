@@ -75,6 +75,9 @@ const FILES: [(&str, &[u8], &str); 3] = [
 const FORBIDDEN: &str = "forbidden - open the full URL printed by the server (it contains your token)";
 /// The answer to a request made against an older playlist (409).
 const CHANGED: &str = "the slideshow changed since it was loaded; reload it and try again";
+/// The answer for a big picture whose page has moved on before its turn
+/// came (503).
+const SUPERSEDED: &str = "not converted: newer pictures were asked for meanwhile";
 /// What this computer's trash is called.
 const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "trash" };
 
@@ -904,10 +907,12 @@ fn media(shared: &Shared, req: &Request, args: &Args) -> Result<Reply, ApiError>
     }
     let r = match native_type(&path, format) {
         Some(ctype) => ranged(req, file, len, ctype)?,
-        None => {
-            let (body, ctype) = convert(&path, format).map_err(|e| api(500, format!("could not convert {name}: {e}")))?;
-            bytes_reply(200, body, ctype)
-        }
+        None => match convert(&path, format, req.remote_addr().map(|a| a.ip())) {
+            Ok(Some((body, ctype))) => bytes_reply(200, body, ctype),
+            // Answered here, as nothing failed for `handle` to log.
+            Ok(None) => return Ok(json_reply(503, &json!({ "error": SUPERSEDED }))),
+            Err(e) => return Err(api(500, format!("could not convert {name}: {e}"))),
+        },
     };
     Ok(with_headers(r, cache))
 }
@@ -950,8 +955,9 @@ fn byte_range(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
 }
 
 /// Decode a picture browsers cannot show and encode it as JPEG (or PNG when
-/// it has transparency).
-fn convert(path: &Path, format: Format) -> Result<(Vec<u8>, &'static str), String> {
+/// it has transparency).  `None` when it was too big to convert beside
+/// another and `client` has moved on meanwhile (see `big_turn`).
+fn convert(path: &Path, format: Format, client: Client) -> Result<Option<(Vec<u8>, &'static str)>, String> {
     let mut slot = Some(Turn::take());
     // A decode too big to run beside another waits for its turn without a
     // slot, so smaller pictures convert meanwhile, and then decodes in one.
@@ -962,16 +968,16 @@ fn convert(path: &Path, format: Format) -> Result<(Vec<u8>, &'static str), Strin
             return Go::Now(None);
         }
         drop(slot.take());
-        let turn = BigTurn::take();
+        let Some(turn) = big_turn(client) else { return Go::NotNow };
         slot.get_or_insert_with(Turn::take);
         Go::Now(Some(turn))
     };
     // A decoder bug must cost one picture, as in the window.
-    let px = std::panic::catch_unwind(AssertUnwindSafe(|| still::decode_when(path, format, Some(CONVERT_BOUND), go)))
+    let decoded = std::panic::catch_unwind(AssertUnwindSafe(|| still::decode_when(path, format, Some(CONVERT_BOUND), go)))
         .map_err(|_| "the decoder crashed on this file".to_owned())?
-        .map_err(|e| e.0)?
-        .expect("a conversion that waits for its turn goes on")
-        .pixels;
+        .map_err(|e| e.0)?;
+    let Some(still) = decoded else { return Ok(None) };
+    let px = still.pixels;
     let color = match px.channels {
         1 => image::ExtendedColorType::L8,
         3 => image::ExtendedColorType::Rgb8,
@@ -987,7 +993,7 @@ fn convert(path: &Path, format: Format) -> Result<(Vec<u8>, &'static str), Strin
             .map_err(|e| e.to_string())?;
         "image/jpeg"
     };
-    Ok((out.into_inner(), ctype))
+    Ok(Some((out.into_inner(), ctype)))
 }
 
 /// A turn at converting a picture; at most `CONVERSIONS` are out at once.
@@ -1009,6 +1015,105 @@ impl Drop for Turn {
         let (out, returned) = &TURNS;
         *lock(out) -= 1;
         returned.notify_one();
+    }
+}
+
+/// Who asked for a conversion: a phone or browser, by its address.
+type Client = Option<IpAddr>;
+
+/// The big conversions waiting for the turn (see `big_turn`).
+struct Line {
+    /// Tickets given out, in the order the conversions came.
+    next: u64,
+    /// The conversions waiting, oldest first, with their clients.
+    waiting: Vec<(Client, u64)>,
+    /// One of them waits for this process's turn, for whichever goes next.
+    fetching: bool,
+    /// The turn, fetched for the conversion that goes next.
+    given: Option<(u64, BigTurn)>,
+    /// Clients in the order they last had the turn, the latest last.
+    served: VecDeque<Client>,
+}
+
+/// How many clients `Line::served` remembers; those it forgot go first, as
+/// they had the turn longer ago.
+const SERVED: usize = 64;
+
+static LINE: (Mutex<Line>, Condvar) =
+    (Mutex::new(Line { next: 0, waiting: Vec::new(), fetching: false, given: None, served: VecDeque::new() }), Condvar::new());
+
+impl Line {
+    /// Whether the conversion `ticket` has two newer of the same client
+    /// waiting behind it.  A page asks for the slide on screen and at most
+    /// one neighbour still to load, so it has moved on from this one.
+    fn superseded(&self, client: Client, ticket: u64) -> bool {
+        self.waiting.iter().filter(|&&(c, t)| c == client && t > ticket).count() >= 2
+    }
+
+    /// The conversion to go next: the newest of the client that had the
+    /// turn longest ago, or never.
+    fn next_up(&self) -> Option<u64> {
+        let since = |client: &Client| self.served.iter().position(|c| c == client);
+        let (client, _) = self.waiting.iter().min_by_key(|(c, t)| (since(c), *t))?;
+        self.waiting.iter().filter(|(c, _)| c == client).map(|&(_, t)| t).max()
+    }
+
+    /// The conversion `ticket` leaves the line, with the turn if `went`.
+    fn leave(&mut self, client: Client, ticket: u64, went: bool) {
+        self.waiting.retain(|&(_, t)| t != ticket);
+        if went {
+            self.served.retain(|&c| c != client);
+            self.served.push_back(client);
+            if self.served.len() > SERVED {
+                self.served.pop_front();
+            }
+        }
+    }
+}
+
+/// Wait for the turn of a big conversion asked for by `client`; `None` if
+/// the client moves on first (see `Line::superseded`).  Browsers give no
+/// sign that they stopped waiting for a picture, so without this quick taps
+/// through big photos would have each decoded, in the order asked, before
+/// the one on screen, and each would cost the window a turn.  The newest a
+/// client asked for goes first, and clients take turns.  One conversion
+/// waits for this process's turn for all, and gives it to the one next up
+/// when it comes, so one superseded meanwhile does not take it.
+fn big_turn(client: Client) -> Option<BigTurn> {
+    let (line, changed) = &LINE;
+    let wait = |l| changed.wait(l).unwrap_or_else(PoisonError::into_inner);
+    let mut l = lock(line);
+    let ticket = l.next;
+    l.next += 1;
+    l.waiting.push((client, ticket));
+    // Older ones of this client may be superseded now.
+    changed.notify_all();
+    loop {
+        if l.given.as_ref().is_some_and(|&(t, _)| t == ticket) {
+            l.leave(client, ticket, true);
+            return l.given.take().map(|(_, turn)| turn);
+        }
+        if l.superseded(client, ticket) {
+            l.leave(client, ticket, false);
+            return None;
+        }
+        if l.fetching {
+            l = wait(l);
+            continue;
+        }
+        l.fetching = true;
+        drop(l);
+        let turn = BigTurn::take();
+        l = lock(line);
+        l.fetching = false;
+        // So that another fetches the next turn, and the one next up wakes.
+        changed.notify_all();
+        let next = l.next_up().expect("this conversion is waiting");
+        if next == ticket {
+            l.leave(client, ticket, true);
+            return Some(turn);
+        }
+        l.given = Some((next, turn));
     }
 }
 
@@ -1237,7 +1342,7 @@ mod tests {
         let big: Vec<_> = (0..CONVERSIONS)
             .map(|i| {
                 let path = crate::media::still::tests::big_header(dir.path(), &format!("{i}.jxl"));
-                std::thread::spawn(move || convert(&path, Format::Jxl).is_err())
+                std::thread::spawn(move || convert(&path, Format::Jxl, None).is_err())
             })
             .collect();
         std::thread::sleep(Duration::from_millis(300));
@@ -1245,12 +1350,88 @@ mod tests {
         let small = dir.path().join("small.tiff");
         image::RgbImage::new(8, 8).save(&small).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(convert(&small, Format::Tiff).map(|(_, ctype)| ctype)));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok("image/jpeg")));
+        std::thread::spawn(move || tx.send(convert(&small, Format::Tiff, None).map(|c| c.map(|(_, ctype)| ctype))));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok(Some("image/jpeg"))));
         drop(held);
         for b in big {
             assert!(b.join().unwrap(), "their files are cut short");
         }
+    }
+
+    #[test]
+    fn the_newest_picture_goes_first_and_clients_take_turns() {
+        let (a, b) = (Some(IpAddr::from([10, 0, 0, 1])), Some(IpAddr::from([10, 0, 0, 2])));
+        let mut line = Line { next: 0, waiting: vec![(a, 0), (b, 1), (a, 2)], fetching: false, given: None, served: VecDeque::new() };
+        // Neither had the turn: the one that came first, and of it the
+        // picture asked for last.
+        assert_eq!(line.next_up(), Some(2));
+        line.leave(a, 2, true);
+        assert_eq!(line.next_up(), Some(1), "then the other");
+        line.leave(b, 1, true);
+        line.waiting.extend([(b, 3), (a, 4), (b, 5)]);
+        assert_eq!(line.next_up(), Some(4), "a had it longer ago");
+        // A page wants the slide on screen and one neighbour: an older
+        // picture with two newer behind it is one it moved on from.
+        assert!(!line.superseded(b, 3));
+        line.waiting.push((b, 6));
+        assert!(line.superseded(b, 3) && !line.superseded(b, 5) && !line.superseded(a, 0));
+    }
+
+    #[test]
+    fn a_page_that_moved_on_gives_up_the_turn() {
+        let _serial = crate::media::turn::Serial::new();
+        let dir = tempfile::tempdir().unwrap();
+        let held = BigTurn::take();
+        // A phone on the first of four big photos taps on to the fourth: it
+        // asks for each in turn while the window decodes.
+        let phone = Some(IpAddr::from([192, 168, 1, 30]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for k in 0..4 {
+            let path = crate::media::still::tests::big_header(dir.path(), &format!("{k}.jxl"));
+            let tx = tx.clone();
+            std::thread::spawn(move || tx.send((k, convert(&path, Format::Jxl, phone).map(|c| c.is_some()))));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The second gives up as soon as the fourth comes, without the turn;
+        // the first waits for this process's turn.
+        assert_eq!(next(), (1, Ok(false)));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the others wait for the turn");
+        drop(held);
+        // The turn goes to the fourth, the photo on screen, then to the
+        // third, its neighbour; the first gives up without decoding (a
+        // decode would fail: the files are cut short).
+        let mut rest = [next(), next(), next()];
+        rest.sort_by_key(|&(k, _)| k);
+        assert_eq!(rest.map(|(k, r)| (k, r.ok())), [(0, Some(false)), (2, None), (3, None)]);
+    }
+
+    #[test]
+    fn the_turn_goes_to_the_picture_on_screen_first() {
+        let _serial = crate::media::turn::Serial::new();
+        let held = BigTurn::take();
+        let phone = Some(IpAddr::from([192, 168, 1, 31]));
+        let turns = Arc::new(Mutex::new(Vec::new()));
+        let waiting: Vec<_> = (0..4)
+            .map(|k| {
+                let turns = turns.clone();
+                let t = std::thread::spawn(move || {
+                    let turn = big_turn(phone);
+                    lock(&turns).push((k, turn.is_some()));
+                    std::thread::sleep(Duration::from_millis(50));
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                t
+            })
+            .collect();
+        drop(held);
+        for t in waiting {
+            t.join().unwrap();
+        }
+        let turns = lock(&turns);
+        let had = |yes: bool| turns.iter().filter(|t| t.1 == yes).map(|t| t.0).collect::<Vec<_>>();
+        assert_eq!(had(true), [3, 2]);
+        assert_eq!(had(false).len(), 2);
     }
 
     #[test]

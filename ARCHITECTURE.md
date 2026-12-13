@@ -126,12 +126,12 @@ a damaged or hostile file costs one slide, not the app.
   line and joins it again at the back. Not promised: more processes than
   that wait beyond the line and go in no order, and one stopped (not
   ended) while in line holds up those behind it, as one stopped with the
-  turn holds up all. In a process, decodes that wait (copying, web
-  conversions) have the turn in the order they came, and before the
-  loader, which asks again. The loader keeps such a decode in its queue,
-  not on a worker, until its turn: other files decode meanwhile, the turn
-  goes to the most urgent one still wanted, and one no longer wanted never
-  takes it.
+  turn holds up all. In a process, decodes that wait (copying, and web
+  conversions, of which one waits for all) have the turn in the order they
+  came, and before the loader, which asks again. The loader keeps such a
+  decode in its queue, not on a worker, until its turn: other files decode
+  meanwhile, the turn goes to the most urgent one still wanted, and one no
+  longer wanted never takes it.
 - Animations whose frames fit `animation_budget_mb` are kept whole and loop
   for free. Longer ones are *streamed*: the decoder runs a bounded channel
   ahead of playback and decodes the file again for each loop. Frames are
@@ -284,7 +284,13 @@ so positions mean the same file in both.
   decoded and re-encoded as JPEG, or as PNG when they have alpha, two at a
   time, as one decode may take up to a gigabyte. A big JPEG XL waits for
   its turn without being one of the two, so smaller pictures convert
-  meanwhile.
+  meanwhile. Of those waiting, the newest a client (an address) asked for
+  goes first, and clients take turns. One with two newer of its client
+  waiting behind it is answered 503 without being decoded: the page wants
+  only the slide on screen and one neighbour still to load, so it has moved
+  on, and browsers give no sign that they dropped a picture. The page
+  preloads the next slide before the one before it, and loads a picture
+  again once when it failed but the server sends it when asked why.
 
 The page is `assets/web_ui.html`, one self-contained file compiled into the
 binary with `include_str!`; the font comes from `fonts/` the same way, and
@@ -376,7 +382,9 @@ common change has one place to start:
 - the server's range parsing, tokens and ids, deletes and undos across
   rescans, a delete of a file already gone, position saves keeping the
   file on screen, failed undos kept for another try, which rescans are
-  swapped in, and a big conversion waiting for its turn without a place.
+  swapped in, and a big conversion waiting for its turn without a place,
+  the newest picture of a page going first, and one it moved on from
+  giving up the turn.
 
 The window and the web page are checked by driving the real program. See
 BENCHMARKS.md for the scripted runs, which double as end-to-end tests.
