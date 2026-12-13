@@ -92,6 +92,9 @@ pub struct Video {
     /// changes, so the next file of the same size reports nothing.
     out: (i64, i64, i64),
     pub error: Option<String>,
+    /// mpv could not render into our OpenGL context: every file fails, and
+    /// trying again would only fail again.
+    render_failed: Option<String>,
     /// Times it played to the end since it was loaded.
     pub plays: u32,
     pub volume: f64,
@@ -163,6 +166,7 @@ impl Video {
             no_video: false,
             out: (0, 0, 0),
             error: None,
+            render_failed: None,
             plays: 0,
             volume: volume.clamp(0.0, 100.0),
             muted,
@@ -231,6 +235,12 @@ impl Video {
         self.item.is_some() && (self.fresh || self.no_video || self.error.is_some())
     }
 
+    /// Whether the current file failed to play, as opposed to the player
+    /// (no way to draw, see `render_failed`), which fails every file.
+    pub fn file_failed(&self) -> bool {
+        self.item.is_some() && self.error.is_some() && self.render_failed.is_none()
+    }
+
     /// When the current file is given up if it still shows nothing.
     pub fn deadline(&self) -> Option<Instant> {
         (self.item.is_some() && !self.has_picture()).then_some(self.asked_at + STALL)
@@ -250,19 +260,17 @@ impl Video {
         }
         let Some(gfx) = gfx else { return redraw };
         if self.render.is_none() {
-            let display = gfx.display.clone();
-            let ready = self.frame_ready.clone();
-            let wake = self.wake.clone();
-            let on_frame: Wake = Arc::new(move || {
-                ready.store(true, Ordering::Release);
-                wake();
-            });
-            match Render::new(&self.mpv, Box::new(move |name| display.get_proc_address(name)), on_frame) {
-                Ok(r) => self.render = Some(r),
-                Err(e) => {
-                    self.error = Some(e);
-                    return true;
+            if self.render_failed.is_none() {
+                self.render_failed = self.start_render(gfx).err();
+            }
+            if let Some(e) = &self.render_failed {
+                // Each file loaded fails, once: nothing else changes.
+                let fresh = self.item.is_some() && self.error.is_none();
+                if fresh {
+                    self.error = Some(e.clone());
+                    self.pending = None;
                 }
+                return redraw || fresh;
             }
         }
         // The render context must exist before a file is loaded.
@@ -287,6 +295,25 @@ impl Video {
             redraw |= self.draw(gfx, size);
         }
         redraw
+    }
+
+    /// Make mpv's render context on our OpenGL context.
+    fn start_render(&mut self, gfx: &Gfx) -> Result<(), String> {
+        let display = gfx.display.clone();
+        let ready = self.frame_ready.clone();
+        let wake = self.wake.clone();
+        let on_frame: Wake = Arc::new(move || {
+            ready.store(true, Ordering::Release);
+            wake();
+        });
+        match Render::new(&self.mpv, Box::new(move |name| display.get_proc_address(name)), on_frame) {
+            Ok(r) => self.render = Some(r),
+            Err(e) => {
+                log::warn!("{e}");
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     fn on_event(&mut self, ev: Event) -> bool {

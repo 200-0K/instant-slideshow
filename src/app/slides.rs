@@ -185,6 +185,9 @@ pub struct AnimPlayer {
     streaming: bool,
     /// A whole loop has arrived.
     complete: bool,
+    /// The decoder had nothing more when last asked: it wakes the event
+    /// loop with its next message.
+    drained: bool,
     next_at: Option<Instant>,
     /// Loops shown to the end; the slideshow waits for the first.
     pub loops: u32,
@@ -197,13 +200,24 @@ const MAX_LAG: Duration = Duration::from_millis(250);
 
 impl AnimPlayer {
     pub fn new(stream: anim::Stream) -> AnimPlayer {
-        AnimPlayer { stream, frames: VecDeque::new(), pos: 0, streaming: false, complete: false, next_at: None, loops: 0, error: None }
+        AnimPlayer {
+            stream,
+            frames: VecDeque::new(),
+            pos: 0,
+            streaming: false,
+            complete: false,
+            drained: false,
+            next_at: None,
+            loops: 0,
+            error: None,
+        }
     }
 
     /// Take frames from the decoder.  `active` is false for a prefetched
     /// animation, which only needs its first frame for now.
     pub fn receive(&mut self, mut gfx: Option<&mut Gfx>, active: bool, g: &mut Graveyard) -> bool {
         let mut changed = false;
+        self.drained = false;
         for _ in 0..8 {
             let enough = if !active {
                 !self.frames.is_empty()
@@ -215,7 +229,10 @@ impl AnimPlayer {
             if enough {
                 break;
             }
-            let Ok(msg) = self.stream.rx.try_recv() else { break };
+            let Ok(msg) = self.stream.rx.try_recv() else {
+                self.drained = true;
+                break;
+            };
             changed = true;
             match msg {
                 anim::Msg::Frame(f) => {
@@ -323,11 +340,20 @@ impl AnimPlayer {
         true
     }
 
-    pub fn next_frame_at(&self) -> Option<Instant> {
+    /// When the next frame is due, if one is.  Not while the decoder is
+    /// behind and has nothing ready: its wake brings the next frame in, and a
+    /// time already passed would only spin the event loop until then.
+    pub fn next_frame_at(&self, now: Instant) -> Option<Instant> {
         if self.frames.is_empty() || (self.complete && !self.streaming && self.frames.len() == 1) {
             return None;
         }
-        self.next_at
+        self.next_at.filter(|&t| t > now || !self.starved())
+    }
+
+    /// Playback has caught up with the decoder, which has no frame ready.
+    fn starved(&self) -> bool {
+        let short = if self.streaming { self.frames.len() < 2 } else { !self.complete && self.pos + 1 >= self.frames.len() };
+        short && self.drained
     }
 
     pub fn frame(&self) -> Option<&Img> {
@@ -384,6 +410,35 @@ mod tests {
         assert_eq!(p.pos, 2);
         // Shown again, it plays from the start.
         assert!(p.rewind());
-        assert_eq!((p.pos, p.loops, p.next_frame_at()), (0, 0, None));
+        assert_eq!((p.pos, p.loops, p.next_frame_at(later)), (0, 0, None));
+    }
+
+    #[test]
+    fn an_animation_behind_its_decoder_waits_for_it_without_a_deadline() {
+        let mut p = player();
+        let g = &mut Graveyard::default();
+        // As if the rest of the loop were still being decoded.
+        p.complete = false;
+        let t = Instant::now();
+        let mut now = t;
+        p.tick(now, g);
+        while p.pos < 2 {
+            now += Duration::from_secs(1);
+            p.tick(now, g);
+        }
+        // The last frame there is has had its time.
+        now += Duration::from_secs(1);
+        assert!(!p.tick(now, g));
+        // Frames may be waiting in the channel: come back for them at once.
+        p.drained = false;
+        assert!(p.next_frame_at(now).is_some_and(|d| d <= now));
+        // The decoder has nothing: no deadline, its wake brings the next.
+        p.receive(None, true, g);
+        assert!(p.drained);
+        assert_eq!(p.next_frame_at(now), None);
+        // A frame not yet due keeps its time.
+        assert!(p.rewind());
+        p.tick(t, g);
+        assert!(p.next_frame_at(t).is_some_and(|d| d > t));
     }
 }

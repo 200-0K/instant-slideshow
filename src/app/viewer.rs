@@ -281,6 +281,9 @@ impl Viewer {
             if p.receive(gfx.as_deref_mut(), active, &mut self.graveyard) && active {
                 self.dirty = true;
             }
+            if p.error.is_some() {
+                self.dirty |= note_failure(&mut self.failed_files, id);
+            }
             if active && !self.paused && p.tick(now, &mut self.graveyard) {
                 self.dirty = true;
             }
@@ -322,7 +325,7 @@ impl Viewer {
         }
         if let Some(p) = self.nav.current.and_then(|id| self.players.get(&id))
             && !self.paused
-            && let Some(t) = p.next_frame_at()
+            && let Some(t) = p.next_frame_at(now)
         {
             at(t);
         }
@@ -444,11 +447,13 @@ impl Viewer {
         }
     }
 
-    /// Why the current video cannot play, if it cannot.
+    /// Why the current slide's video cannot play, if it is a video and
+    /// cannot.  No player (no libmpv) fails video slides only.
     pub fn video_error(&self) -> Option<&str> {
+        let id = self.nav.current.filter(|&id| self.src.coll.format(id).is_video())?;
         match &self.video {
             Some(Err(e)) => Some(e),
-            Some(Ok(v)) if v.item == self.nav.current => v.error.as_deref(),
+            Some(Ok(v)) if v.item == Some(id) => v.error.as_deref(),
             _ => None,
         }
     }
@@ -476,6 +481,16 @@ impl Viewer {
         }
         if video.pump(gfx, self.bound) {
             self.dirty = true;
+        }
+        // A file mpv cannot play failed, as a picture that cannot be decoded
+        // does (the counter in the top bar).  No player at all is no fault
+        // of the files.
+        if let Some(id) = video.item {
+            if video.file_failed() {
+                self.dirty |= note_failure(&mut self.failed_files, id);
+            } else if video.has_picture() {
+                self.dirty |= self.failed_files.remove(&id).is_some();
+            }
         }
     }
 
@@ -966,6 +981,15 @@ impl Viewer {
     }
 }
 
+/// Count `id` as failed, unless it already is; says whether it was new.
+fn note_failure(failed: &mut HashMap<u32, Instant>, id: u32) -> bool {
+    let new = !failed.contains_key(&id);
+    if new {
+        failed.insert(id, Instant::now());
+    }
+    new
+}
+
 /// The screen as a picture turned `turns` quarter turns sees it.
 fn turned(bound: (u32, u32), turns: u8) -> (u32, u32) {
     if turns % 2 == 1 { (bound.1, bound.0) } else { bound }
@@ -974,4 +998,46 @@ fn turned(bound: (u32, u32), turns: u8) -> (u32, u32) {
 /// The file's name, for messages.
 pub fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::SourceKind;
+    use std::sync::Arc;
+
+    /// A folder of three 256-pixel PNGs, shown no larger than 64 pixels.
+    fn folder() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, grey) in [("a.png", 10), ("b.png", 120), ("c.png", 240)] {
+            image::GrayImage::from_pixel(256, 256, image::Luma([grey])).save(dir.path().join(name)).unwrap();
+        }
+        dir
+    }
+
+    fn viewer(dir: &Path, sort: Sort, at: &str) -> Viewer {
+        let mut s = Session::new(dir.to_path_buf(), SourceKind::Folder, sort, 5.0, false);
+        s.last_path = Some(dir.join(at));
+        Viewer::new(s, &Settings::default(), Arc::new(|| {}), (64, 64))
+    }
+
+    /// Run the viewer's turns until its slide is on screen.
+    fn shown(v: &mut Viewer) -> u32 {
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while v.shown_at.is_none() && Instant::now() < give_up {
+            v.pump(None, Instant::now());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        v.current().filter(|_| v.shown_at.is_some()).expect("a slide on screen")
+    }
+
+    #[test]
+    fn no_player_fails_video_slides_only() {
+        let dir = folder();
+        let mut v = viewer(dir.path(), Sort::Name, "a.png");
+        shown(&mut v);
+        v.video = Some(Err("libmpv was not found".into()));
+        assert_eq!(v.video_error(), None);
+        assert_eq!(v.slide_due(), v.shown_at.map(|t| t + v.duration()));
+    }
 }
