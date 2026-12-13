@@ -14,7 +14,7 @@
 //! loop to finish before moving on.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,16 +68,19 @@ impl Drop for Stream {
     }
 }
 
-/// Whether a GIF/WebP/PNG file is animated, from its headers alone.
-pub fn is_animated(path: &Path, format: Format) -> bool {
-    match format {
+/// Whether a GIF/WebP/PNG file is animated, from its headers alone, and
+/// in which of the three formats (see `open`).
+pub fn animated(path: &Path, format: Format) -> Option<Format> {
+    let (mut r, format) = open(path, format)?;
+    let yes = match format {
         // The animation flag, which the WebP decoders themselves go by.
-        Format::Webp => File::open(path).is_ok_and(|f| {
+        Format::Webp => {
             let mut h = [0u8; 21];
-            BufReader::new(f).read_exact(&mut h).is_ok() && &h[0..4] == b"RIFF" && &h[8..16] == b"WEBPVP8X" && h[20] & 0x02 != 0
-        }),
-        _ => frame_delays(path, format, 2).is_some_and(|d| d.len() >= 2),
-    }
+            r.read_exact(&mut h).is_ok() && &h[0..4] == b"RIFF" && &h[8..16] == b"WEBPVP8X" && h[20] & 0x02 != 0
+        }
+        _ => frame_delays(&mut r, format, 2).is_some_and(|d| d.len() >= 2),
+    };
+    yes.then_some(format)
 }
 
 /// Length of one loop of an animated GIF, WebP or PNG in milliseconds, read
@@ -85,24 +88,45 @@ pub fn is_animated(path: &Path, format: Format) -> bool {
 /// an unreadable file).  A truncated file counts the frames before the
 /// damage.
 pub fn loop_ms(path: &Path, format: Format) -> Option<u64> {
-    let delays = frame_delays(path, format, usize::MAX)?;
+    let (mut r, format) = open(path, format)?;
+    let delays = frame_delays(&mut r, format, usize::MAX)?;
     let gif = format == Format::Gif;
     (delays.len() >= 2).then(|| delays.iter().map(|&d| u64::from(frame_delay_ms(d, gif))).sum())
 }
 
-/// The first `limit` frames' delays as the file states them (`None` for
-/// formats that cannot animate, or an unreadable file).  A still yields
-/// at most one.
-fn frame_delays(path: &Path, format: Format, limit: usize) -> Option<Vec<u32>> {
+/// A GIF, WebP or PNG file opened, and its format as its first bytes say
+/// (see `sniff`); `None` for formats that cannot animate, or an unreadable
+/// file.
+fn open(path: &Path, format: Format) -> Option<(BufReader<File>, Format)> {
     if !matches!(format, Format::Gif | Format::Webp | Format::Png) {
         return None;
     }
     let mut r = BufReader::new(File::open(path).ok()?);
+    let format = sniff(r.fill_buf().ok()?, format);
+    Some((r, format))
+}
+
+/// Which of the formats that can animate a file is in, from its first
+/// bytes `head`: phones, browsers and chat apps save WebP under a `.gif`
+/// name, and GIF under a `.webp` one.  `format`, the one its name says, if
+/// they say none of them.
+fn sniff(head: &[u8], format: Format) -> Format {
+    match head {
+        [b'G', b'I', b'F', b'8', ..] => Format::Gif,
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Format::Webp,
+        [0x89, b'P', b'N', b'G', ..] => Format::Png,
+        _ => format,
+    }
+}
+
+/// The first `limit` frames' delays as file `r` in `format` states them
+/// (`None` for an unreadable file).  A still yields at most one.
+fn frame_delays<R: Read + Seek>(r: &mut BufReader<R>, format: Format, limit: usize) -> Option<Vec<u32>> {
     let mut out = Vec::new();
     let walk = match format {
-        Format::Gif => gif_frames(&mut r, &mut out, limit),
-        Format::Webp => webp_frames(&mut r, &mut out, limit),
-        _ => apng_frames(&mut r, &mut out, limit),
+        Format::Gif => gif_frames(r, &mut out, limit),
+        Format::Webp => webp_frames(r, &mut out, limit),
+        _ => apng_frames(r, &mut out, limit),
     };
     match walk {
         Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => None,
@@ -528,8 +552,50 @@ mod tests {
         let (one, many) = (dir.path().join("1.gif"), dir.path().join("n.gif"));
         write_gif(&one, 1, 50);
         write_gif(&many, 3, 50);
-        assert!(!is_animated(&one, Format::Gif));
-        assert!(is_animated(&many, Format::Gif));
+        assert_eq!(animated(&one, Format::Gif), None);
+        assert_eq!(animated(&many, Format::Gif), Some(Format::Gif));
+    }
+
+    #[test]
+    fn an_animation_under_another_name_animates_as_what_it_is() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let dir = tempfile::tempdir().unwrap();
+        let gif = dir.path().join("a.gif");
+        write_gif(&gif, 3, 50);
+        for (from, format, real) in [
+            (fixtures.join("anim3.webp"), Format::Webp, Format::Webp),
+            (fixtures.join("anim2.png"), Format::Png, Format::Png),
+            (gif, Format::Gif, Format::Gif),
+        ] {
+            let ms = loop_ms(&from, format);
+            assert!(ms.is_some());
+            for (name, named) in [("x.gif", Format::Gif), ("x.webp", Format::Webp), ("x.apng", Format::Png), ("x.png", Format::Png)] {
+                let p = dir.path().join(name);
+                std::fs::copy(&from, &p).unwrap();
+                assert_eq!(animated(&p, named), Some(real), "{} as {name}", from.display());
+                assert_eq!(loop_ms(&p, named), ms, "{} as {name}", from.display());
+                let msgs = collect(&start(&p, real, (100, 100), 1 << 20, None), usize::MAX);
+                assert!(matches!(msgs.last(), Some(Msg::LoopEnd { frames: 2.. })), "{} as {name}", from.display());
+            }
+        }
+        // Stills stay stills, whatever their name: a GIF of one frame, a
+        // PNG and a WebP without the animation flag.
+        let one = dir.path().join("1.gif");
+        write_gif(&one, 1, 50);
+        let png = dir.path().join("s.png");
+        image::RgbImage::new(2, 2).save(&png).unwrap();
+        let webp = dir.path().join("s.webp");
+        image::RgbaImage::new(2, 2).save(&webp).unwrap();
+        for from in [one, png, webp] {
+            for (name, named) in [("y.gif", Format::Gif), ("y.webp", Format::Webp), ("y.png", Format::Png)] {
+                let p = dir.path().join(name);
+                std::fs::copy(&from, &p).unwrap();
+                assert_eq!(animated(&p, named), None, "{} as {name}", from.display());
+                assert_eq!(loop_ms(&p, named), None, "{} as {name}", from.display());
+            }
+        }
+        // Other formats are never read.
+        assert_eq!(animated(&dir.path().join("x.gif"), Format::Jpeg), None);
     }
 
     #[test]
@@ -560,7 +626,7 @@ mod tests {
     #[test]
     fn animated_webp_through_libwebp() {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/anim3.webp");
-        assert!(is_animated(&p, Format::Webp));
+        assert_eq!(animated(&p, Format::Webp), Some(Format::Webp));
         let s = start(&p, Format::Webp, (100, 100), 1 << 20, None);
         let msgs = collect(&s, usize::MAX);
         let frames: Vec<&Frame> = msgs.iter().filter_map(|m| if let Msg::Frame(f) = m { Some(f) } else { None }).collect();

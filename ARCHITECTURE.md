@@ -60,7 +60,9 @@ the first slide is known once the folders on the way down to it have been
 read. For the other orders, the saved position (the file path) is registered
 up front and shown at once. Scanning never opens files, because opening is
 what is slow under antivirus and what downloads cloud placeholders. The file
-type comes from the extension, and the decoder checks the contents. The
+type comes from the extension, and the decoder checks the contents: a GIF,
+WebP or PNG file decodes and animates as whichever of the three its first
+bytes say, as WebP saved under a `.gif` name does in a browser. The
 one exception is the media filter: whether a GIF, WebP or PNG animates is in
 its headers, so while a filter shows images or animations but not both,
 `collection/probe.rs` reads them on a thread of its own and refiles what the
@@ -332,7 +334,8 @@ common change has one place to start:
 - list parsing (encodings and code pages, cleaned and relative lines);
 - decoders (orientation in every container, scaled JPEG, size limits, big
   JPEG XL photos one at a time and what each colour type costs,
-  animations and their loop lengths, truncated and damaged files);
+  animations and their loop lengths, also under another format's name,
+  truncated and damaged files);
 - the big-decode turn: held by another process through the lock file,
   taken in turns by two processes and in line by four, the process first
   in line going first unless it ends, a loader no longer asking leaving
