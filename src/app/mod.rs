@@ -187,8 +187,10 @@ pub struct App {
     /// brings it to the front does only that.
     focused: bool,
     focused_at: Option<Instant>,
-    /// The last left press or tap, which the next may make a double click.
+    /// The last left press or tap, which the next may make a double click,
+    /// and how soon (see `double_click_time`).
     last_click: Option<Click>,
+    double_click: Duration,
     /// A left press, and a finger, that go nowhere until let go (see
     /// `Click::away`).
     ignored_press: bool,
@@ -227,8 +229,8 @@ const WHEEL_MAX_STEPS: u32 = 5;
 /// A press this soon after the window got the focus is the click that
 /// brought it to the front.
 const ACTIVATION: Duration = Duration::from_millis(250);
-/// Two left clicks this close in time and place are a double click.
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// Two left clicks this close in place (points), and in time (see
+/// `double_click_time`), are a double click.
 const DOUBLE_CLICK_SLOP: f32 = 6.0;
 /// A touch that moves less than this (points), this briefly, is a tap.
 const TAP_SLOP: f32 = 10.0;
@@ -261,15 +263,16 @@ impl Click {
         Click { at, pos: None, hit: Hit::Control, away: true }
     }
 
-    /// Whether a press at `at`, `pos` is the next of this one's burst: soon
-    /// after it, and close to it unless the window moved since.
-    fn followed_by(&self, at: Instant, pos: Option<egui::Pos2>) -> bool {
+    /// Whether a press at `at`, `pos` is the next of this one's burst: within
+    /// the double-click time of it, and close to it unless the window moved
+    /// since.
+    fn followed_by(&self, at: Instant, pos: Option<egui::Pos2>, within: Duration) -> bool {
         let near = match (self.pos, pos) {
             (None, _) => true,
             (Some(a), Some(b)) => (b - a).length() < DOUBLE_CLICK_SLOP,
             (Some(_), None) => false,
         };
-        at.duration_since(self.at) < DOUBLE_CLICK && near
+        at.duration_since(self.at) < within && near
     }
 }
 
@@ -344,6 +347,7 @@ impl App {
             focused: true,
             focused_at: None,
             last_click: None,
+            double_click: double_click_time(),
             ignored_press: false,
             ignored_finger: None,
             finger: None,
@@ -695,6 +699,9 @@ impl App {
             }
         };
         gfx.egui.set_visuals(egui::Visuals::dark());
+        // Double clicks on the bars and the recent list count by the same time.
+        let double_click = self.double_click.as_secs_f64();
+        gfx.egui.options_mut(|o| o.input_options.max_double_click_delay = double_click);
         gfx.window.set_ime_allowed(false);
         #[cfg(windows)]
         if let Some(p) = &place {
@@ -1031,7 +1038,7 @@ impl App {
         };
         if button == MouseButton::Left {
             let zoomed = v.as_ref().is_some_and(|v| v.view.zoom > 1.0);
-            match left_press(&mut self.last_click, v, Instant::now(), pos, hit) {
+            match left_press(&mut self.last_click, v, Instant::now(), pos, hit, self.double_click) {
                 Pressed::Double => self.run(Cmd::Fullscreen, event_loop),
                 Pressed::Picture if zoomed => self.panning = self.cursor,
                 _ => {}
@@ -1098,7 +1105,7 @@ impl App {
         match event {
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 let pos = self.cursor.map(|c| self.points(c));
-                self.ignored_press = lands_away(&mut self.last_click, Instant::now(), pos);
+                self.ignored_press = lands_away(&mut self.last_click, Instant::now(), pos, self.double_click);
                 self.ignored_press
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
@@ -1106,7 +1113,7 @@ impl App {
             }
             WindowEvent::Touch(t) if t.phase == TouchPhase::Started => {
                 let pos = self.points(t.location);
-                let away = touch_down(&mut self.last_click, Instant::now(), pos);
+                let away = touch_down(&mut self.last_click, Instant::now(), pos, self.double_click);
                 if away {
                     self.ignored_finger = Some(t.id);
                 }
@@ -1182,21 +1189,29 @@ impl App {
 }
 
 /// A left press at `pos` (points) that hit `hit`, on the slideshow `v` or
-/// on the start screen, as the slideshow takes it.  Soon after the last
-/// press and close to it, it is the second of a double click.  On the
-/// picture, that toggles fullscreen and leaves the slide as it is, video
-/// and clock included, whether the first press hit the picture or only
-/// brought the window to the front or closed a menu; the rest of the burst
-/// goes nowhere, as the window moved under it.  A burst that began on a
-/// control (or with a tap) does nothing here, however long it goes on.
+/// on the start screen, as the slideshow takes it.  Within the double-click
+/// time `within` of the last press and close to it, it is the second of a
+/// double click.  On the picture, that toggles fullscreen and leaves the
+/// slide as it is, video and clock included, whether the first press hit
+/// the picture or only brought the window to the front or closed a menu;
+/// the rest of the burst goes nowhere, as the window moved under it.  A
+/// burst that began on a control (or with a tap) does nothing here, however
+/// long it goes on.
 ///
-/// A single press on the picture steps back, but only once the time for a
-/// second press has passed, so that a double click never shows the slide
-/// before for a moment and then starts this one over.  Zoomed in, it pans
-/// instead.  A press on a control calls off a step still waiting: the
-/// user has moved on.
-fn left_press(last: &mut Option<Click>, v: Option<&mut Viewer>, at: Instant, pos: Option<egui::Pos2>, hit: Hit) -> Pressed {
-    let first = last.take().filter(|c| c.followed_by(at, pos));
+/// A single press on the picture steps back, but only once `within` has
+/// passed, so that a double click never shows the slide before for a
+/// moment and then starts this one over.  Zoomed in, it pans instead.  A
+/// press on a control calls off a step still waiting: the user has moved
+/// on.
+fn left_press(
+    last: &mut Option<Click>,
+    v: Option<&mut Viewer>,
+    at: Instant,
+    pos: Option<egui::Pos2>,
+    hit: Hit,
+    within: Duration,
+) -> Pressed {
+    let first = last.take().filter(|c| c.followed_by(at, pos, within));
     match (first.map(|c| c.hit), v) {
         (Some(Hit::Control), _) => {
             *last = pos.map(|pos| Click { at, pos: Some(pos), hit: Hit::Control, away: false });
@@ -1213,7 +1228,7 @@ fn left_press(last: &mut Option<Click>, v: Option<&mut Viewer>, at: Instant, pos
             match (hit, v) {
                 (Hit::Picture, Some(v)) => {
                     if v.view.zoom <= 1.0 {
-                        v.step_back_at(at + DOUBLE_CLICK);
+                        v.step_back_at(at + within);
                     }
                     Pressed::Picture
                 }
@@ -1286,8 +1301,8 @@ fn answered(last: &mut Option<Click>, at: Instant) {
 /// `lands_away`).  If not, it is remembered: a tap acts by itself, on a
 /// control or in `App::on_touch`, so a press that follows it in a burst
 /// does nothing more.
-fn touch_down(last: &mut Option<Click>, at: Instant, pos: egui::Pos2) -> bool {
-    if lands_away(last, at, Some(pos)) {
+fn touch_down(last: &mut Option<Click>, at: Instant, pos: egui::Pos2, within: Duration) -> bool {
+    if lands_away(last, at, Some(pos), within) {
         return true;
     }
     *last = Some(Click { at, pos: Some(pos), hit: Hit::Control, away: false });
@@ -1295,15 +1310,30 @@ fn touch_down(last: &mut Option<Click>, at: Instant, pos: egui::Pos2) -> bool {
 }
 
 /// Whether a left press or a tap at `at`, `pos` goes nowhere: it comes in a
-/// burst after a click that took away what it hit (see `Click::away`).  The
-/// burst goes on from it, so a triple click is one burst too.
-fn lands_away(last: &mut Option<Click>, at: Instant, pos: Option<egui::Pos2>) -> bool {
-    let Some(c) = last.as_mut().filter(|c| c.away && c.followed_by(at, pos)) else { return false };
+/// burst (each press within `within` of the one before) after a click that
+/// took away what it hit (see `Click::away`).  The burst goes on from it,
+/// so a triple click is one burst too.
+fn lands_away(last: &mut Option<Click>, at: Instant, pos: Option<egui::Pos2>, within: Duration) -> bool {
+    let Some(c) = last.as_mut().filter(|c| c.away && c.followed_by(at, pos, within)) else { return false };
     c.at = at;
     if pos.is_some() {
         c.pos = pos;
     }
     true
+}
+
+/// How soon a second click makes a double click: on Windows, the time set
+/// in the system's mouse settings, within the 200 to 900 ms they offer;
+/// elsewhere 400 ms.
+fn double_click_time() -> Duration {
+    #[cfg(windows)]
+    {
+        // SAFETY: no arguments, and it cannot fail.
+        let ms = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+        Duration::from_millis(u64::from(ms).clamp(200, 900))
+    }
+    #[cfg(not(windows))]
+    Duration::from_millis(400)
 }
 
 /// The window's icon.  On Windows, the exe's (build.rs puts it there in
@@ -1642,12 +1672,14 @@ mod tests {
     use egui::pos2;
     use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
-    use super::{
-        Cmd, DOUBLE_CLICK, Hit, Pressed, answered, closed_menu, lands_away, left_press, takes_away, tap_action, took_away, touch_down,
-    };
+    use super::{Cmd, Hit, Pressed, answered, closed_menu, lands_away, left_press, takes_away, tap_action, took_away, touch_down};
     use crate::app::viewer::Action;
     use crate::app::viewer::tests::{folder, name, scanned, shown, viewer};
     use crate::collection::Sort;
+
+    /// The double-click time the tests are written for, whatever the
+    /// system's.
+    const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
     #[test]
     fn a_double_click_leaves_the_slide_its_clock_and_its_pause() {
@@ -1661,11 +1693,11 @@ mod tests {
             let mut last = None;
             let (clock, elapsed) = (v.shown_at, v.paused_elapsed());
             let t = Instant::now();
-            assert_eq!(left_press(&mut last, Some(&mut v), t, Some(pos2(300.0, 200.0)), Hit::Picture), Pressed::Picture);
+            assert_eq!(left_press(&mut last, Some(&mut v), t, Some(pos2(300.0, 200.0)), Hit::Picture, DOUBLE_CLICK), Pressed::Picture);
             // Nothing moves while a second click may still come.
             v.pump(None, t + DOUBLE_CLICK / 2);
             assert_eq!(name(&v), "b.png");
-            let second = left_press(&mut last, Some(&mut v), t + DOUBLE_CLICK / 2, Some(pos2(302.0, 201.0)), Hit::Picture);
+            let second = left_press(&mut last, Some(&mut v), t + DOUBLE_CLICK / 2, Some(pos2(302.0, 201.0)), Hit::Picture, DOUBLE_CLICK);
             assert_eq!(second, Pressed::Double);
             v.pump(None, t + DOUBLE_CLICK * 3);
             assert_eq!((name(&v).as_str(), v.shown_at, v.paused_elapsed(), v.paused), ("b.png", clock, elapsed, paused));
@@ -1826,23 +1858,23 @@ mod tests {
                     Press(hit, ms, x) => {
                         v.pump(None, at(ms));
                         let pos = Some(pos2(x, 200.0));
-                        if !lands_away(&mut last, at(ms), pos) {
-                            toggled ^= left_press(&mut last, Some(&mut v), at(ms), pos, hit) == Pressed::Double;
+                        if !lands_away(&mut last, at(ms), pos, DOUBLE_CLICK) {
+                            toggled ^= left_press(&mut last, Some(&mut v), at(ms), pos, hit, DOUBLE_CLICK) == Pressed::Double;
                         }
                         end = at(ms);
                     }
                     Aimed(ms, x, reaches) => {
                         v.pump(None, at(ms));
                         let pos = Some(pos2(x, 200.0));
-                        let nowhere = lands_away(&mut last, at(ms), pos);
+                        let nowhere = lands_away(&mut last, at(ms), pos, DOUBLE_CLICK);
                         assert_eq!(!nowhere, reaches, "row {row} at {ms} ms");
                         if !nowhere {
-                            left_press(&mut last, Some(&mut v), at(ms), pos, Control);
+                            left_press(&mut last, Some(&mut v), at(ms), pos, Control, DOUBLE_CLICK);
                         }
                         end = at(ms);
                     }
                     StartScreen(ms, x) => {
-                        assert_eq!(left_press(&mut last, None, at(ms), Some(pos2(x, 200.0)), Control), Pressed::Other);
+                        assert_eq!(left_press(&mut last, None, at(ms), Some(pos2(x, 200.0)), Control, DOUBLE_CLICK), Pressed::Other);
                         end = at(ms);
                     }
                     Clicked(cmd) => {
@@ -1857,7 +1889,7 @@ mod tests {
                     }
                     Tap(ms, x) | TapControl(ms, x) => {
                         v.pump(None, at(ms));
-                        if !touch_down(&mut last, at(ms), pos2(x, 200.0))
+                        if !touch_down(&mut last, at(ms), pos2(x, 200.0), DOUBLE_CLICK)
                             && matches!(input, Tap(..))
                             && let Some(a) = tap_action(x, 1280.0, true)
                         {

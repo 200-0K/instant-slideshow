@@ -91,7 +91,7 @@ that can be played opens, with a note saying so.
 | Input | Action |
 | --- | --- |
 | Right arrow, right click, wheel down | Next slide |
-| Left arrow, left click, wheel up | Previous slide (a click waits a moment, in case it is a double-click) |
+| Left arrow, left click, wheel up | Previous slide (a click waits a moment, in case it is a double-click; on Windows, the double-click speed set for the mouse) |
 | Space, middle click | Pause or resume |
 | Home / End | First / last slide |
 | Page Up / Page Down | 100 slides back / forward |
