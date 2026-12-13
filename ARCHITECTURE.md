@@ -170,8 +170,9 @@ so positions mean the same file in both.
   that changed, is read again in the background; the old playlist serves
   until the new one is swapped in. A rescan that finds the same files in
   the same order keeps the old playlist, so clients keep their version. One
-  during which a delete or undo landed is dropped, as its scan may have
-  read the folder before them; the next open scans again.
+  during which a delete or undo began or finished is dropped, as its scan
+  may have read the folder before the file left or came back; the next
+  open scans again.
 - **Access.** Every API call needs the token, given as `?k=`, the
   `X-Auth-Token` header or the cookie the page sets. Tokens are compared in
   constant time. Changes (POST) must carry a JSON body and must not come
