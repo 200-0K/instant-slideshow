@@ -261,9 +261,12 @@ common change has one place to start:
   sharper decodes, vector zoom steps and which files count as failed
   (`app/viewer.rs`), and an animation waiting for its decoder
   (`app/slides.rs`);
-- a double-click leaving the slide, its clock and its pause as they were,
-  and a single click stepping back once, after the double-click time
-  (`app/mod.rs`);
+- presses and what follows them, as a table: a double-click leaving the
+  slide, its clock and its pause as they were, also after a press that
+  only brought the window to the front or closed a menu; a single click
+  stepping back once, after the double-click time, or at once when
+  another move comes first; and the second press of a double-click on
+  Continue doing nothing in the slideshow it opened (`app/mod.rs`);
 - the controls taking the pointer only where they are drawn, and messages
   wrapped to the window, clear of each other (`app/chrome.rs`), and the
   start screen's help line staying in view however long the Recent list
