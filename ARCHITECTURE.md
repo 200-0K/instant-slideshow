@@ -205,10 +205,14 @@ so positions mean the same file in both.
   the time `ops::delete` noted before the delete. Such a copy into the home
   trash stays there, without its record, when the file then cannot be
   removed, so `ops::delete` first checks that the file's folder lets it go
-  (write and search rights, and the sticky bit), and removes whatever a
-  failed delete still left in the home trash. A failure is told by its
-  reason alone, after the file's name, never the trash crate's own text,
-  which repeats the paths; the log has it all.
+  (write and search rights, and the sticky bit). A failed rename leaves the
+  empty file that claimed the name, in the disk's own trash (`.Trash-$uid`
+  at the top of its mount, tried first) or the home one, so `ops::delete`
+  removes whatever a failed delete still left in either. The disk's trash
+  is looked for in each folder above the file's real path, rather than on
+  every mount, which may be asleep. A failure is told by its reason alone,
+  after the file's name, never the trash crate's own text, which repeats
+  the paths; the log has it all.
 - **Rescans.** A folder opened again after five minutes, or a list file
   that changed, is read again in the background; the old playlist serves
   until the new one is swapped in. A rescan that finds the same files in
@@ -306,8 +310,8 @@ common change has one place to start:
 - restoring from a trash on another filesystem or mount, with the file's
   own time, and a failed restore leaving nothing behind; a delete the
   file's folder refuses (or its sticky bit) never reaching the trash, what
-  a failed delete left in the trash removed, and trash errors said plainly
-  (`app/ops.rs`);
+  a failed delete left in the home trash or the disk's own removed, and
+  trash errors said plainly (`app/ops.rs`);
 - the server's range parsing, tokens and ids, deletes and undos across
   rescans, failed undos kept for another try, which rescans are swapped
   in, and a big conversion waiting for its turn without a place.

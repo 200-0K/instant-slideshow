@@ -207,31 +207,54 @@ fn to_trash(path: &Path) -> Result<(), trash::Error> {
 /// it there and then removing it.  When the file cannot be removed, the
 /// delete fails, yet the copy stays in the trash without its record, where
 /// no trash shows it: a video's worth of disk lost on every try.  (A rename
-/// that fails leaves the empty file that claimed the name.)  So a file its
-/// folder will not let go of is not handed to the trash, and whatever a
-/// failed delete still left in the home trash is removed.
+/// that fails leaves the empty file that claimed the name, in the disk's own
+/// trash or the home one.)  So a file its folder will not let go of is not
+/// handed to the trash, and whatever a failed delete still left in a trash
+/// is removed.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 fn to_trash(path: &Path) -> Result<(), trash::Error> {
-    to_trash_by(path, home_trash(), |path| trash::delete(path))
+    to_trash_by(path, trash_folders, |path| trash::delete(path))
 }
 
-/// `to_trash`, with `trash` the home trash and `delete` the trash crate's,
-/// or in tests one that fails as it can.
+/// `to_trash`, with `trashes` the trash folders a delete from a folder may
+/// use and `delete` the trash crate's, or in tests ones that fail as they
+/// can.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-fn to_trash_by(path: &Path, trash: Option<PathBuf>, delete: impl FnOnce(&Path) -> Result<(), trash::Error>) -> Result<(), trash::Error> {
+fn to_trash_by(
+    path: &Path,
+    trashes: impl FnOnce(&Path) -> Vec<PathBuf>,
+    delete: impl FnOnce(&Path) -> Result<(), trash::Error>,
+) -> Result<(), trash::Error> {
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     if let Err(source) = can_change(folder, path) {
         return Err(trash::Error::FileSystem { path: path.into(), source });
     }
     let since = SystemTime::now();
     let deleted = delete(path);
-    if deleted.is_err()
-        && path.symlink_metadata().is_ok()
-        && let Some(trash) = trash
-    {
-        clear_leftovers(&trash, path, since);
+    if deleted.is_err() && path.symlink_metadata().is_ok() {
+        for trash in trashes(folder) {
+            clear_leftovers(&trash, path, since);
+        }
     }
     deleted
+}
+
+/// The trash folders a delete from `folder` may use: the home trash, and
+/// the disk's own, `.Trash/$uid` or `.Trash-$uid` at the top of its mount,
+/// which the trash crate tries first.  That top is one of the folders above
+/// the folder's real path, so each of them is looked in, without touching
+/// other mounts, which may be asleep.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn trash_folders(folder: &Path) -> Vec<PathBuf> {
+    // SAFETY: no arguments, and it cannot fail.  The crate names the folders
+    // by the real user, as this does.
+    let uid = unsafe { libc::getuid() };
+    let real = folder.canonicalize().ok();
+    let disks = real
+        .iter()
+        .flat_map(|f| f.ancestors())
+        .flat_map(|top| [top.join(".Trash").join(uid.to_string()), top.join(format!(".Trash-{uid}"))]);
+    home_trash().into_iter().chain(disks).collect()
 }
 
 /// Whether this process may take `file` out of `folder`, as the system
@@ -704,7 +727,7 @@ mod tests {
         // Root may change it all the same.
         let root = std::fs::write(photos.join("probe"), b"").is_ok();
         if !root {
-            let e = to_trash_by(&photos.join("a.jpg"), None, |_| panic!("handed to the trash")).err().unwrap();
+            let e = to_trash_by(&photos.join("a.jpg"), |_| Vec::new(), |_| panic!("handed to the trash")).err().unwrap();
             assert_eq!(reason(&e), "Permission denied (os error 13)");
             assert_eq!(std::fs::read(photos.join("a.jpg")).unwrap(), b"picture");
         }
@@ -734,12 +757,17 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     #[test]
     fn what_a_failed_delete_left_in_the_trash_goes() {
-        let (trash, photos) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (trash, photos) = (trash.path(), photos.path());
+        let (trash, disk, photos) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (trash, disk, photos) = (trash.path(), disk.path(), photos.path());
         make_trash(trash);
+        make_trash(disk);
         let a = photos.join("a.jpg");
         std::fs::write(&a, b"picture").unwrap();
         let file = |name: &str| trash.join("files").join(name);
+        // In the disk's own trash, which is tried first: another file's,
+        // with its record, kept.
+        std::fs::write(disk.join("files/b.jpg"), b"other").unwrap();
+        trashed(disk, photos, "b.jpg");
         // Trashed before, with its record: kept.
         std::fs::write(file("a.jpg"), b"older").unwrap();
         trashed(trash, photos, "a.jpg");
@@ -748,15 +776,45 @@ mod tests {
         std::fs::File::options().write(true).open(file("a.jpg.2")).unwrap().set_modified(at(BEFORE)).unwrap();
         // Another file's, as new: kept.
         std::fs::write(file("b.jpg"), b"other").unwrap();
-        // The trash crate copies the file in, then cannot remove it.
+        // The trash crate claims the name in the disk's trash with an empty
+        // file, cannot rename the file over it and takes back only the
+        // record; then it copies the file into the home trash, and cannot
+        // remove it.
         let copied_in = |path: &Path| {
+            std::fs::File::create_new(disk.join("files/a.jpg")).unwrap();
             std::fs::copy(path, file("a.jpg.3")).unwrap();
             Err(trash::Error::FileSystem { path: path.into(), source: std::io::ErrorKind::PermissionDenied.into() })
         };
-        assert!(to_trash_by(&a, Some(trash.into()), copied_in).is_err());
+        let trashes = |_: &Path| vec![trash.to_path_buf(), disk.to_path_buf()];
+        assert!(to_trash_by(&a, trashes, copied_in).is_err());
         assert!(!file("a.jpg.3").exists(), "the copy goes");
+        assert!(!disk.join("files/a.jpg").exists(), "the empty file goes");
         assert!(file("a.jpg").exists() && file("a.jpg.2").exists() && file("b.jpg").exists());
+        assert!(disk.join("files/b.jpg").exists());
         assert_eq!(std::fs::read(&a).unwrap(), b"picture");
+    }
+
+    /// The disk's own trash is at the top of its mount, which is one of the
+    /// folders above the photos' real path, as the trash crate sees them.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn a_failed_delete_looks_in_the_disks_own_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(top.join("Photos")).unwrap();
+        std::os::unix::fs::symlink(top.join("Photos"), top.join("link")).unwrap();
+        // SAFETY: no arguments, and it cannot fail.
+        let uid = unsafe { libc::getuid() };
+        for folder in [top.join("Photos"), top.join("link")] {
+            let found = trash_folders(&folder);
+            assert!(home_trash().is_none_or(|home| found.contains(&home)));
+            for trash in
+                [top.join(format!(".Trash-{uid}")), top.join(".Trash").join(uid.to_string()), PathBuf::from(format!("/.Trash-{uid}"))]
+            {
+                assert!(found.contains(&trash), "{} not in {found:?}", trash.display());
+            }
+            assert!(!found.contains(&top.join(format!("link/.Trash-{uid}"))));
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
