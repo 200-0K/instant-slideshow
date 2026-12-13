@@ -54,6 +54,9 @@ winresource = { version = "0.1.34", default-features = false }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_Power", "Win32_UI_Shell"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5.19"
 

@@ -1964,6 +1964,7 @@ dependencies = [
  "jiff",
  "jpeg-decoder",
  "jxl-oxide",
+ "libc",
  "libloading",
  "libwebp-sys",
  "log",

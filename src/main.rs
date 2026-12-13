@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use clap::Parser;
-use winit::event_loop::EventLoop;
+use winit::event_loop::{EventLoop, EventLoopProxy};
 
 use instant_slideshow::app::{self, App, Launch, Options, source};
 use instant_slideshow::collection::Sort;
@@ -157,6 +157,7 @@ fn run(started: Instant) {
         Ok(l) => l,
         Err(e) => fatal(&format!("Cannot open a window: {e}")),
     };
+    end_on_signals(event_loop.create_proxy());
     let mut app = App::new(&event_loop, store, state, Options { bench: cli.bench }, started);
     // Scanning and decoding start before the window exists.
     app.launch(launch);
@@ -226,6 +227,57 @@ fn free_console() {
         CONSOLE.store(false, Ordering::Relaxed);
     }
 }
+
+/// SIGTERM (a logout, a shutdown, `kill`), SIGINT (Ctrl+C) and SIGHUP (the
+/// terminal closed) end the window as closing it does, so that where the
+/// slideshow got to is saved; a second one ends it at once.  One that was
+/// ignored when the slideshow started (`nohup`) stays ignored.  The handler
+/// only writes a byte, which a thread waiting for it passes on.
+#[cfg(unix)]
+fn end_on_signals(proxy: EventLoopProxy<app::UserEvent>) {
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicI32;
+
+    static NOTE: AtomicI32 = AtomicI32::new(-1);
+    extern "C" fn note(_: libc::c_int) {
+        // SAFETY: write is async-signal-safe, and the socket never blocks.
+        let _ = unsafe { libc::write(NOTE.load(Ordering::Relaxed), [0u8].as_ptr().cast(), 1) };
+    }
+    let ignored = |s| {
+        // SAFETY: only reads the signal's action.
+        unsafe {
+            let mut was: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(s, std::ptr::null(), &mut was) == 0 && was.sa_sigaction == libc::SIG_IGN
+        }
+    };
+    let signals: Vec<libc::c_int> = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP].into_iter().filter(|&s| !ignored(s)).collect();
+    let Ok((mut rx, tx)) = UnixStream::pair() else { return };
+    if tx.set_nonblocking(true).is_err() {
+        return;
+    }
+    NOTE.store(tx.into_raw_fd(), Ordering::Relaxed);
+    let caught = signals.clone();
+    let wait = move || {
+        if rx.read(&mut [0]).is_ok_and(|n| n > 0) {
+            for s in caught {
+                // SAFETY: back to the default action.
+                unsafe { libc::signal(s, libc::SIG_DFL) };
+            }
+            let _ = proxy.send_event(app::UserEvent::Quit);
+        }
+    };
+    if std::thread::Builder::new().name("signals".into()).spawn(wait).is_ok() {
+        for s in signals {
+            // SAFETY: the handler only writes to the socket.
+            unsafe { libc::signal(s, note as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn end_on_signals(_: EventLoopProxy<app::UserEvent>) {}
 
 /// A console of its own for `--serve` when its output would go nowhere
 /// (started from a shortcut): it shows the link, and closing it stops the

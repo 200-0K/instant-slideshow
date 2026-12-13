@@ -142,6 +142,10 @@ other's changes. The window also writes only what it changed:
   written, and the position only if the file still has the same random
   order, so a restart or a new slide time from a phone survives. A session
   removed elsewhere stays removed.
+- Checkpoints are written every 15 seconds and on leaving the slideshow or
+  quitting, which SIGTERM, SIGINT and SIGHUP do as closing the window does.
+  Windows ends a session without closing the window, so there the latest
+  checkpoint is what stays.
 - The start screen's settings are saved as the fields that changed
   (`Settings::apply_changes`), so a hand edit of another key survives, and a
   dragged slide time is saved once, when the drag ends.

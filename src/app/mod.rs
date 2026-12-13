@@ -96,6 +96,8 @@ pub struct Options {
 #[derive(Debug)]
 pub enum UserEvent {
     Wake,
+    /// End as closing the window does: the system asked (SIGTERM, say).
+    Quit,
 }
 
 /// Saves state on a thread of its own: an fsync can take tens of
@@ -1169,8 +1171,14 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, _: UserEvent) {
-        self.woken.store(false, Ordering::Release);
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Wake => self.woken.store(false, Ordering::Release),
+            UserEvent::Quit => {
+                log::info!("asked to quit");
+                self.quit(event_loop);
+            }
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
