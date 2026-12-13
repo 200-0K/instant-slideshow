@@ -55,6 +55,11 @@ const MAX_PLAYLISTS: usize = 8;
 const UNDO_DEPTH: usize = 20;
 /// A folder playlist is rescanned when opened again after this long.
 const FOLDER_REFRESH: Duration = Duration::from_secs(300);
+/// How many slides after the one on screen a position save makes sure are
+/// still there: more than a page shows before its next save, which goes out
+/// at least every few seconds while the slides move on (every five slides at
+/// half a second).
+const AHEAD: usize = 8;
 /// Converted pictures are scaled down to fit this (a phone needs no more).
 const CONVERT_BOUND: (u32, u32) = (3840, 3840);
 /// At most this many pictures are converted at once: one decode may take up
@@ -463,7 +468,6 @@ fn playlist_key(s: &Session) -> PlaylistKey {
 
 /// One session's slides in the desktop's order, shared by every request.
 struct Playlist {
-    source: PathBuf,
     kind: SourceKind,
     mask: u8,
     coll: Collection,
@@ -475,7 +479,7 @@ struct Playlist {
     /// Random, unique to this build: with `changes`, the playlist's version,
     /// which another site therefore cannot guess.
     generation: u64,
-    /// Deletes and undos since the build.
+    /// Deletes and undos since the build, and files found gone.
     changes: u32,
     /// Deletes finished since the build (their files left, or stayed): a
     /// rescan begun after a delete took its slide may have read the folder
@@ -485,9 +489,22 @@ struct Playlist {
     holds: HashMap<u32, u64>,
     /// A rescan is under way (see `with_playlist`).
     rebuilding: bool,
-    /// A file came back from the trash that this build never listed: scan
-    /// again at the next open, whatever the clock says.
+    /// A file came back from the trash that this build never listed, or
+    /// one it listed was found gone: scan again at the next open or
+    /// position save, whatever the clock says.
     rescan: bool,
+}
+
+/// Which playlists a request scans again (see `with_playlist`).
+#[derive(Clone, Copy, PartialEq)]
+enum Refresh {
+    /// None: the request only reads or changes the playlist.
+    No,
+    /// One known to have changed: its list file written again, or marked
+    /// to `rescan`.  A playing page's position saves, every few seconds.
+    Changed,
+    /// Also a folder scanned more than `FOLDER_REFRESH` ago: an open.
+    Open,
 }
 
 /// One position of a playlist, looked up.
@@ -510,12 +527,15 @@ impl Playlist {
         (self.generation, self.changes, self.settled)
     }
 
-    fn stale(&self) -> bool {
-        self.rescan
-            || match self.kind {
-                SourceKind::List => modified(&self.source) != self.stamp,
-                SourceKind::Folder => self.built.elapsed() > FOLDER_REFRESH,
-            }
+    /// Whether `refresh` scans the source again; `listed` is the list
+    /// file's time now.
+    fn stale(&self, refresh: Refresh, listed: Option<SystemTime>) -> bool {
+        refresh != Refresh::No
+            && (self.rescan
+                || match self.kind {
+                    SourceKind::List => listed != self.stamp,
+                    SourceKind::Folder => refresh == Refresh::Open && self.built.elapsed() > FOLDER_REFRESH,
+                })
     }
 
     fn total(&self) -> usize {
@@ -532,16 +552,14 @@ impl Playlist {
     }
 
     /// The file `item` named as `id` of build `generation`.  Unlike a
-    /// position, deletes and undos leave it alone, so a video's later byte
-    /// ranges still find it; only a new build makes it stale.
+    /// position, deletes and undos of other files leave it alone, so a
+    /// video's later byte ranges still find it; only a new build, or its own
+    /// file leaving, makes it stale.
     fn file(&self, generation: u64, id: u32) -> Result<(PathBuf, Format), ApiError> {
-        if generation != self.generation {
+        // Indexed: still listed, so not deleted or gone.  It also checks the
+        // id is in range before `matches` looks it up.
+        if generation != self.generation || !(self.coll.is_indexed(id) && self.coll.matches(id, self.mask)) {
             return Err(api(409, CHANGED));
-        }
-        // Indexed: still listed, so not deleted.  It also checks the id is
-        // in range before `matches` looks it up.
-        if !(self.coll.is_indexed(id) && self.coll.matches(id, self.mask)) {
-            return Err(api(404, format!("this file was moved to the {TRASH}")));
         }
         Ok((self.coll.path(id), self.coll.format(id)))
     }
@@ -593,6 +611,30 @@ impl Playlist {
             found
         };
         id.and_then(|id| self.coll.rank(id, self.mask))
+    }
+
+    /// The files a page shows from position `i` before its next save: the
+    /// one before, this one and the next `AHEAD`, of a folder (see
+    /// `forget`).  With the build they belong to.
+    fn near(&self, i: usize) -> (u64, Vec<(u32, PathBuf)>) {
+        let total = self.total();
+        let span = if self.kind == SourceKind::Folder { total.min(AHEAD + 2) } else { 0 };
+        let ids = (0..span).filter_map(|k| self.coll.at_rank((i + total - 1 + k) % total, self.mask));
+        (self.generation, ids.map(|id| (id, self.coll.path(id))).collect())
+    }
+
+    /// Take out a folder's file that another program deleted or moved, as a
+    /// delete of it here would: the version moves on, so pages reload, and
+    /// the folder is scanned again, for the file under a new name.  A list
+    /// keeps its missing files in their places, as the window does: what it
+    /// holds changes when the list file does.  Whether it was taken out.
+    fn forget(&mut self, generation: u64, id: u32) -> bool {
+        let out = self.kind == SourceKind::Folder && generation == self.generation && self.coll.is_indexed(id) && self.coll.remove(id);
+        if out {
+            self.changes += 1;
+            self.rescan = true;
+        }
+        out
     }
 
     /// Where the session resumes: its saved file if still there, else its
@@ -660,7 +702,6 @@ fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
     // A filter needs GIF, WebP and PNG files filed by what they are.
     coll.check_categories_now(s.mask());
     Ok(Playlist {
-        source: s.source.clone(),
         kind: s.kind,
         mask: s.mask(),
         start: src.start,
@@ -676,8 +717,8 @@ fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
     })
 }
 
-/// Run `f` on the session's playlist, built first if need be.  With
-/// `refresh`, one whose source may have changed is rescanned in the
+/// Run `f` on the session's playlist, built first if need be.  One whose
+/// source may have changed, as `refresh` asks, is rescanned in the
 /// background: a big folder takes a while, and until the new playlist is
 /// swapped in (see `adopt`) the old one serves.  The new version then makes
 /// clients reload, staying on the file they show.
@@ -685,9 +726,11 @@ fn with_playlist<T>(
     shared: &Shared,
     s: &Session,
     settings: &Settings,
-    refresh: bool,
+    refresh: Refresh,
     f: impl FnOnce(&mut Playlist) -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
+    // Before the playlist is locked: a slow drive holds up only this request.
+    let listed = if refresh != Refresh::No && s.kind == SourceKind::List { modified(&s.source) } else { None };
     let key = playlist_key(s);
     let slot = {
         let mut cache = lock(&shared.playlists);
@@ -705,7 +748,7 @@ fn with_playlist<T>(
     let mut p = lock_slot(&slot);
     match p.as_mut() {
         None => *p = Some(build(s, settings)?),
-        Some(old) if refresh && !old.rebuilding && old.stale() => {
+        Some(old) if !old.rebuilding && old.stale(refresh, listed) => {
             old.rebuilding = true;
             let since = old.since();
             let (slot, s, settings) = (slot.clone(), s.clone(), settings.clone());
@@ -809,7 +852,7 @@ fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // A reload after the mapping changed names the slide on screen, so it
     // stays on that file rather than its position.
     let anchor = if args.0.contains_key("i") { on_screen(&s, args)? } else { s.clone() };
-    let (total, index, version) = with_playlist(shared, &s, &settings, true, |p| Ok((p.total(), p.resume(&anchor), p.version())))?;
+    let (total, index, version) = with_playlist(shared, &s, &settings, Refresh::Open, |p| Ok((p.total(), p.resume(&anchor), p.version())))?;
     Ok(json_reply(
         200,
         &json!({
@@ -836,15 +879,24 @@ fn on_screen(s: &Session, args: &Args) -> Result<Session, ApiError> {
 fn item(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
     let i = args.index()?;
-    let sl = with_playlist(shared, &s, &settings, false, |p| p.at(i, args.str("v")))?;
+    let sl = with_playlist(shared, &s, &settings, Refresh::No, |p| p.at(i, args.str("v")))?;
+    let exists = sl.path.is_file();
+    // Another program deleted or moved it: it leaves a folder's slideshow,
+    // with any others gone near it, and the page reloads.
+    if !exists && ops::gone(&sl.path) {
+        let near = with_playlist(shared, &s, &settings, Refresh::No, |p| Ok(p.near(i)))?;
+        if forget_gone(shared, &s, &settings, near)? {
+            return Err(api(409, CHANGED));
+        }
+    }
     // An animation holds its slide for one full loop (the client shows the
     // slide for whichever is longer, this or the slide time).  Read once,
     // outside the playlist's lock: a GIF is read to its end.
-    let cached = with_playlist(shared, &s, &settings, false, |p| Ok(p.holds.get(&sl.id).copied()))?;
+    let cached = with_playlist(shared, &s, &settings, Refresh::No, |p| Ok(p.holds.get(&sl.id).copied()))?;
     let hold = cached.unwrap_or_else(|| {
         // A decoder bug must cost the loop length, not the request.
         let ms = std::panic::catch_unwind(|| anim::loop_ms(&sl.path, sl.format)).ok().flatten().unwrap_or(0);
-        let _ = with_playlist(shared, &s, &settings, false, |p| Ok(p.holds.insert(sl.id, ms)));
+        let _ = with_playlist(shared, &s, &settings, Refresh::No, |p| Ok(p.holds.insert(sl.id, ms)));
         ms
     });
     Ok(json_reply(
@@ -853,7 +905,7 @@ fn item(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
             "i": i,
             "name": sl.path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
             "path": sl.path.to_string_lossy(),
-            "exists": sl.path.is_file(),
+            "exists": exists,
             "hold_ms": hold,
             "kind": if sl.format.is_video() { "video" } else { "image" },
             // Where `media` finds its picture or video.
@@ -888,9 +940,14 @@ fn native_type(path: &Path, format: Format) -> Option<&'static str> {
 fn media(shared: &Shared, req: &Request, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
     let (generation, id) = args.file()?;
-    let (path, format) = with_playlist(shared, &s, &settings, false, |p| p.file(generation, id))?;
+    let (path, format) = with_playlist(shared, &s, &settings, Refresh::No, |p| p.file(generation, id))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let file = File::open(&path).map_err(|_| api(404, format!("file not found: {name}")))?;
+    let Ok(file) = File::open(&path) else {
+        // Another program deleted or moved it: it leaves a folder's
+        // slideshow, and the page reloads.
+        let left = left_folder(&s, &path) && with_playlist(shared, &s, &settings, Refresh::No, |p| Ok(p.forget(generation, id)))?;
+        return Err(if left { api(409, CHANGED) } else { api(404, format!("file not found: {name}")) });
+    };
     let meta = file.metadata().map_err(|e| api(500, e.to_string()))?;
     let len = meta.len();
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
@@ -1122,14 +1179,14 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let i = args.index()?;
     // The version is required: a missing one never matches, so a delete
     // cannot land on whatever file the position names by now.
-    let sl = with_playlist(shared, &s, &settings, false, |p| p.take(i, args.str("v").unwrap_or("")))?;
+    let sl = with_playlist(shared, &s, &settings, Refresh::No, |p| p.take(i, args.str("v").unwrap_or("")))?;
     // Trashed outside the playlist's lock: the Recycle Bin can be slow.
     let trashed = ops::delete(&sl.path);
     // A file another program deleted or moved meanwhile leaves the
     // slideshow all the same, with nothing to undo, as in the window.
     let gone = trashed.is_err() && ops::gone(&sl.path);
     let finished =
-        with_playlist(shared, &s, &settings, false, |p| Ok((p.finish_delete(&sl, trashed.is_ok() || gone), p.total(), p.version())));
+        with_playlist(shared, &s, &settings, Refresh::No, |p| Ok((p.finish_delete(&sl, trashed.is_ok() || gone), p.total(), p.version())));
     let undo = match &trashed {
         Ok(()) => {
             log::info!("moved to the trash: {}", sl.path.display());
@@ -1191,7 +1248,7 @@ fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
         return Ok(json_reply(500, &json!({ "error": e.message })));
     }
     log::info!("restored from the trash: {}", d.path.display());
-    with_playlist(shared, &s, &settings, false, |p| {
+    with_playlist(shared, &s, &settings, Refresh::No, |p| {
         let index = p.finish_undo(&d);
         Ok(json_reply(200, &json!({ "ok": true, "total": p.total(), "index": index, "version": p.version() })))
     })
@@ -1201,21 +1258,36 @@ fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
 /// The page names the file it shows (`at`) besides its position (`i`), as
 /// its numbering may be behind another device's delete: the file is saved
 /// where it is now, or the position if it is not listed.  The answer's
-/// version tells the page whether its numbering is behind.
+/// version tells the page whether its numbering is behind.  A playing page
+/// saves every few seconds, so each save also looks for what changed: a
+/// list file written again, and files another program deleted or moved
+/// among those the page shows next (`Playlist::near`).
 fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
     let anchor = on_screen(&s, args)?;
-    let (path, i, total, version) = with_playlist(shared, &s, &settings, false, |p| {
-        let total = p.total();
-        if total == 0 {
-            return Err(api(404, "the slideshow is empty"));
-        }
+    let near = with_playlist(shared, &s, &settings, Refresh::Changed, |p| Ok(p.near(p.resume(&anchor))))?;
+    forget_gone(shared, &s, &settings, near)?;
+    let (path, i, total, version) = with_playlist(shared, &s, &settings, Refresh::No, |p| {
         let i = p.resume(&anchor);
-        Ok((p.at(i, None)?.path, i, total, p.version()))
+        Ok((p.at(i, None).ok().map(|sl| sl.path), i, p.total(), p.version()))
     })?;
-    let duration = args.0.get("duration").and_then(Value::as_f64);
+    // Nothing left to save a place in; the version tells the page.
+    let Some(path) = path else { return Ok(json_reply(200, &json!({ "ok": false, "index": 0, "total": 0, "version": version }))) };
+    let duration = args.0.get("duration").and_then(Value::as_f64).map(store::clamp_duration);
     let mut found = false;
     shared.store.edit(|st| {
+        let same = |x: &Session| {
+            x.same_as(&s.source, s.sort)
+                && x.last_path.as_ref() == Some(&path)
+                && (x.last_index, x.total) == (Some(i), Some(total))
+                && duration.is_none_or(|d| d == x.duration)
+        };
+        // A page in a short loop sends the same save every few seconds, for
+        // the answer: nothing to write when it is the most recent already.
+        if st.recents.first().is_some_and(same) {
+            found = true;
+            return;
+        }
         // Watching makes it the most recent, as in the window: Continue and
         // --last resume the slideshow watched last, wherever that was.
         if let Some(x) = st.touch(&s.source, s.sort) {
@@ -1223,12 +1295,32 @@ fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
             x.last_index = Some(i);
             x.total = Some(total);
             if let Some(d) = duration {
-                x.duration = store::clamp_duration(d);
+                x.duration = d;
             }
             found = true;
         }
     });
     Ok(json_reply(200, &json!({ "ok": found, "index": i, "total": total, "version": version })))
+}
+
+/// Take out of the session's playlist the files of `near` (see
+/// `Playlist::near`) that another program deleted or moved.  They are
+/// looked for outside the playlist's lock, as a drive can be slow.  Whether
+/// any left.
+fn forget_gone(shared: &Shared, s: &Session, settings: &Settings, near: (u64, Vec<(u32, PathBuf)>)) -> Result<bool, ApiError> {
+    let (generation, files) = near;
+    let gone: Vec<u32> = files.into_iter().filter(|(_, path)| left_folder(s, path)).map(|(id, _)| id).collect();
+    if gone.is_empty() {
+        return Ok(false);
+    }
+    with_playlist(shared, s, settings, Refresh::No, |p| Ok(gone.into_iter().filter(|&id| p.forget(generation, id)).count() > 0))
+}
+
+/// Whether another program deleted or moved `path` out of the session's
+/// folder, which is still there: one whose drive was unplugged, or whose
+/// share is down, has not lost its files.
+fn left_folder(s: &Session, path: &Path) -> bool {
+    ops::gone(path) && s.source.is_dir()
 }
 
 // --- HTTP helpers ----------------------------------------------------------------
@@ -1491,7 +1583,6 @@ mod tests {
         coll.apply(Msg::Paths { first_seq: 0, paths: paths.iter().map(|p| (p.to_string(), 0)).collect() });
         coll.apply(Msg::Done);
         Playlist {
-            source: PathBuf::from("/nowhere/list.txt"),
             kind: SourceKind::List,
             mask: ALL_CATEGORIES,
             coll,
@@ -1523,8 +1614,10 @@ mod tests {
         p.finish_delete(&first, true);
         // The video moved from position 1 to 0, but its address still holds.
         assert_eq!(p.file(7, video.id).ok().map(|(path, _)| path), Some(PathBuf::from("/m/b.mp4")));
-        assert_eq!(p.file(7, first.id).err().map(|e| e.0), Some(404));
-        assert_eq!(p.file(7, 999).err().map(|e| e.0), Some(404));
+        // The deleted file's own address makes the page reload, as one of
+        // another build does.
+        assert_eq!(p.file(7, first.id).err().map(|e| e.0), Some(409));
+        assert_eq!(p.file(7, 999).err().map(|e| e.0), Some(409));
         assert_eq!(p.file(8, video.id).err().map(|e| e.0), Some(409));
     }
 
@@ -1559,9 +1652,9 @@ mod tests {
         // A build whose scan missed it while it was in the trash: the next
         // open scans again.
         let mut later = listed(&["/m/a.jpg", "/m/c.jpg"], 3);
-        assert!(!later.stale());
+        assert!(!later.stale(Refresh::Changed, None));
         assert_eq!(later.finish_undo(&deleted(&sl, left)), None);
-        assert!(later.stale());
+        assert!(later.stale(Refresh::Changed, None));
     }
 
     #[test]
@@ -1671,7 +1764,7 @@ mod tests {
         // Another device deletes b.jpg.
         let (s, settings) = session(&shared, &Args(args(json!({})).as_object().unwrap().clone())).ok().unwrap();
         let v = before["version"].as_str().unwrap();
-        with_playlist(&shared, &s, &settings, false, |p| {
+        with_playlist(&shared, &s, &settings, Refresh::No, |p| {
             let sl = p.take(1, v)?;
             p.finish_delete(&sl, true);
             Ok(())
@@ -1692,6 +1785,142 @@ mod tests {
             assert_eq!(saved["index"], json!(2));
             assert_eq!(session(&shared.store.load()), Some((Some(photos.join("d.jpg")), Some(2), Some(3))));
         }
+    }
+
+    /// The playlist's version, once a rescan begun meanwhile is in.
+    fn settled_version(shared: &Shared, args: &Value) -> Value {
+        let (s, settings) = session(shared, &Args(args.as_object().unwrap().clone())).ok().unwrap();
+        for _ in 0..500 {
+            let (busy, version) = with_playlist(shared, &s, &settings, Refresh::No, |p| Ok((p.rebuilding, p.version()))).ok().unwrap();
+            if !busy {
+                return json!(version);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the rescan did not finish");
+    }
+
+    #[test]
+    fn files_gone_elsewhere_leave_before_a_page_shows_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg"];
+        let (shared, photos) = serving(dir.path(), &files);
+        let id = json!({ "id": encode_id(&photos), "sort": "name" });
+        let with = |more: Value| {
+            let mut args = id.clone();
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            args
+        };
+        let (_, before) = call(playlist_info, &shared, id.clone());
+        // The window trashes d.jpg, and a file manager renames c.jpg, while a
+        // page that has every slide shows b.jpg.
+        std::fs::remove_file(photos.join("d.jpg")).unwrap();
+        std::fs::rename(photos.join("c.jpg"), photos.join("z.jpg")).unwrap();
+        let (_, saved) = call(save_position, &shared, with(json!({ "i": 1, "at": photos.join("b.jpg") })));
+        assert_ne!(saved["version"], before["version"], "the page reloads");
+        assert_eq!((&saved["index"], &saved["total"]), (&json!(1), &json!(4)));
+        // The next save scans the folder again, for the new name.
+        call(save_position, &shared, with(json!({ "i": 1, "at": photos.join("b.jpg") })));
+        let (_, now) = call(playlist_info, &shared, with(json!({ "v": settled_version(&shared, &id) })));
+        assert_eq!(now["total"], json!(5));
+        // A page that showed d.jpg from its cache saves the file now at its
+        // position, never the one in the trash.
+        call(save_position, &shared, with(json!({ "i": 3, "at": photos.join("d.jpg") })));
+        let last = shared.store.load().find(&photos, Sort::Name).and_then(|s| s.last_path.clone());
+        assert_eq!(last, Some(photos.join("f.jpg")));
+        // One the page asks for makes it reload.
+        std::fs::remove_file(photos.join("e.jpg")).unwrap();
+        let v = settled_version(&shared, &id);
+        assert_eq!(call(item, &shared, with(json!({ "i": 2, "v": v }))).0, 409);
+        let (_, f) = call(item, &shared, with(json!({ "i": 2, "v": settled_version(&shared, &id) })));
+        assert_eq!(f["name"], json!("f.jpg"));
+        // So does one it loads (as `media` finds it gone), and its address
+        // then makes the page reload too.
+        std::fs::remove_file(photos.join("f.jpg")).unwrap();
+        let (s, settings) = session(&shared, &Args(id.as_object().unwrap().clone())).ok().unwrap();
+        let (g, f) = (u64::from_str_radix(f["g"].as_str().unwrap(), 16).unwrap(), f["f"].as_u64().unwrap() as u32);
+        let file = |p: &mut Playlist| p.file(g, f).map(|(path, _)| path);
+        let left = with_playlist(&shared, &s, &settings, Refresh::No, |p| Ok(left_folder(&s, &file(p)?) && p.forget(g, f)));
+        assert_eq!(left.ok(), Some(true));
+        assert_eq!(with_playlist(&shared, &s, &settings, Refresh::No, |p| file(p)).err().map(|e| e.0), Some(409));
+    }
+
+    #[test]
+    fn a_list_keeps_its_missing_files_and_follows_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg", "c.jpg"]);
+        let list = dir.path().join("list.txt");
+        let write = |names: &[&str], at: SystemTime| {
+            std::fs::write(&list, names.iter().map(|n| format!("{}\n", photos.join(n).display())).collect::<String>()).unwrap();
+            File::options().write(true).open(&list).unwrap().set_modified(at).unwrap();
+        };
+        let then = SystemTime::now() - Duration::from_secs(60);
+        write(&["a.jpg", "b.jpg", "c.jpg"], then);
+        shared.store.edit(|st| st.upsert(Session::new(list.clone(), SourceKind::List, Sort::Native, 5.0, false)));
+        let id = json!({ "id": encode_id(&list), "sort": "native" });
+        let with = |i: u64| {
+            let mut args = id.clone();
+            args.as_object_mut().unwrap().insert("i".into(), json!(i));
+            args
+        };
+        let (_, before) = call(playlist_info, &shared, id.clone());
+        // A missing file stays in its place, as in the window.
+        std::fs::remove_file(photos.join("b.jpg")).unwrap();
+        let (_, saved) = call(save_position, &shared, with(0));
+        assert_eq!((&saved["version"], &saved["total"]), (&before["version"], &json!(3)));
+        let mut at_b = with(1);
+        at_b["v"] = before["version"].clone();
+        let (status, missing) = call(item, &shared, at_b);
+        assert_eq!((status, &missing["exists"]), (200, &json!(false)));
+        // The list written again: a playing page's next save scans it.
+        write(&["c.jpg", "a.jpg"], SystemTime::now());
+        call(save_position, &shared, with(0));
+        let v = settled_version(&shared, &id);
+        assert_ne!(v, before["version"]);
+        let (_, now) = call(playlist_info, &shared, id.clone());
+        assert_eq!((&now["total"], &now["version"]), (&json!(2), &v));
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_keeps_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg"]);
+        let args = json!({ "id": encode_id(&photos), "sort": "name", "i": 0 });
+        let (_, before) = call(playlist_info, &shared, args.clone());
+        // Its drive unplugged, say: the files are not gone from it.
+        std::fs::rename(&photos, dir.path().join("away")).unwrap();
+        let (_, saved) = call(save_position, &shared, args);
+        assert_eq!((&saved["version"], &saved["total"]), (&before["version"], &json!(2)));
+    }
+
+    #[test]
+    fn a_save_that_changes_nothing_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg"]);
+        let args = json!({ "id": encode_id(&photos), "sort": "name", "i": 1 });
+        let written = || std::fs::metadata(shared.store.path()).unwrap().modified().unwrap();
+        call(save_position, &shared, args.clone());
+        // Saved a minute ago, as the clock counts seconds.
+        shared.store.edit(|st| st.recents[0].last_used -= 60);
+        let first = written();
+        std::thread::sleep(Duration::from_millis(20));
+        let (_, again) = call(save_position, &shared, args.clone());
+        assert_eq!((written(), &again["ok"]), (first, &json!(true)));
+        // Another slideshow watched meanwhile: the same save makes this one
+        // the most recent again, once.
+        shared.store.edit(|st| st.upsert(Session::new(dir.path().join("other"), SourceKind::Folder, Sort::Name, 5.0, false)));
+        let other = written();
+        std::thread::sleep(Duration::from_millis(20));
+        call(save_position, &shared, args.clone());
+        assert_ne!(written(), other);
+        assert!(shared.store.load().recents[0].same_as(&photos, Sort::Name));
+        // The only file gone: the answer says so, with nothing to save.
+        let (_, before) = call(playlist_info, &shared, args.clone());
+        std::fs::remove_file(photos.join("a.jpg")).unwrap();
+        std::fs::remove_file(photos.join("b.jpg")).unwrap();
+        let (status, empty) = call(save_position, &shared, args);
+        assert_eq!((status, &empty["total"]), (200, &json!(0)));
+        assert_ne!(empty["version"], before["version"]);
     }
 
     #[test]

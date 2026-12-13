@@ -818,7 +818,9 @@
                           (shown ? '&at=' + encodeURIComponent(shown.path) : ''), { timeout: 0 })
         .then((data) => {
           if (!viewerOpen || state.id !== id) return;
-          if (!applyPlaylist(data.total, data.version, data.index, false)) closeViewer();
+          if (applyPlaylist(data.total, data.version, data.index, false)) return;
+          closeViewer();
+          showBanner('This slideshow is empty now: its files were deleted or moved, or its list changed.', { info: true });
         })
         .catch((e) => showBanner('Could not reload the slideshow: ' + e.message, { sticky: true }))
         .finally(() => { reloading = null; });
@@ -1429,7 +1431,9 @@
   // A save goes out once the slides rest for a moment, but at least every
   // few seconds while they move on faster: its answer is how a page that
   // has every slide's details learns that a delete elsewhere renumbered
-  // them.
+  // them.  So one goes even when it describes the same slide as the last
+  // (a short loop comes round to it again); the PC writes nothing for it.
+  // Only leaving the page skips one that would say nothing new.
   function scheduleSessionSave() {
     clearTimeout(sessionTimer);
     const now = performance.now();
@@ -1443,7 +1447,7 @@
     if (!state.id || !state.total) return null;
     const duration = state.durationMs / 1000;
     const key = [state.id, state.sort, state.version, state.index, duration].join('|');
-    if (key === lastSent) return null;
+    if (key === lastSent && keepalive) return null;
     lastSent = key;
     // No version: the save is kept even if the mapping just moved on (the
     // server would otherwise refuse it).  It names the file on screen, which

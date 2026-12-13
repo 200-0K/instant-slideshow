@@ -162,7 +162,9 @@ folder it is in):
   does it by playing a tiny silent video, which may pause music playing in
   another app.
 - Positions are shared with the desktop app. A slide deleted from another
-  phone or browser drops out within a few seconds.
+  phone or browser drops out within a few seconds, and so does a folder's
+  file deleted or renamed in the app or a file manager (it comes back
+  under its new name). A list file written again is read again as soon.
 - Formats browsers cannot show (TIFF, PCX, JPEG XL, raw, and so on) are
   converted on the fly.
 - Videos play in the browser if it supports their format: MP4 and WebM
