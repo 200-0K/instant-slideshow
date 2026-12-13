@@ -8,30 +8,32 @@
 //! through a lock file next to the settings, one at a time in the window
 //! and the web view (`--serve`) together.
 //!
-//! The processes take turns fairly.  A decode waiting for another process
-//! looks at the lock file every `RETRY`, and a process that lets the turn
-//! go leaves it alone for longer than that, so another process that waits
-//! gets it next: neither the window nor the web view waits for more than
-//! the decode under way.  In a process, a decode that waits (`take`) goes
-//! before one that only asks (`try_take`, the window's loader, which asks
-//! again).
+//! Processes wait for the turn in line, first come, first served.  Each
+//! place in line is a lock file too: a process holds its place and moves
+//! up when the place ahead is free, so none can pass another.  One that
+//! wants the turn again after its own joins at the back, so with up to
+//! `LINE` processes none waits for more than one turn of each other, as
+//! long as a turn lasts longer than the line takes to move up (`RETRY` a
+//! place at most).  Any more wait beyond the line, in no order.  A process
+//! that ends, however it ends, gives up its place with its files.
+//! In a process, decodes that wait (`take`) have the turn one at a time in
+//! the order they came, and before the loader, which asks again
+//! (`Asking`).
 
 use std::cell::OnceCell;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How often a decode waiting for the turn looks again: nothing says when
-/// another process lets it go.
+/// the process ahead moves up.
 pub const RETRY: Duration = Duration::from_millis(100);
 
-/// How long a process that let the turn go leaves it to the others before
-/// it takes it again: long enough for one that looks every `RETRY` to find
-/// it free.
-pub(crate) const YIELD: Duration = Duration::from_millis(250);
+/// The turn's lock file and the places in line, each a lock file: the
+/// line keeps this many processes in order.
+const LINE: usize = 8;
 
 /// The turn as one process sees it.
 struct Turns {
@@ -40,17 +42,22 @@ struct Turns {
 }
 
 struct State {
-    /// A decode here holds the turn, or holds it here while it waits for
-    /// the lock file.
+    /// A decode here holds the turn.
     held: bool,
-    /// Decodes waiting in `take`, which go before `try_take`.
-    waiting: usize,
-    /// When this process last let the lock file go.
-    released: Option<Instant>,
-    /// The lock file, opened at the first big decode and kept, so that
-    /// asking again costs no more than the lock itself; `None` inside where
-    /// it cannot be opened.
-    file: OnceCell<Option<File>>,
+    /// Decodes that came to wait in `take`, counted, and those of them that
+    /// have had the turn: they have it in the order they came, and before
+    /// the loader.
+    came: u64,
+    gone: u64,
+    /// Loaders asking for the turn (`Asking`).
+    asking: usize,
+    /// Where this process is in line: the lock file it holds, 0 being the
+    /// turn's; `LINE` when it holds none.
+    at: usize,
+    /// The lock files, the turn's first, then the places in line from the
+    /// front, opened at the first big decode and kept, so that waiting costs
+    /// no more than the locks; `None` inside where they cannot be opened.
+    files: OnceCell<Option<Vec<File>>>,
 }
 
 /// This process's turn.
@@ -58,8 +65,9 @@ static TURNS: Turns = Turns::new();
 
 /// The turn, while held; dropping it hands the turn on.
 pub struct BigTurn {
-    /// Whether this process holds the lock file: not where it could not be
-    /// opened or locked, which leaves the turn to this process alone.
+    /// Whether this process holds the turn's lock file: not where the lock
+    /// files could not be opened or locked, which leaves the turn to this
+    /// process alone.
     locked: bool,
     turns: &'static Turns,
 }
@@ -70,16 +78,49 @@ impl BigTurn {
         TURNS.take()
     }
 
-    /// The turn if it is free, here and in the app's other processes; never
+    /// Ask for the turn, again and again, without waiting (the window's
+    /// loader).
+    pub fn ask() -> Asking {
+        TURNS.ask()
+    }
+}
+
+/// Asking for the turn without waiting for it.  While asked, this process
+/// keeps its place in line between one try and the next; dropping it gives
+/// the place up, so that a process no longer asking never holds up the
+/// others.
+pub struct Asking {
+    turns: &'static Turns,
+}
+
+impl Asking {
+    /// The turn if it has come for this process, here and in line; never
     /// waits.
-    pub fn try_take() -> Option<BigTurn> {
-        TURNS.try_take()
+    pub fn try_take(&self) -> Option<BigTurn> {
+        let mut state = self.turns.state();
+        if state.held || state.waiting() {
+            return None;
+        }
+        let locked = state.move_up()?;
+        state.held = true;
+        Some(BigTurn { locked, turns: self.turns })
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        let mut state = self.turns.state();
+        state.asking -= 1;
+        if state.asking == 0 && !state.waiting() && !state.held {
+            state.leave();
+        }
     }
 }
 
 impl Turns {
     const fn new() -> Turns {
-        Turns { state: Mutex::new(State { held: false, waiting: 0, released: None, file: OnceCell::new() }), changed: Condvar::new() }
+        let state = State { held: false, came: 0, gone: 0, asking: 0, at: LINE, files: OnceCell::new() };
+        Turns { state: Mutex::new(state), changed: Condvar::new() }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -89,46 +130,79 @@ impl Turns {
 
     fn take(&'static self) -> BigTurn {
         let mut state = self.state();
-        state.waiting += 1;
-        let mut state = self.changed.wait_while(state, |s| s.held).unwrap_or_else(PoisonError::into_inner);
-        state.waiting -= 1;
-        state.held = true;
-        let left = state.released.map_or(Duration::ZERO, |t| YIELD.saturating_sub(t.elapsed()));
-        drop(state);
-        // Only the holder in this process waits for the file, and only once
-        // the other processes have had their chance.
-        thread::sleep(left);
+        let ticket = state.came;
+        state.came += 1;
         let locked = loop {
-            match self.state().lock() {
-                Some(locked) => break locked,
-                None => thread::sleep(RETRY),
+            // The process joins the line only once the decode under way here
+            // is done, so after a turn it goes behind those already waiting.
+            if !state.held
+                && state.gone == ticket
+                && let Some(locked) = state.move_up()
+            {
+                break locked;
             }
+            state = self.changed.wait_timeout(state, RETRY).unwrap_or_else(PoisonError::into_inner).0;
         };
+        state.gone += 1;
+        state.held = true;
         BigTurn { locked, turns: self }
     }
 
-    fn try_take(&'static self) -> Option<BigTurn> {
-        let mut state = self.state();
-        if state.held || state.waiting > 0 || state.released.is_some_and(|t| t.elapsed() < YIELD) {
-            return None;
-        }
-        let locked = state.lock()?;
-        state.held = true;
-        Some(BigTurn { locked, turns: self })
+    fn ask(&'static self) -> Asking {
+        self.state().asking += 1;
+        Asking { turns: self }
     }
 }
 
 impl State {
-    /// Try to lock the lock file: whether this process now holds it, or
-    /// `None` while another process does.  Without a usable file, the turn
-    /// is this process's alone.
-    fn lock(&self) -> Option<bool> {
-        let Some(file) = self.file.get_or_init(open) else { return Some(false) };
-        match file.try_lock() {
-            Ok(()) => Some(true),
-            Err(TryLockError::WouldBlock) => None,
-            Err(TryLockError::Error(e)) => Some(lock_failed(&e)),
+    fn waiting(&self) -> bool {
+        self.gone < self.came
+    }
+
+    /// Move up the line as far as the places ahead are free: whether this
+    /// process now holds the turn's lock file, or `None` while it waits.
+    /// Without usable lock files, the turn is this process's alone.
+    fn move_up(&mut self) -> Option<bool> {
+        let Some(files) = self.files.get_or_init(open) else { return Some(false) };
+        while self.at > 0 {
+            match files[self.at - 1].try_lock() {
+                Ok(()) => {
+                    let left = files.get(self.at).is_none_or(|place| place.unlock().is_ok());
+                    self.at -= 1;
+                    if !left {
+                        self.close();
+                        return None;
+                    }
+                }
+                Err(TryLockError::WouldBlock) => return None,
+                Err(TryLockError::Error(e)) => {
+                    let path = folder().unwrap_or_default().join(name(self.at - 1));
+                    self.close();
+                    unusable(format_args!("cannot lock {}: {e}", path.display()));
+                    return Some(false);
+                }
+            }
         }
+        Some(true)
+    }
+
+    /// Give up this process's place in line, or the turn's lock file.
+    fn leave(&mut self) {
+        let left = match self.files.get() {
+            Some(Some(files)) => files.get(self.at).is_none_or(|f| f.unlock().is_ok()),
+            _ => true,
+        };
+        self.at = LINE;
+        if !left {
+            self.close();
+        }
+    }
+
+    /// Close the lock files, which unlocks them all, should unlocking one
+    /// fail; they are opened again for the next decode.
+    fn close(&mut self) {
+        self.files = OnceCell::new();
+        self.at = LINE;
     }
 }
 
@@ -136,12 +210,8 @@ impl Drop for BigTurn {
     fn drop(&mut self) {
         let mut state = self.turns.state();
         if self.locked {
-            // For another process to take now.  Should that fail, closing
-            // the file unlocks it; it is opened again for the next decode.
-            if state.file.get().and_then(Option::as_ref).is_some_and(|f| f.unlock().is_err()) {
-                state.file = OnceCell::new();
-            }
-            state.released = Some(Instant::now());
+            // For the process next in line to take now.
+            state.leave();
         }
         state.held = false;
         drop(state);
@@ -149,56 +219,62 @@ impl Drop for BigTurn {
     }
 }
 
-/// The lock file, opened; `None` where it cannot be.
-fn open() -> Option<File> {
-    let Some(path) = path() else { return unusable("there is no settings folder for the lock file") };
+/// The lock files, opened; `None` where they cannot be.
+fn open() -> Option<Vec<File>> {
+    let Some(folder) = folder() else {
+        unusable("there is no settings folder for the lock files");
+        return None;
+    };
     // The settings folder of a new account may not exist yet.
-    if let Some(folder) = path.parent() {
-        let _ = std::fs::create_dir_all(folder);
-    }
-    // A file this user cannot write (left by a run as root that kept the
-    // user's environment) still locks: a lock needs only a handle to it.
-    let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path).or_else(|e| match e.kind() {
-        std::io::ErrorKind::PermissionDenied => File::open(&path).map_err(|_| e),
-        _ => Err(e),
-    });
-    match file {
-        Ok(f) => Some(f),
-        Err(e) => unusable(format_args!("cannot open {}: {e}", path.display())),
-    }
+    let _ = std::fs::create_dir_all(&folder);
+    (0..LINE).map(|at| open_one(&folder.join(name(at)))).collect::<Result<_, _>>().inspect_err(|e| unusable(e)).ok()
 }
 
-/// Without the lock file, the window and the web view may decode at once,
+fn open_one(path: &Path) -> Result<File, String> {
+    // A file this user cannot write (left by a run as root that kept the
+    // user's environment) still locks: a lock needs only a handle to it.
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .or_else(|e| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => File::open(path).map_err(|_| e),
+            _ => Err(e),
+        })
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))
+}
+
+/// Without the lock files, the window and the web view may decode at once,
 /// so this is said as a warning, once: the loader asks every `RETRY`.
-fn unusable(why: impl std::fmt::Display) -> Option<File> {
+fn unusable(why: impl std::fmt::Display) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
         log::warn!("{why}; big decodes take turns in this process only");
     }
-    None
 }
 
-fn lock_failed(e: &std::io::Error) -> bool {
-    unusable(format_args!("cannot lock {}: {e}", path().unwrap_or_default().display()));
-    false
-}
-
-/// Where the lock file is: next to the settings (`state.json`), in the
+/// Where the lock files are: next to the settings (`state.json`), in the
 /// folder that the window and the web view must share anyway to show the
 /// same slideshows, whatever started them.  (The runtime folder is set only
 /// in a desktop session: not for a service, cron or `sudo -u`.)  It is the
 /// user's own, unlike a shared /tmp, where another user's file could be in
 /// the way.
-fn path() -> Option<PathBuf> {
-    // Tests keep to a file of their own, so that a slideshow running
+fn folder() -> Option<PathBuf> {
+    Some(crate::store::Store::default_location()?.path().parent()?.to_path_buf())
+}
+
+/// The turn's lock file (`at` 0), or a place in line.
+fn name(at: usize) -> String {
+    // Tests keep to files of their own, so that a slideshow running
     // meanwhile never holds them up.
-    let name = if cfg!(test) { format!("big-decode-{}.lock", std::process::id()) } else { "big-decode.lock".into() };
-    Some(crate::store::Store::default_location()?.path().with_file_name(name))
+    let stem = if cfg!(test) { format!("big-decode-{}", std::process::id()) } else { "big-decode".into() };
+    if at == 0 { format!("{stem}.lock") } else { format!("{stem}.{at}.lock") }
 }
 
 /// Tests that take the turn run one at a time (the turn is the whole
 /// process's).  Each leaves no lock file behind, and the turn as a new
-/// process finds it, with nothing left to wait for and no file open.
+/// process finds it, with no file open.
 #[cfg(test)]
 pub(crate) struct Serial {
     _one: MutexGuard<'static, ()>,
@@ -215,52 +291,65 @@ impl Serial {
 #[cfg(test)]
 impl Drop for Serial {
     fn drop(&mut self) {
-        let mut state = TURNS.state();
-        state.released = None;
-        state.file = OnceCell::new();
-        drop(state);
-        if let Some(path) = path() {
-            let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
+        TURNS.state().close();
+        if let Some(folder) = folder() {
+            for at in 0..LINE {
+                let path = folder.join(name(at));
+                let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
+            }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::thread;
+    use std::time::Instant;
+
+    /// One of the lock files, opened as another process would.
+    pub(crate) fn lock_file(at: usize) -> File {
+        let folder = folder().unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        open_one(&folder.join(name(at))).unwrap()
+    }
 
     /// Another process's lock looks the same as a lock through a second
     /// open of the file.
-    fn locked_elsewhere() -> File {
-        let other = open().expect("the lock file opens");
+    fn locked_elsewhere(at: usize) -> File {
+        let other = lock_file(at);
         other.lock().unwrap();
         other
+    }
+
+    /// A process of the test's making ends: its files close.
+    fn ends(turns: &Turns) {
+        turns.state().close();
     }
 
     #[test]
     fn another_process_holding_the_lock_file_holds_the_turn() {
         let _serial = Serial::new();
-        let other = locked_elsewhere();
-        assert!(BigTurn::try_take().is_none());
+        let other = locked_elsewhere(0);
+        let asking = BigTurn::ask();
+        assert!(asking.try_take().is_none());
         let waiting = thread::spawn(BigTurn::take);
         thread::sleep(3 * RETRY);
         assert!(!waiting.is_finished(), "it waits for the other process");
         drop(other);
         let turn = waiting.join().unwrap();
         // Held here now: by the turn in this process, and by the file.
-        assert!(BigTurn::try_take().is_none());
-        assert_eq!(open().unwrap().try_lock().err().map(|e| matches!(e, TryLockError::WouldBlock)), Some(true));
+        assert!(asking.try_take().is_none());
+        assert!(matches!(lock_file(0).try_lock(), Err(TryLockError::WouldBlock)));
         drop(turn);
-        // Left to the other processes for a moment, then free.
-        assert!(BigTurn::try_take().is_none());
-        thread::sleep(YIELD);
-        assert!(BigTurn::try_take().is_some());
+        assert!(lock_file(0).try_lock().is_ok(), "free for the other processes");
+        assert!(asking.try_take().is_some());
     }
 
     #[test]
     fn processes_take_turns() {
         let _serial = Serial::new();
-        // The turn as another process sees it: it shares the lock file.
+        // The turn as another process sees it: it shares the lock files.
         static OTHER: Turns = Turns::new();
         const HOLD: Duration = Duration::from_millis(200);
         let order = Mutex::new(String::new());
@@ -280,9 +369,10 @@ mod tests {
                 thread::sleep(Duration::from_millis(1));
             }
             // The window's loader, asking every RETRY, wants three too.
+            let asking = BigTurn::ask();
             for _ in 0..3 {
                 let turn = loop {
-                    match BigTurn::try_take() {
+                    match asking.try_take() {
                         Some(turn) => break turn,
                         None => thread::sleep(RETRY),
                     }
@@ -292,70 +382,175 @@ mod tests {
                 drop(turn);
             }
         });
+        ends(&OTHER);
         assert_eq!(order.into_inner().unwrap(), "wdwdwd");
+    }
+
+    #[test]
+    fn processes_wait_in_line() {
+        let _serial = Serial::new();
+        // Three more processes, each with the lock files open on its own:
+        // the web view, which waits, and windows, whose loaders ask again.
+        static WEB: Turns = Turns::new();
+        static B: Turns = Turns::new();
+        static C: Turns = Turns::new();
+        const HOLD: Duration = Duration::from_millis(100);
+        let order = Mutex::new(String::new());
+        // They all come while yet another process decodes.
+        let holder = locked_elsewhere(0);
+        thread::scope(|s| {
+            for (who, turns) in [('w', &WEB), ('a', &TURNS), ('b', &B), ('c', &C)] {
+                let order = &order;
+                s.spawn(move || {
+                    let asking = (who != 'w').then(|| turns.ask());
+                    for _ in 0..3 {
+                        let turn = match &asking {
+                            None => turns.take(),
+                            Some(asking) => loop {
+                                match asking.try_take() {
+                                    Some(turn) => break turn,
+                                    None => thread::sleep(RETRY),
+                                }
+                            },
+                        };
+                        order.lock().unwrap().push(who);
+                        thread::sleep(HOLD);
+                        drop(turn);
+                    }
+                });
+            }
+            thread::sleep(5 * RETRY);
+            drop(holder);
+        });
+        for turns in [&WEB, &B, &C] {
+            ends(turns);
+        }
+        // They have their turns in the order they came, again and again:
+        // none waits for more than one turn of each other.
+        let order: Vec<char> = order.into_inner().unwrap().chars().collect();
+        assert!(order.iter().enumerate().all(|(i, &who)| who == order[i % 4]), "{order:?}");
+    }
+
+    #[test]
+    fn the_process_first_in_line_goes_first_unless_it_ends() {
+        let _serial = Serial::new();
+        // Another process holds the turn, and a third waits first in line.
+        let holder = locked_elsewhere(0);
+        let first = locked_elsewhere(1);
+        let waiting = thread::spawn(BigTurn::take);
+        thread::sleep(3 * RETRY);
+        drop(holder);
+        thread::sleep(3 * RETRY);
+        assert!(!waiting.is_finished(), "the process first in line goes first");
+        // That process ends before its turn: its files close.
+        drop(first);
+        drop(waiting.join().unwrap());
+    }
+
+    #[test]
+    fn a_loader_no_longer_asking_leaves_the_line() {
+        let _serial = Serial::new();
+        let holder = locked_elsewhere(0);
+        let asking = BigTurn::ask();
+        assert!(asking.try_take().is_none());
+        assert!(matches!(lock_file(1).try_lock(), Err(TryLockError::WouldBlock)), "first in line");
+        drop(asking);
+        assert!(lock_file(1).try_lock().is_ok(), "the place is left to others");
+        drop(holder);
+    }
+
+    #[test]
+    fn decodes_that_wait_have_the_turn_in_the_order_they_came() {
+        let _serial = Serial::new();
+        let order = Mutex::new(String::new());
+        let note = |who| order.lock().unwrap().push(who);
+        let held = BigTurn::take();
+        thread::scope(|s| {
+            // The web view's conversions come one after another.
+            for (came, who) in (1..).zip(['a', 'b', 'c']) {
+                s.spawn(move || {
+                    let _turn = BigTurn::take();
+                    note(who);
+                });
+                while {
+                    let state = TURNS.state();
+                    state.came - state.gone < came
+                } {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            // The one that held the turn wants it again at once.
+            drop(held);
+            let _turn = BigTurn::take();
+            note('d');
+        });
+        assert_eq!(order.into_inner().unwrap(), "abcd");
     }
 
     #[test]
     fn a_decode_that_waits_goes_before_one_that_asks() {
         let _serial = Serial::new();
-        // Without a lock file (a folder in its place), nothing is left to
+        // Without lock files (a folder in place of one), nothing is left to
         // other processes: only this process's own order counts.
-        std::fs::create_dir_all(path().unwrap()).unwrap();
+        std::fs::create_dir_all(folder().unwrap().join(name(0))).unwrap();
         let held = BigTurn::take();
         let copy = thread::spawn(|| {
             let turn = BigTurn::take();
             thread::sleep(3 * RETRY);
             drop(turn);
         });
-        while TURNS.state().waiting == 0 {
+        while !TURNS.state().waiting() {
             thread::sleep(Duration::from_millis(1));
         }
         drop(held);
         // The loader, asking right away and again, waits for the copy.
+        let asking = BigTurn::ask();
         let until = Instant::now() + 2 * RETRY;
         while Instant::now() < until {
-            assert!(BigTurn::try_take().is_none(), "the copy goes first");
+            assert!(asking.try_take().is_none(), "the copy goes first");
             thread::sleep(Duration::from_millis(1));
         }
         copy.join().unwrap();
-        assert!(BigTurn::try_take().is_some());
+        assert!(asking.try_take().is_some());
     }
 
     #[test]
-    fn the_lock_file_is_next_to_the_settings() {
+    fn the_lock_files_are_next_to_the_settings() {
         // Where any process that shows the user's slideshows looks, whether
         // or not it has a runtime folder (XDG_RUNTIME_DIR).
         let settings = crate::store::Store::default_location().unwrap();
-        assert_eq!(path().unwrap().parent(), settings.path().parent());
+        assert_eq!(folder().as_deref(), settings.path().parent());
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_lock_file_is_in_a_folder_of_the_users_own() {
+    fn the_lock_files_are_in_a_folder_of_the_users_own() {
         use std::os::unix::fs::MetadataExt;
         let _serial = Serial::new();
-        drop(open().expect("the lock file opens"));
-        let folder = std::fs::metadata(path().unwrap().parent().unwrap()).unwrap();
+        assert!(open().is_some(), "the lock files open");
+        let folder = std::fs::metadata(folder().unwrap()).unwrap();
         // Not a shared /tmp, where another user's file could be in the way.
         assert_eq!(folder.uid(), unsafe { libc::geteuid() });
         assert_eq!(folder.mode() & 0o002, 0, "others cannot write there");
     }
 
-    /// A lock file this user cannot write, as one left by a run as root
-    /// that kept the user's settings folder, still holds the turn.  (Root
-    /// may write it anyway: run as another user, this checks more.)
-    #[cfg(unix)]
+    /// Lock files this user cannot write, as left by a run as root that
+    /// kept the user's settings folder, still take turns.  (Root may write
+    /// them anyway: run as another user, this checks more.)
     #[test]
-    fn a_lock_file_this_user_cannot_write_still_takes_turns() {
-        use std::os::unix::fs::PermissionsExt;
+    fn lock_files_this_user_cannot_write_still_take_turns() {
         let _serial = Serial::new();
-        let path = path().unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        File::create(&path).unwrap().set_permissions(std::fs::Permissions::from_mode(0o444)).unwrap();
-        let other = File::open(&path).unwrap();
+        for at in 0..LINE {
+            let f = lock_file(at);
+            let mut read_only = f.metadata().unwrap().permissions();
+            read_only.set_readonly(true);
+            f.set_permissions(read_only).unwrap();
+        }
+        let other = File::open(folder().unwrap().join(name(0))).unwrap();
         other.lock().unwrap();
-        assert!(BigTurn::try_take().is_none(), "the other process holds the turn");
+        let asking = BigTurn::ask();
+        assert!(asking.try_take().is_none(), "the other process holds the turn");
         drop(other);
-        assert!(BigTurn::try_take().is_some());
+        assert!(asking.try_take().is_some());
     }
 }

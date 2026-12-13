@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use super::anim;
 use super::format::Format;
 use super::still::{self, Go, Pixels, Still};
-use super::turn::{BigTurn, RETRY};
+use super::turn::{Asking, BigTurn, RETRY};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Want {
@@ -85,6 +85,11 @@ struct Queues {
     big: HashSet<Key>,
     /// The decode here that holds the big-decode turn.
     holder: Option<Key>,
+    /// Asking for the big-decode turn, which keeps this process's place in
+    /// line between tries: kept only while a worker waits to try again.
+    asking: Option<Asking>,
+    /// Workers waiting to ask for the big-decode turn again.
+    polling: usize,
     quit: bool,
 }
 
@@ -116,7 +121,7 @@ impl Queues {
                 if self.holder.is_some() || !self.first_in_line(k) {
                     continue;
                 }
-                turn = BigTurn::try_take();
+                turn = self.asking.get_or_insert_with(BigTurn::ask).try_take();
                 if turn.is_none() {
                     *retry = true;
                     continue;
@@ -240,7 +245,10 @@ impl Loader {
 /// It exits when that decode returns.
 impl Drop for Loader {
     fn drop(&mut self) {
-        self.shared.q.lock().unwrap().quit = true;
+        let mut q = self.shared.q.lock().unwrap();
+        q.quit = true;
+        q.asking = None;
+        drop(q);
         self.shared.work.notify_all();
     }
 }
@@ -258,7 +266,7 @@ impl Shared {
         self.work.notify_all();
         if big && q.first_in_line(k) {
             if turn.is_none() && q.holder.is_none() {
-                *turn = BigTurn::try_take();
+                *turn = q.asking.get_or_insert_with(BigTurn::ask).try_take();
                 q.holder = turn.as_ref().map(|_| k);
             }
             if turn.is_some() {
@@ -288,12 +296,23 @@ fn worker(shared: &Shared, tx: &Sender<Done>, wake: &(dyn Fn() + Send + Sync), t
                 } else {
                     q.next_still(&mut retry)
                 };
+                // A place in line that no worker will try from would hold up
+                // the other processes.
+                if !thumbs && q.polling == 0 && (next.is_some() || !retry) {
+                    q.asking = None;
+                }
                 if let Some(next) = next {
                     break next;
                 }
-                // A turn held elsewhere, or left to other processes for a
-                // moment, frees without a word.
-                q = if retry { shared.work.wait_timeout(q, RETRY).unwrap().0 } else { shared.work.wait(q).unwrap() };
+                // A turn held elsewhere frees without a word.
+                q = if retry {
+                    q.polling += 1;
+                    let mut q = shared.work.wait_timeout(q, RETRY).unwrap().0;
+                    q.polling -= 1;
+                    q
+                } else {
+                    shared.work.wait(q).unwrap()
+                };
             }
         };
         let t = Instant::now();
@@ -347,7 +366,8 @@ mod tests {
     use super::*;
     use crate::media::exif::tests::fake_jpeg;
     use crate::media::still::tests::big_header;
-    use crate::media::turn::{Serial, YIELD};
+    use crate::media::turn::Serial;
+    use crate::media::turn::tests::lock_file;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn loader() -> (Loader, Arc<AtomicUsize>) {
@@ -477,7 +497,7 @@ mod tests {
         let job = |id, path: &PathBuf, format| Job { id, path: path.clone(), format, want: fit };
         let (l, _) = loader();
         // The turn is held elsewhere, as by the web view in another process.
-        let held = BigTurn::try_take().expect("the turn is free");
+        let held = BigTurn::take();
         // Two prefetches that need it hold no worker: the small picture
         // behind them decodes at once.
         l.request([job(1, &big, Format::Jxl), job(2, &big, Format::Jxl), job(9, &small, Format::Png)]);
@@ -491,6 +511,37 @@ mod tests {
         drop(held);
         let order: Vec<u32> = std::iter::from_fn(|| l.wait(Duration::from_secs(1)).map(|d| d.id)).collect();
         assert_eq!(order, [0, 1]);
+    }
+
+    #[test]
+    fn a_window_that_no_longer_wants_a_big_decode_leaves_the_line() {
+        let _serial = Serial::new();
+        let dir = tempfile::tempdir().unwrap();
+        let big = big_header(dir.path(), "big.jxl");
+        let small = dir.path().join("small.png");
+        png(&small, 40, 20);
+        let fit = Want::Fit(100, 100);
+        let (l, _) = loader();
+        // Another process holds the turn: the window waits first in line.
+        let holder = lock_file(0);
+        holder.lock().unwrap();
+        l.request([Job { id: 1, path: big, format: Format::Jxl, want: fit }]);
+        known_big(&l, (1, fit));
+        let first = lock_file(1);
+        let until = Instant::now() + Duration::from_secs(5);
+        while first.try_lock().is_ok() {
+            first.unlock().unwrap();
+            assert!(Instant::now() < until, "the window is not in line");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The user moves on to a small picture: the place goes to the
+        // processes behind.
+        l.request([Job { id: 9, path: small, format: Format::Png, want: fit }]);
+        assert_eq!(l.wait(Duration::from_secs(5)).map(|d| d.id), Some(9));
+        while first.try_lock().is_err() {
+            assert!(Instant::now() < until, "the window keeps its place");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -512,8 +563,6 @@ mod tests {
         assert!(start().is_none(), "the prefetch waits in the queue");
         drop(turn);
         sh.q.lock().unwrap().finished(&shown, true);
-        // Once other processes have had their chance at the turn.
-        std::thread::sleep(YIELD);
         let (next, mut turn) = start().expect("then the prefetch starts");
         assert!(next.id == 1 && turn.is_some(), "with the turn");
         // The user moves on before it has read its header: it gives the
@@ -522,8 +571,7 @@ mod tests {
         assert!(matches!(sh.go(&next, true, &mut turn), Go::NotNow));
         sh.q.lock().unwrap().finished(&next, false);
         assert!(turn.is_none());
-        std::thread::sleep(YIELD);
-        assert!(BigTurn::try_take().is_some(), "the turn is free");
+        assert!(BigTurn::ask().try_take().is_some(), "the turn is free");
         let q = sh.q.lock().unwrap();
         assert!(q.holder.is_none() && q.stills.iter().map(|j| j.id).eq([2]));
     }

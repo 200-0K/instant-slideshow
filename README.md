@@ -186,7 +186,7 @@ The first run imports the old Python version's `recents.json` if it finds one
 next to the program or in the current folder.
 
 Warnings, errors and crashes are written to `log.txt` in the same folder.
-The `.lock` files there let the window and the web view take turns: at
+The `.lock` files there let windows and the web view take turns: at
 saving, and at decoding photos big enough to need gigabytes.
 On Windows, an error that stops the program at start-up shows in a message
 box; a folder or file that cannot be opened shows on the start screen.
