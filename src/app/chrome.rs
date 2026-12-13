@@ -6,8 +6,7 @@ use std::time::Instant;
 
 use egui::text::LayoutJob;
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Galley, Id, Layout, Mesh, Order, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, Vec2,
-    pos2, vec2,
+    Align, Color32, CornerRadius, FontId, Galley, Id, Layout, Mesh, Order, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::collection::Sort;
@@ -506,24 +505,32 @@ impl Viewer {
         if self.scrubber {
             bottom += SCRUBBER_HEIGHT;
         }
-        egui::Area::new(Id::unique("toast"))
-            .order(Order::Tooltip)
-            .pivot(Align2::CENTER_BOTTOM)
-            .fixed_pos(pos2(rect.center().x, rect.bottom() - bottom))
-            .interactable(false)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_black_alpha(200))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(egui::Margin::symmetric(16, 8))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(msg).color(Color32::from_gray(235)).size(14.0))
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                        )
-                    });
-            });
+        let p = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::unique("toast")));
+        let (frame, at, galley) = toast_layout(&p, rect, msg.clone(), rect.bottom() - bottom);
+        p.rect_filled(frame, CornerRadius::same(14), Color32::from_black_alpha(200));
+        p.galley(at, galley, Color32::PLACEHOLDER);
     }
+}
+
+/// A toast's box in `rect`, centred with its foot at `foot`, and its text
+/// and where that goes.  The text wraps to the window, every row centred,
+/// so the end of a long message (what went wrong, and what to do) is never
+/// cut off.  A toast too tall to sit above `foot` comes down over the bars
+/// there; one taller than the window ends in "…".
+fn toast_layout(p: &egui::Painter, rect: Rect, msg: String, foot: f32) -> (Rect, Pos2, Arc<Galley>) {
+    let pad = vec2(16.0, 8.0);
+    let font = FontId::proportional(14.0);
+    let room = rect.height() - 2.0 * (MESSAGE_MARGIN + pad.y);
+    let rows = room / p.fonts_mut(|f| f.row_height(&font));
+    let mut job = LayoutJob::simple(msg, font, Color32::from_gray(235), (rect.width() - 2.0 * (MESSAGE_MARGIN + pad.x)).max(48.0));
+    // The rows are centred on x = 0.
+    job.halign = Align::Center;
+    job.wrap.max_rows = (rows as usize).max(1);
+    let galley = p.layout_job(job);
+    let size = galley.size() + 2.0 * pad;
+    let top = (foot - size.y).max(rect.top() + MESSAGE_MARGIN);
+    let frame = Rect::from_min_size(pos2(rect.center().x - size.x / 2.0, top), size);
+    (frame, pos2(rect.center().x, top + pad.y), galley)
 }
 
 /// A message's title and detail laid out in `rect`, and where each goes.
@@ -809,6 +816,48 @@ mod tests {
         assert!(detail.elided && !title.elided);
         assert!(window.contains_rect(title_at) && window.contains_rect(detail_at), "{title_at:?} {detail_at:?}");
         assert!(title_at.top() >= BAR_HEIGHT && title_at.bottom() <= detail_at.top());
+    }
+
+    #[test]
+    fn a_toast_is_wrapped_whole_inside_the_window() {
+        let name = "IMG_20230715_123456_family_trip_to_the_mountains.jpg";
+        let restore = format!("Could not restore {name}: a file with that name is already there — Ctrl+Z to try again");
+        let long = "Something went wrong, and this is why. ".repeat(8);
+        let dir = folder();
+        let mut v = viewer(dir.path(), Sort::Name, "a.png");
+        shown(&mut v);
+        // The toast goes above the scrubber.
+        v.apply(Action::ToggleScrubber);
+        for size in [vec2(360.0, 240.0), vec2(1280.0, 800.0)] {
+            let window = Rect::from_min_size(Pos2::ZERO, size);
+            for msg in [&restore, &long] {
+                v.toast(msg.clone());
+                let ctx = egui::Context::default();
+                let input = || egui::RawInput { screen_rect: Some(window), ..Default::default() };
+                let mut ui = |ui: &mut egui::Ui| v.ui(ui, &mut Vec::new(), WinState::default());
+                let _ = ctx.run_ui(input(), &mut ui);
+                let shapes = ctx.run_ui(input(), &mut ui).shapes;
+                let toast = shapes.into_iter().find_map(|c| match c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == msg.as_str() => Some((t.galley.clone(), t.visual_bounding_rect())),
+                    _ => None,
+                });
+                let (galley, at) = toast.expect("the toast drawn");
+                assert!(window.contains_rect(at) && !galley.elided, "{msg:?} at {at:?} in {size:?}");
+                let ctx = egui::Context::default();
+                let _ = ctx.run_ui(input(), |ui| {
+                    let (frame, ..) = toast_layout(ui.painter(), window, msg.clone(), size.y - 100.0);
+                    assert!(window.shrink(MESSAGE_MARGIN).contains_rect(frame), "{frame:?} in {size:?}");
+                });
+            }
+        }
+        // Short, it sits just above what it was asked to.
+        let ctx = egui::Context::default();
+        let window = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(window), ..Default::default() }, |ui| {
+            let (frame, at, galley) = toast_layout(ui.painter(), window, "Paused".into(), 700.0);
+            assert_eq!((frame.bottom(), frame.center().x, galley.rows.len()), (700.0, 640.0, 1));
+            assert!(frame.contains_rect(galley.rect.translate(at.to_vec2())));
+        });
     }
 
     #[test]

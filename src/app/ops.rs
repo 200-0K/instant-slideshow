@@ -48,6 +48,12 @@ pub enum Reply {
         path: PathBuf,
         error: String,
     },
+    /// The file was no longer there to delete: another program deleted or
+    /// moved it.
+    Gone {
+        id: u32,
+        path: PathBuf,
+    },
     Restored {
         id: Option<u32>,
         path: PathBuf,
@@ -107,7 +113,10 @@ fn handle(req: Request, clipboard: &mut Option<arboard::Clipboard>) -> Reply {
             Ok(()) => Reply::Deleted { path },
             Err(e) => match refusal(&e) {
                 Some(why) => Reply::Refused { id, path, why },
-                None => Reply::DeleteFailed { id, path, error: e.to_string() },
+                None => {
+                    log::warn!("could not delete {}: {e}", path.display());
+                    if gone(&path) { Reply::Gone { id, path } } else { Reply::DeleteFailed { id, path, error: e.to_string() } }
+                }
             },
         },
         Request::Restore { id, path } => match restore(&path) {
@@ -123,6 +132,11 @@ fn handle(req: Request, clipboard: &mut Option<arboard::Clipboard>) -> Reply {
             Err(e) => Reply::Failed(format!("Cannot show the file: {e}")),
         },
     }
+}
+
+/// Whether nothing is at `path` any more, after a delete failed.
+fn gone(path: &Path) -> bool {
+    path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Why the Recycle Bin refused a file that can still be deleted for good:

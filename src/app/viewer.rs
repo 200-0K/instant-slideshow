@@ -713,22 +713,39 @@ impl Viewer {
     /// Step back at `at`, for a click on the picture that may yet turn out
     /// to be the first of a double click: then the app calls it off
     /// (`back_at`), and the slide, its video and its clock stay as they
-    /// were.  Any other change of slide calls it off too.  One still
-    /// waiting is taken now: the click after it was no double click.
+    /// were.  One still waiting is taken now: the click after it was no
+    /// double click.
     pub fn step_back_at(&mut self, at: Instant) {
-        if self.back_at.take().is_some() {
-            self.step(false, Instant::now());
-        }
+        self.take_back(Instant::now());
         self.back_at = Some(at);
     }
 
+    /// Take a click's step back still waiting, now: another step comes
+    /// after it, and the user asked for both.
+    fn take_back(&mut self, now: Instant) {
+        if self.back_at.take().is_some() {
+            self.step(false, now);
+        }
+    }
+
+    /// Where a click's step back still waiting goes, if it moves.
+    fn back_to(&self) -> Option<u32> {
+        self.back_at?;
+        self.nav.peek_prev(&self.src.coll)
+    }
+
+    /// Go to the slide at `rank`, a place of its own: a click's step back
+    /// still waiting is called off.  The slide on screen stays as it is.
     fn jump_rank(&mut self, rank: usize) {
+        self.back_at = None;
         let mask = self.nav.mask;
         let n = self.src.coll.count(mask);
         if n == 0 {
             return;
         }
-        if let Some(id) = self.src.coll.at_rank(rank.min(n - 1), mask) {
+        if let Some(id) = self.src.coll.at_rank(rank.min(n - 1), mask)
+            && self.nav.current != Some(id)
+        {
             self.nav.jump(id);
             self.went_to(Instant::now());
         }
@@ -900,8 +917,13 @@ impl Viewer {
             Reply::DeleteFailed { id, path, error } => {
                 self.src.coll.restore(id);
                 self.undo.retain(|d| d.id != Some(id));
-                self.toast(format!("Could not delete {}: {error}", path.display()));
+                self.toast(format!("Could not delete {}: {error}", file_name(&path)));
                 self.plan_needed = true;
+            }
+            Reply::Gone { id, path } => {
+                // Out of the slideshow already, and in no trash to undo.
+                self.undo.retain(|d| d.id != Some(id));
+                self.toast(format!("{} was already gone", file_name(&path)));
             }
             Reply::Restored { id, path } => {
                 // A file deleted in another slideshow comes back in the
@@ -915,7 +937,7 @@ impl Viewer {
             }
             Reply::RestoreFailed { id, path, error } => {
                 let again = if error.retry { " — Ctrl+Z to try again" } else { "" };
-                self.toast(format!("Could not restore {}: {error}{again}", path.display()));
+                self.toast(format!("Could not restore {}: {error}{again}", file_name(&path)));
                 // Still in the trash: back on top, for the next Ctrl+Z.
                 if error.retry {
                     let name = file_name(&path);
@@ -941,19 +963,27 @@ impl Viewer {
         self.dirty = true;
         let coll = &self.src.coll;
         let mask = self.nav.mask;
+        // A click on the picture whose step back still waits, in case it
+        // is the first of a double click, asked for that step: a move goes
+        // as if it had been taken.
         match a {
             Action::Next => {
-                if !self.step(true, now) && !self.src.coll.done {
+                // Back and on again: the slide stays as it is.
+                if self.back_to().is_some() {
+                    self.back_at = None;
+                } else if !self.step(true, now) && !self.src.coll.done {
                     self.toast("Still looking for more…");
                 }
             }
             Action::Prev => {
+                self.take_back(now);
                 self.step(false, now);
             }
             Action::First => self.jump_rank(0),
             Action::Last => self.jump_rank(coll.count(mask).saturating_sub(1)),
             Action::Skip(n) => {
-                let at = self.position().unwrap_or(0) as i64 + n;
+                let from = self.back_to().and_then(|id| coll.rank(id, mask)).or_else(|| self.position());
+                let at = from.unwrap_or(0) as i64 + n;
                 let last = coll.count(mask).saturating_sub(1) as i64;
                 self.jump_rank(at.clamp(0, last.max(0)) as usize);
             }
@@ -1393,12 +1423,49 @@ pub mod tests {
         assert_eq!(name(&v), "b.png");
         v.pump(None, due + Duration::from_millis(100));
         assert_eq!(name(&v), "a.png");
-        // Any other change of slide calls it off.
+        // Another step meanwhile goes after it: back again is two back,
+        // and on again leaves the slide as it was, clock and all.
+        scanned(&mut v);
         let t = Instant::now();
+        v.step_back_at(t + Duration::from_millis(400));
+        v.apply(Action::Prev);
+        assert_eq!(name(&v), "b.png");
+        shown(&mut v);
+        let clock = v.shown_at;
         v.step_back_at(t + Duration::from_millis(400));
         v.apply(Action::Next);
         v.pump(None, t + Duration::from_secs(1));
-        assert_eq!(name(&v), "b.png");
+        assert_eq!((name(&v).as_str(), v.shown_at), ("b.png", clock));
+        // A jump to a place of its own calls it off.
+        v.step_back_at(t + Duration::from_millis(400));
+        v.apply(Action::JumpRank(2));
+        v.pump(None, t + Duration::from_secs(1));
+        assert_eq!(name(&v), "c.png");
+    }
+
+    #[test]
+    fn a_file_already_gone_leaves_the_slideshow_with_no_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos = dir.path().join("photos");
+        std::fs::create_dir(&photos).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            image::GrayImage::new(8, 8).save(photos.join(name)).unwrap();
+        }
+        let mut v = viewer(&photos, Sort::Name, "c.png");
+        let id = shown(&mut v);
+        scanned(&mut v);
+        // Its whole folder went, so no trash is asked to take it.
+        std::fs::remove_dir_all(&photos).unwrap();
+        v.apply(Action::Delete);
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while v.toast.is_none() && Instant::now() < give_up {
+            v.pump(None, Instant::now());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(v.toast.as_ref().map(|(msg, _)| msg.as_str()), Some("c.png was already gone"));
+        assert!(v.undo.is_empty());
+        assert!(!v.src.coll.is_live(id) && !v.failed_files.contains_key(&id));
+        assert_eq!(v.src.coll.count(v.nav.mask), 2);
     }
 
     #[test]
