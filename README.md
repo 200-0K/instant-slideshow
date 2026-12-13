@@ -29,7 +29,9 @@ files or a million. It is written in Rust and draws with OpenGL.
   stopped, and the start screen lists them. Changing the order in a
   slideshow keeps the picture on screen.
 - **Bounded memory.** Decoded slides live in a fixed-size cache; long
-  animations stream instead of filling memory.
+  animations stream instead of filling memory; JPEG XL photos big enough
+  to need gigabytes while they decode take turns, in the slideshow and the
+  web view together.
 - **Web view.** `--serve` lets a phone or tablet on the same network browse
   and play the same slideshows.
 

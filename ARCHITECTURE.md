@@ -22,6 +22,7 @@ src/
     heif.rs          AVIF rotation and mirroring (irot / imir)
     anim.rs          GIF / WebP / APNG frame streams, loop length
     loader.rs        decode worker pool with a replace-on-request queue
+    turn.rs          one big decode at a time, across processes
     mpv.rs           libmpv bindings, loaded at run time
   app/               the desktop window (winit + glutin + glow + egui)
     mod.rs           event loop: sleeps until input, a result or a deadline
@@ -97,9 +98,15 @@ a damaged or hostile file costs one slide, not the app.
 **Bounded memory.**
 - Decoded stills go into a least-recently-used cache with a byte budget
   (`cache_mb`); the current slide and its neighbours are never evicted.
-- A JPEG XL photo above about 40 MP needs up to four times the decode
-  budget while it decodes, so such photos decode one at a time, in the
-  window and the web view together.
+- A JPEG XL photo above about 38 MP (25 MP with 16-bit alpha) needs more
+  than the decode budget while it decodes, up to four times as much, so
+  such photos decode one at a time, in the window and the web view
+  together (`media/turn.rs`: a lock in the process, and a lock file in the
+  temp folder between processes). The cost per pixel depends on the colour
+  type and bit depth. The loader keeps such a decode in its queue, not on a
+  worker, until its turn: other files decode meanwhile, the turn goes to
+  the most urgent one still wanted, and one no longer wanted never takes
+  it.
 - Animations whose frames fit `animation_budget_mb` are kept whole and loop
   for free. Longer ones are *streamed*: the decoder runs a bounded channel
   ahead of playback and decodes the file again for each loop. Frames are
@@ -236,9 +243,12 @@ common change has one place to start:
   listed, unreadable folders);
 - list parsing (encodings and code pages, cleaned and relative lines);
 - decoders (orientation in every container, scaled JPEG, size limits, big
-  JPEG XL photos one at a time, animations and their loop lengths,
-  truncated and damaged files);
-- the loader's queue replacement, one size of a file at a time;
+  JPEG XL photos one at a time and what each colour type costs,
+  animations and their loop lengths, truncated and damaged files);
+- the big-decode turn held by another process through the lock file;
+- the loader's queue replacement, one size of a file at a time, and big
+  decodes waiting in the queue for the turn by urgency, giving up when no
+  longer wanted;
 - the viewer keeping its slide, or its failure, across a rebuild, failed
   sharper decodes, vector zoom steps and which files count as failed
   (`app/viewer.rs`), and an animation waiting for its decoder

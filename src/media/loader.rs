@@ -6,10 +6,17 @@
 //! already running are left to finish (decoders cannot be interrupted) and
 //! their results are simply offered back.
 //!
+//! A decode too big to run beside another (see `turn`) waits for its turn
+//! in the queue, not on a worker, so other files decode meanwhile, and the
+//! turn goes to the most urgent one still wanted.  A JPEG XL file says in
+//! its header whether it is that big, so a worker reads that first; one
+//! whose turn has not come gives up before allocating anything.
+//!
 //! Embedded JPEG thumbnails have a lane of their own, so the blurry preview
 //! of a new slide never waits behind a 200 ms decode.
 
 use std::collections::{HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,7 +25,13 @@ use std::time::{Duration, Instant};
 
 use super::anim;
 use super::format::Format;
-use super::still::{self, Pixels, Still};
+use super::still::{self, Go, Pixels, Still};
+use super::turn::BigTurn;
+
+/// How soon a decode waiting for a big-decode turn held outside this loader
+/// (another process, or a slideshow left behind) looks again: nothing says
+/// when that one frees.
+const RETRY: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Want {
@@ -55,12 +68,102 @@ pub struct Done {
 
 pub use super::anim::Wake;
 
+/// A decode: which file, at which size.
+type Key = (u32, Want);
+
+fn key(job: &Job) -> Key {
+    (job.id, job.want)
+}
+
 #[derive(Default)]
 struct Queues {
     stills: VecDeque<Job>,
     thumbs: VecDeque<Job>,
-    running: HashSet<(u32, Want)>,
+    running: HashSet<Key>,
+    /// The still decodes of the latest request not yet done, most urgent
+    /// first: queued, running, or waiting for another decode of their file.
+    wanted: Vec<Job>,
+    /// Running JPEG XL decodes that have not yet read whether they need the
+    /// big-decode turn.
+    sizing: HashSet<Key>,
+    /// Wanted decodes known to need the big-decode turn.
+    big: HashSet<Key>,
+    /// The decode here that holds the big-decode turn.
+    holder: Option<Key>,
     quit: bool,
+}
+
+impl Queues {
+    /// How urgent the still decode `k` is: its place in the latest request,
+    /// `None` once it is no longer wanted.
+    fn rank(&self, k: Key) -> Option<usize> {
+        self.wanted.iter().position(|j| key(j) == k)
+    }
+
+    /// Whether the big decode `k` is the one to take the big-decode turn:
+    /// it is still wanted, and every JPEG XL decode wanted before it is
+    /// already decoding.  One queued, reading its header or waiting for
+    /// another decode of its file may need the turn first.
+    fn first_in_line(&self, k: Key) -> bool {
+        let decoding = |j: &Job| self.running.contains(&key(j)) && !self.sizing.contains(&key(j));
+        self.rank(k).is_some_and(|rank| self.wanted[..rank].iter().all(|j| j.format != Format::Jxl || decoding(j)))
+    }
+
+    /// Start the most urgent queued still decode that can start now.  One
+    /// known to need the big-decode turn starts only with the turn, which
+    /// it is handed.  `retry` is set when one waits only for a turn held
+    /// outside this loader.
+    fn next_still(&mut self, retry: &mut bool) -> Option<(Job, Option<BigTurn>)> {
+        for at in 0..self.stills.len() {
+            let k = key(&self.stills[at]);
+            let mut turn = None;
+            if self.big.contains(&k) {
+                if self.holder.is_some() || !self.first_in_line(k) {
+                    continue;
+                }
+                turn = BigTurn::try_take();
+                if turn.is_none() {
+                    *retry = true;
+                    continue;
+                }
+                self.holder = Some(k);
+            }
+            let job = self.stills.remove(at)?;
+            self.running.insert(k);
+            // Until it has read its header, a JPEG XL decode may need the turn.
+            if job.format == Format::Jxl && turn.is_none() {
+                self.sizing.insert(k);
+            }
+            return Some((job, turn));
+        }
+        None
+    }
+
+    /// `job` is done (`done`), or gave up waiting for the big-decode turn.
+    fn finished(&mut self, job: &Job, done: bool) {
+        let k = key(job);
+        self.running.remove(&k);
+        if job.want == Want::Thumb {
+            return;
+        }
+        self.sizing.remove(&k);
+        if self.holder == Some(k) {
+            self.holder = None;
+        }
+        if done {
+            self.wanted.retain(|j| key(j) != k);
+        } else if self.rank(k).is_some() {
+            self.big.insert(k);
+        }
+        // What the latest request wants of this file waited for it.
+        for rank in 0..self.wanted.len() {
+            let job = &self.wanted[rank];
+            if job.id == k.0 && !self.stills.iter().any(|s| key(s) == key(job)) {
+                let at = self.stills.iter().take_while(|s| self.rank(key(s)).is_some_and(|r| r < rank)).count();
+                self.stills.insert(at, job.clone());
+            }
+        }
+    }
 }
 
 struct Shared {
@@ -99,23 +202,29 @@ impl Loader {
     /// Replace everything still queued with `jobs`, most urgent first.
     /// A file already being decoded in a lane is not queued there again,
     /// at any size: a decode cannot be stopped, and two of one file (a zoom
-    /// step after another) would only add up in memory.  The caller asks
-    /// again once the running one is done.
+    /// step after another) would only add up in memory.  Such a wish is
+    /// queued once the running decode is done.
     pub fn request(&self, jobs: impl IntoIterator<Item = Job>) {
         let mut q = self.shared.q.lock().unwrap();
         q.stills.clear();
         q.thumbs.clear();
+        q.wanted.clear();
         for job in jobs {
             let thumb = job.want == Want::Thumb;
+            if !thumb {
+                q.wanted.push(job.clone());
+            }
             if q.running.iter().any(|&(id, want)| id == job.id && (want == Want::Thumb) == thumb) {
                 continue;
             }
-            if job.want == Want::Thumb {
+            if thumb {
                 q.thumbs.push_back(job);
             } else {
                 q.stills.push_back(job);
             }
         }
+        let Queues { wanted, big, .. } = &mut *q;
+        big.retain(|&k| wanted.iter().any(|j| key(j) == k));
         drop(q);
         self.shared.work.notify_all();
     }
@@ -141,49 +250,99 @@ impl Drop for Loader {
     }
 }
 
+impl Shared {
+    /// The JPEG XL decode `job` has read whether it needs the big-decode
+    /// turn (`big`): may it go on?  `turn` is the turn it was started with,
+    /// if any.  A big one goes on only while it is first in line for the
+    /// turn, and gives the turn up otherwise.
+    fn go(&self, job: &Job, big: bool, turn: &mut Option<BigTurn>) -> Go {
+        let k = key(job);
+        let mut q = self.q.lock().unwrap();
+        // Less urgent decodes may have waited for it to know.
+        q.sizing.remove(&k);
+        self.work.notify_all();
+        if big && q.first_in_line(k) {
+            if turn.is_none() && q.holder.is_none() {
+                *turn = BigTurn::try_take();
+                q.holder = turn.as_ref().map(|_| k);
+            }
+            if turn.is_some() {
+                return Go::Now(turn.take());
+            }
+        } else if turn.take().is_some() {
+            q.holder = None;
+        }
+        if big { Go::NotNow } else { Go::Now(None) }
+    }
+}
+
 fn worker(shared: &Shared, tx: &Sender<Done>, wake: &(dyn Fn() + Send + Sync), thumbs: bool) {
     loop {
-        let job = {
+        let (job, turn) = {
             let mut q = shared.q.lock().unwrap();
             loop {
                 if q.quit {
                     return;
                 }
-                let next = if thumbs { q.thumbs.pop_front() } else { q.stills.pop_front() };
-                if let Some(job) = next {
-                    q.running.insert((job.id, job.want));
-                    break job;
+                let mut retry = false;
+                let next = if thumbs {
+                    q.thumbs.pop_front().map(|job| {
+                        q.running.insert(key(&job));
+                        (job, None)
+                    })
+                } else {
+                    q.next_still(&mut retry)
+                };
+                if let Some(next) = next {
+                    break next;
                 }
-                q = shared.work.wait(q).unwrap();
+                // A turn held elsewhere frees without a word.
+                q = if retry { shared.work.wait_timeout(q, RETRY).unwrap().0 } else { shared.work.wait(q).unwrap() };
             }
         };
         let t = Instant::now();
-        let output = run(&job, shared);
-        shared.q.lock().unwrap().running.remove(&(job.id, job.want));
-        if tx.send(Done { id: job.id, want: job.want, output, elapsed: t.elapsed() }).is_err() {
-            return;
+        let output = run(&job, turn, shared);
+        let sent = {
+            let mut q = shared.q.lock().unwrap();
+            q.finished(&job, output.is_some());
+            // Sent under the lock, so that a decode started after this one
+            // ended cannot send its result first.
+            output.map(|output| tx.send(Done { id: job.id, want: job.want, output, elapsed: t.elapsed() }).is_ok())
+        };
+        shared.work.notify_all();
+        match sent {
+            Some(true) => wake(),
+            // The loader is gone.
+            Some(false) => return,
+            // It gave up waiting for the big-decode turn.
+            None => {}
         }
-        wake();
     }
 }
 
-fn run(job: &Job, shared: &Shared) -> Output {
+/// Decode `job`, handed the big-decode `turn` if it is known to need it;
+/// `None` when it gave up waiting for that turn.
+fn run(job: &Job, mut turn: Option<BigTurn>, shared: &Shared) -> Option<Output> {
     let bound = match job.want {
-        Want::Thumb => return still::jpeg_thumbnail(&job.path).map_or(Output::NoThumb, Output::Thumb),
+        Want::Thumb => return Some(still::jpeg_thumbnail(&job.path).map_or(Output::NoThumb, Output::Thumb)),
         Want::Fit(w, h) => (w.max(1), h.max(1)),
     };
     if anim::is_animated(&job.path, job.format) {
-        return Output::Anim(anim::start(&job.path, job.format, bound, shared.anim_budget, Some(shared.wake.clone())));
+        return Some(Output::Anim(anim::start(&job.path, job.format, bound, shared.anim_budget, Some(shared.wake.clone()))));
     }
+    let go = &mut |big| shared.go(job, big, &mut turn);
     // A decoder bug must cost one slide, not the app.  (Allocations past
     // the decode budget are refused up front: running out of memory aborts.)
-    match std::panic::catch_unwind(|| still::decode(&job.path, job.format, Some(bound))) {
-        Ok(Ok(mut s)) => {
+    // The turn is only ever taken whole, and the queue is locked only
+    // briefly, in `go`: a panic leaves both sound.
+    match std::panic::catch_unwind(AssertUnwindSafe(|| still::decode_when(&job.path, job.format, Some(bound), go))) {
+        Ok(Ok(Some(mut s))) => {
             s.pixels.premultiply();
-            Output::Still(s)
+            Some(Output::Still(s))
         }
-        Ok(Err(e)) => Output::Failed(e.to_string()),
-        Err(_) => Output::Failed("the decoder crashed on this file".into()),
+        Ok(Ok(None)) => None,
+        Ok(Err(e)) => Some(Output::Failed(e.to_string())),
+        Err(_) => Some(Output::Failed("the decoder crashed on this file".into())),
     }
 }
 
@@ -191,6 +350,8 @@ fn run(job: &Job, shared: &Shared) -> Output {
 mod tests {
     use super::*;
     use crate::media::exif::tests::fake_jpeg;
+    use crate::media::still::tests::big_header;
+    use crate::media::turn::Serial;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn loader() -> (Loader, Arc<AtomicUsize>) {
@@ -298,6 +459,73 @@ mod tests {
         l.shared.q.lock().unwrap().running.remove(&running);
         l.request([job(1, Want::Fit(2000, 2000))]);
         assert_eq!(l.wait(Duration::from_secs(10)).map(|d| d.want), Some(Want::Fit(2000, 2000)));
+    }
+
+    /// Wait until `l` knows that decode `k` needs the big-decode turn.
+    fn known_big(l: &Loader, k: Key) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !l.shared.q.lock().unwrap().big.contains(&k) {
+            assert!(Instant::now() < until, "{k:?} is not known to need the turn");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn big_decodes_wait_in_the_queue_not_on_a_worker() {
+        let _serial = Serial::new();
+        let dir = tempfile::tempdir().unwrap();
+        let big = big_header(dir.path(), "big.jxl");
+        let small = dir.path().join("small.png");
+        png(&small, 40, 20);
+        let fit = Want::Fit(100, 100);
+        let job = |id, path: &PathBuf, format| Job { id, path: path.clone(), format, want: fit };
+        let (l, _) = loader();
+        // The turn is held elsewhere, as by the web view in another process.
+        let held = BigTurn::try_take().expect("the turn is free");
+        // Two prefetches that need it hold no worker: the small picture
+        // behind them decodes at once.
+        l.request([job(1, &big, Format::Jxl), job(2, &big, Format::Jxl), job(9, &small, Format::Png)]);
+        assert_eq!(l.wait(Duration::from_secs(5)).map(|d| d.id), Some(9));
+        known_big(&l, (1, fit));
+        known_big(&l, (2, fit));
+        // The slide on screen, asked for later, goes first once the turn
+        // frees; prefetch 2, no longer wanted, never runs.
+        l.request([job(0, &big, Format::Jxl), job(1, &big, Format::Jxl)]);
+        known_big(&l, (0, fit));
+        drop(held);
+        let order: Vec<u32> = std::iter::from_fn(|| l.wait(Duration::from_secs(1)).map(|d| d.id)).collect();
+        assert_eq!(order, [0, 1]);
+    }
+
+    #[test]
+    fn the_big_decode_turn_goes_by_urgency_and_never_to_a_stale_decode() {
+        let _serial = Serial::new();
+        // No workers: the queue is driven by hand.
+        let shared = Shared { q: Mutex::default(), work: Condvar::new(), anim_budget: 0, wake: Arc::new(|| {}) };
+        let l = Loader { shared: Arc::new(shared), rx: channel().1 };
+        let sh = &l.shared;
+        let start = || sh.q.lock().unwrap().next_still(&mut false);
+        let job = |id| Job { id, path: PathBuf::from("x.jxl"), format: Format::Jxl, want: Want::Fit(100, 100) };
+        l.request([job(0), job(1)]);
+        let ((shown, _), (next, _)) = (start().unwrap(), start().unwrap());
+        // The prefetch has read its header first: though the turn is free,
+        // it waits for the slide on screen, which may need it too.
+        assert!(matches!(sh.go(&next, true, &mut None), Go::NotNow));
+        sh.q.lock().unwrap().finished(&next, false);
+        let Go::Now(Some(turn)) = sh.go(&shown, true, &mut None) else { panic!("the slide on screen takes the turn") };
+        assert!(start().is_none(), "the prefetch waits in the queue");
+        drop(turn);
+        sh.q.lock().unwrap().finished(&shown, true);
+        let (next, mut turn) = start().expect("then the prefetch starts");
+        assert!(next.id == 1 && turn.is_some(), "with the turn");
+        // The user moves on before it has read its header: it gives the
+        // turn up and is not queued again.
+        l.request([job(2)]);
+        assert!(matches!(sh.go(&next, true, &mut turn), Go::NotNow));
+        sh.q.lock().unwrap().finished(&next, false);
+        assert!(turn.is_none() && BigTurn::try_take().is_some(), "the turn is free");
+        let q = sh.q.lock().unwrap();
+        assert!(q.holder.is_none() && q.stills.iter().map(|j| j.id).eq([2]));
     }
 
     #[test]
