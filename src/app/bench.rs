@@ -237,7 +237,8 @@ fn one_decimal(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
 
-/// Resident memory now and at its peak, in MB (Linux only).
+/// Resident memory now and at its peak, in MB (the working set on Windows).
+#[cfg(not(windows))]
 pub fn rss_mb() -> (f64, f64) {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let field = |name: &str| {
@@ -250,7 +251,21 @@ pub fn rss_mb() -> (f64, f64) {
     (field("VmRSS:"), field("VmHWM:"))
 }
 
-/// CPU time used by the process so far, in seconds (Linux only).
+#[cfg(windows)]
+pub fn rss_mb() -> (f64, f64) {
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: `c` is a counters struct of the size it says.
+    if !unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) }.as_bool() {
+        return (0.0, 0.0);
+    }
+    let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
+    (mb(c.WorkingSetSize), mb(c.PeakWorkingSetSize))
+}
+
+/// CPU time used by the process so far, in seconds.
+#[cfg(not(windows))]
 fn cpu_seconds() -> f64 {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     // Fields after the parenthesised command name; utime and stime are the
@@ -259,4 +274,18 @@ fn cpu_seconds() -> f64 {
     let f: Vec<&str> = rest.split_whitespace().collect();
     let tick = |i: usize| f.get(i).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
     (tick(11) + tick(12)) / 100.0
+}
+
+#[cfg(windows)]
+fn cpu_seconds() -> f64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: four FILETIMEs to fill in.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) }.is_err() {
+        return 0.0;
+    }
+    // In units of 100 ns.
+    let secs = |t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as f64 / 1e7;
+    secs(kernel) + secs(user)
 }

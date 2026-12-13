@@ -183,11 +183,15 @@ jobs:
             instant-slideshow-*.tar.gz
             instant-slideshow-*.zip
 
-      # Run the zip's program as a user would, from a copy of its folder: a
-      # picture, then a video, each to its first frame.  These machines
-      # have no graphics card, so Mesa's software OpenGL (llvmpipe) stands
-      # in, next to the copy only; libmpv and vulkan-1.dll load from the
-      # zip's files, and with no sound device the video plays silently.
+      # Run the zip's program as a user would, from a copy of its folder.
+      # These machines have no graphics card, so Mesa's software OpenGL
+      # (llvmpipe) stands in, next to the copy only; libmpv and vulkan-1.dll
+      # load from the zip's files, and with no sound device videos play
+      # silently.  Each run must end on its own, with no warning or error:
+      #  - a picture, then a video, each to its first frame;
+      #  - a 2 s video on its own for 13 s, which must keep playing round;
+      #  - 30 s of Next every 250 ms through a picture and videos of four
+      #    sizes and codecs, whose memory must level off.
       - name: Run the zip's program
         if: runner.os == 'Windows'
         shell: bash
@@ -197,31 +201,45 @@ jobs:
           MESA_SHA256: 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1
           GALLIUM_DRIVER: llvmpipe
           RUST_LOG: info
+          BENCH_SOAK_S: "30"
         run: |
           curl -fsSL --retry 3 -o mesa.7z "https://github.com/pal1000/mesa-dist-win/releases/download/$MESA_RELEASE/$MESA_ASSET"
           echo "$MESA_SHA256  mesa.7z" | sha256sum -c -
           run=$RUNNER_TEMP/run
-          mkdir "$run"
+          mkdir -p "$run/media"
           cp instant-slideshow-${{ matrix.name }}/*.exe instant-slideshow-${{ matrix.name }}/*.dll "$run/"
           7z e -o"$run" mesa.7z x64/opengl32.dll x64/libgallium_wgl.dll
-          cp assets/icon.png "$run/still.png"
-          cp assets/keepawake.mp4 "$run/clip.mp4"
+          cp assets/icon.png "$run/media/e_still.png"
+          cp tests/fixtures/video/* "$run/media/"
           bad=0
-          for f in still.png clip.mp4; do
-            echo "::group::$f"
-            status=0
-            timeout 120 "$run/instant-slideshow.exe" --bench startup "$run/$f" > "$run/out.txt" 2> "$run/log.txt" || status=$?
-            cat "$run/log.txt" "$run/out.txt"
+          fail() { echo "::error::$what: $1"; bad=1; }
+          # One run of the program; its JSON result is left in $result.
+          try() {
+            what=$1; shift
+            echo "::group::$what"
+            local status=0
+            timeout 180 "$run/instant-slideshow.exe" "$@" > "$run/out.txt" 2> "$run/log.txt" || status=$?
+            cat "$run/log.txt"
+            result=$(grep -o '{.*}' "$run/out.txt" | tail -n 1 || true)
+            echo "result: $result"
             echo "::endgroup::"
-            fail() { echo "::error::$f: $1"; bad=1; }
             [ $status = 0 ] || fail "the program ended with status $status"
-            grep -q '"first_image_ms"' "$run/out.txt" || fail "no first frame"
+            [ -n "$result" ] || fail "no result"
             grep -q ' INFO instant_slideshow::app::gfx\] OpenGL' "$run/log.txt" || fail "no OpenGL"
-            if [ $f = clip.mp4 ]; then
-              grep -qi 'instant_slideshow::media::mpv\] using .*libmpv-2\.dll' "$run/log.txt" || fail "libmpv-2.dll did not load"
-            fi
             if grep -E ' (WARN|ERROR) instant_slideshow' "$run/log.txt"; then fail "warnings or errors above"; fi
-          done
+          }
+          # Whether the result passes a test (Python, on the result r).
+          check() { python -c "import json,sys; r=json.loads(sys.argv[1]); sys.exit(0 if ($1) else 1)" "$result" || fail "$2"; }
+          try picture --bench startup "$run/media/e_still.png"
+          check '"first_image_ms" in r' "no first frame"
+          try video --bench startup "$run/media/b_1280x720.mp4"
+          check '"first_image_ms" in r' "no first frame"
+          grep -qi 'instant_slideshow::media::mpv\] using .*libmpv-2\.dll' "$run/log.txt" || fail "libmpv-2.dll did not load"
+          try "video, round and round" --bench idle "$run/media/b_1280x720.mp4"
+          check 'r.get("frames_per_s", 0) >= 10' "the video stopped (frames_per_s under 10)"
+          try "a slide every 250 ms" --bench soak -s name "$run/media"
+          check 'r.get("slides_shown", 0) >= 60' "too few slides shown"
+          check 'r["rss_mb_end"] <= r["rss_mb_every_10s"][1] + 100' "memory grew by more than 100 MB after the first 10 s"
           exit $bad
 
   release:

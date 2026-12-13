@@ -221,7 +221,11 @@ Every push runs the tests on Windows and Linux in GitHub Actions and builds
 the Windows zip (with libmpv from
 [mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake), and
 the [Vulkan loader](https://github.com/KhronosGroup/Vulkan-Loader) it
-needs, built from source) and the Linux tarball. To try a commit, open its
+needs, built from source) and the Linux tarball. CI then runs the zip's
+program on a Windows machine, with Mesa's software OpenGL standing in for
+a graphics card: a picture and a video must each reach their first frame,
+a short video must keep playing round, and 30 s of fast stepping through
+videos of several sizes must leave memory level. To try a commit, open its
 run on the Actions tab and download the zip from the **Artifacts** section
 at the bottom of the run's page. To publish a release, push a tag such as
 `v2.0.0`: once the tests pass, both packages are attached to a GitHub

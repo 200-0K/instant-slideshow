@@ -186,7 +186,10 @@ before any in System32, which does no harm: mpv draws through the
 window's OpenGL context and `auto-safe` hardware decoding never picks
 Vulkan, so the loader is linked but never asked for a device, and a loader
 works with whatever drivers are installed. CI checks that the zip's exe
-and DLLs import nothing but Windows' own DLLs and each other. At start,
+and DLLs import nothing but Windows' own DLLs and each other, then runs
+the zip's program (the hidden `--bench` modes, on a picture and the videos
+in `tests/fixtures/video`) under Mesa's llvmpipe, so that libmpv and the
+loader are seen to load and play on Windows before a user tries. At start,
 `main` takes the current folder out of the DLL search
 (`SetDllDirectoryW("")`, which keeps PATH): "Open with" makes it the
 folder of the picture opened, where a planted `mpv-2.dll` or
