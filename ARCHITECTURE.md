@@ -301,6 +301,8 @@ common change has one place to start:
   settings changes, and session summaries;
 - opening, reordering and the start screen's defaults, and on Windows
   following a shortcut (`app/source.rs`);
+- several paths on the command line, of which the first that plays opens,
+  and `--last` and `--serve` refusing them (`main.rs`);
 - where the window opens (`app/place.rs`) and which character a key
   stands for in shortcuts;
 - restoring from a trash on another filesystem or mount, with the file's

@@ -78,7 +78,9 @@ slideshow continued from the start screen keeps its own.
 | `--serve` | Start the web view instead of the window (see below). |
 
 You can also drop a folder or file onto the window, or a shortcut to one
-on Windows. Of several dropped at once, the first opens.
+on Windows. Of several at once, whether dropped onto the window or onto
+the exe, sent to it from Explorer or given on the command line, the first
+that can be played opens, with a note saying so.
 
 ### Keys and mouse
 

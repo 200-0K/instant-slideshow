@@ -20,8 +20,10 @@ use instant_slideshow::store::{self, Store};
 #[command(version, about)]
 struct Cli {
     /// A folder, a picture or video (its folder plays, starting there), or a
-    /// .txt list of files.  Without one, the start screen opens.
-    path: Option<PathBuf>,
+    /// .txt list of files.  Of several, the first that can be played opens.
+    /// Without one, the start screen opens.
+    #[arg(value_name = "PATH")]
+    paths: Vec<PathBuf>,
     /// Seconds per slide.
     #[arg(short, long)]
     duration: Option<f64>,
@@ -29,7 +31,7 @@ struct Cli {
     #[arg(short, long, value_parser = app::parse_sort)]
     sort: Option<Sort>,
     /// Continue the most recent slideshow (in another order with -s).
-    #[arg(long, conflicts_with = "path")]
+    #[arg(long, conflicts_with = "paths")]
     last: bool,
     /// Only the folder itself, not its subfolders.
     #[arg(long)]
@@ -42,7 +44,7 @@ struct Cli {
     import: Option<PathBuf>,
     /// Serve the recent slideshows to phones and tablets on this network
     /// (a web page; no window opens).
-    #[arg(long, conflicts_with_all = ["path", "last"])]
+    #[arg(long, conflicts_with_all = ["paths", "last"])]
     serve: bool,
     /// Address to serve on (with --serve); 127.0.0.1 keeps it to this computer.
     #[arg(long, default_value = "0.0.0.0", requires = "serve")]
@@ -96,7 +98,7 @@ fn run(started: Instant) {
                 }
                 Err(e) => fatal(&format!("Cannot import {}: {e}", file.display())),
             }
-            if cli.path.is_none() && !cli.last {
+            if cli.paths.is_empty() && !cli.last {
                 return;
             }
         }
@@ -120,12 +122,14 @@ fn run(started: Instant) {
     }
     let state = store.as_ref().map(Store::load).unwrap_or_default();
 
-    let launch = if let Some(path) = &cli.path {
-        match source::classify(path) {
-            Ok(target) => {
+    // Explorer passes every file dropped onto the exe or its shortcut, or
+    // sent to it, at once.
+    let launch = if !cli.paths.is_empty() {
+        match app::first_playable(&cli.paths) {
+            Ok((target, note)) => {
                 let mut s = source::open_session(&target, &state, cli.sort);
                 apply_cli(&cli, &mut s);
-                Launch::Show(s)
+                Launch::Show(s, note)
             }
             // A script learns from the exit code; "Open with" or a stale
             // shortcut gets the start screen saying why.
@@ -146,7 +150,7 @@ fn run(started: Instant) {
                     _ => last.clone(),
                 };
                 apply_cli(&cli, &mut s);
-                Launch::Show(s)
+                Launch::Show(s, None)
             }
             None => Launch::Picker,
         }
@@ -409,4 +413,50 @@ fn log_panics() {
             log.to_file(log::Level::Error, "panic", &format_args!("thread '{}' {info}", thread.name().unwrap_or("?")));
         }
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("instant-slideshow").chain(args.iter().copied()))
+    }
+
+    /// Explorer starts the program once with every file dropped onto it.
+    #[test]
+    fn several_paths_are_taken() {
+        let cli = parse(&["a.jpg", "-d", "5", "b.jpg", r"C:\Photos"]).unwrap();
+        assert_eq!(cli.paths, [PathBuf::from("a.jpg"), "b.jpg".into(), r"C:\Photos".into()]);
+        assert_eq!(cli.duration, Some(5.0));
+        assert!(parse(&[]).unwrap().paths.is_empty());
+    }
+
+    #[test]
+    fn paths_conflict_with_last_and_serve() {
+        for args in [&["--last", "a.jpg"][..], &["a.jpg", "b.jpg", "--last"], &["--serve", "a.jpg"], &["--serve", "--last"]] {
+            assert_eq!(parse(args).err().map(|e| e.kind()), Some(clap::error::ErrorKind::ArgumentConflict), "{args:?}");
+        }
+        assert!(parse(&["--last", "-s", "name"]).is_ok());
+        assert!(parse(&["--serve", "--port", "9000"]).is_ok());
+        assert!(parse(&["--import", "recents.json", "a.jpg", "b.jpg"]).is_ok());
+    }
+
+    #[test]
+    fn the_first_path_that_plays_opens_with_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["b.jpg", "c.png", "notes.docx"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let paths: Vec<PathBuf> = ["gone.jpg", "notes.docx", "b.jpg", "c.png"].iter().map(|n| dir.path().join(n)).collect();
+        let (target, note) = app::first_playable(&paths).unwrap();
+        assert_eq!(target.start_file, Some(dir.path().join("b.jpg")));
+        assert_eq!(note.as_deref(), Some("Opened b.jpg: drop one folder or file at a time"));
+        // One path is no news.
+        let (target, note) = app::first_playable(&paths[3..]).unwrap();
+        assert_eq!((target.start_file, note), (Some(dir.path().join("c.png")), None));
+        // None plays: why the first does not.
+        let why = app::first_playable(&paths[..2]).err().unwrap();
+        assert!(why.starts_with("Cannot open") && why.contains("gone.jpg"), "{why}");
+    }
 }
