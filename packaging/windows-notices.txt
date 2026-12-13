@@ -1,0 +1,84 @@
+Libraries that come with Instant Slideshow for Windows
+======================================================
+
+Next to instant-slideshow.exe, this zip holds two libraries made by
+others: libmpv-2.dll and vulkan-1.dll. Their notices come first; those of
+what is built into the program itself follow.
+
+
+libmpv-2.dll
+------------
+
+The video player: libmpv, from mpv at commit afd386480c (v0.42.0-269),
+with FFmpeg N-129782-ga08586ab6 and the other libraries that
+mpv-winbuild-cmake builds in (x264, x265, dav1d, libass and more). It is
+that project's build of 10 December 2026:
+
+  release 20261210, file mpv-dev-x86_64-20261210-git-afd386480c.7z
+  https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210
+
+FFmpeg is configured with --enable-gpl --enable-version3, so the library
+as a whole is under the GNU General Public License, version 3 or later,
+whose text is in LICENSE. The libraries in it keep their own licences,
+all compatible with that one.
+
+Its corresponding source:
+
+- the build recipe, mpv-winbuild-cmake at the commit of that release:
+  https://github.com/shinchiro/mpv-winbuild-cmake/tree/75033c1e5b207aee88d0c44a5839331ba64dfb5d
+- mpv: https://github.com/mpv-player/mpv/tree/afd386480c
+- FFmpeg: https://github.com/FFmpeg/FFmpeg/tree/a08586ab6
+- every other library: the repository that the recipe's packages/*.cmake
+  file for it names, as it was on 10 December 2026.
+
+
+vulkan-1.dll
+------------
+
+The Khronos Vulkan loader, version 1.4.371, built for this zip from
+https://github.com/KhronosGroup/Vulkan-Loader at tag v1.4.371 (commit
+b5ec03ef9a427322255d56d6701298574a2050a2). libmpv-2.dll does not load
+without it, though the program plays videos through OpenGL.
+
+It is under the Apache License 2.0, in the loader's LICENSE.txt below.
+Two of its source files are under other terms, with these notices:
+
+loader/cJSON.c:
+
+  Copyright (c) 2009-2017 Dave Gamble and cJSON contributors
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  THE SOFTWARE.
+
+loader/dirent_on_windows.c:
+
+  Copyright Kevlin Henney, 1997, 2003, 2012. All rights reserved.
+  Copyright (c) 2015 The Khronos Group Inc.
+  Copyright (c) 2015 Valve Corporation
+  Copyright (c) 2015 LunarG, Inc.
+  Permission to use, copy, modify, and distribute this software and its
+  documentation for any purpose is hereby granted without fee, provided
+  that this copyright and permissions notice appear in all copies and
+  derivatives.
+
+  This software is supplied "as is" without express or implied warranty.
+
+  But that said, if there are any problems please get in touch.
+
+The loader's LICENSE.txt:
+

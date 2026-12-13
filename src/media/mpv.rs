@@ -151,27 +151,57 @@ fn candidates() -> Vec<PathBuf> {
 
 fn lib() -> Result<&'static Lib, String> {
     static LIB: OnceLock<Result<Lib, String>> = OnceLock::new();
-    LIB.get_or_init(|| {
-        let mut last = String::from("libmpv was not found");
-        for path in candidates() {
-            if path.is_absolute() && !path.exists() {
-                continue;
+    LIB.get_or_init(|| load(candidates())).as_ref().map_err(Clone::clone)
+}
+
+/// The first of `paths` that loads.  Failing that, the first failure: that
+/// of the copy next to the program, if there is one, which says more than
+/// the names not found elsewhere after it.
+fn load(paths: Vec<PathBuf>) -> Result<Lib, String> {
+    let mut first = None;
+    for path in paths {
+        if path.is_absolute() && !path.exists() {
+            continue;
+        }
+        // SAFETY: loading libmpv runs only its own initialisers.
+        match unsafe { libloading::Library::new(&path) } {
+            Ok(lib) => {
+                // SAFETY: this is libmpv; the bound signatures are its own.
+                let fns = unsafe { Fns::load(&lib) }?;
+                log::info!("using {}", path.display());
+                return Ok(Lib { fns, _lib: lib });
             }
-            // SAFETY: loading libmpv runs only its own initialisers.
-            match unsafe { libloading::Library::new(&path) } {
-                Ok(lib) => {
-                    // SAFETY: this is libmpv; the bound signatures are its own.
-                    let fns = unsafe { Fns::load(&lib) }?;
-                    log::info!("using {}", path.display());
-                    return Ok(Lib { fns, _lib: lib });
-                }
-                Err(e) => last = format!("libmpv could not be loaded: {e}"),
+            Err(e) => {
+                first.get_or_insert_with(|| load_error(&path, &e));
             }
         }
-        Err(last)
-    })
-    .as_ref()
-    .map_err(Clone::clone)
+    }
+    Err(first.unwrap_or_else(|| "libmpv was not found".into()))
+}
+
+/// Why `path` did not load.  On Windows, libloading's own text is only
+/// "LoadLibraryExW failed": the reason is the system error under it, which
+/// does not name the file.  dlopen's text names the file and the reason.
+fn load_error(path: &Path, e: &libloading::Error) -> String {
+    match std::error::Error::source(e).and_then(|s| s.downcast_ref::<std::io::Error>()) {
+        Some(os) => system_load_error(path, os),
+        None => format!("libmpv could not be loaded: {e}"),
+    }
+}
+
+/// Windows' ERROR_MOD_NOT_FOUND: the DLL, or one that it needs, is missing.
+const MOD_NOT_FOUND: i32 = 126;
+
+fn system_load_error(path: &Path, os: &std::io::Error) -> String {
+    // Only files that are there are tried by their full path, so what is
+    // missing is a DLL that this one needs.
+    if path.is_absolute() && os.raw_os_error() == Some(MOD_NOT_FOUND) {
+        return format!(
+            "libmpv could not be loaded: a DLL that {} needs is missing, such as vulkan-1.dll, which comes with it",
+            path.display()
+        );
+    }
+    format!("libmpv could not be loaded: {}: {os}", path.display())
 }
 
 /// Whether video playback is available (loads libmpv on first call).
@@ -473,5 +503,38 @@ impl Drop for Render {
             drop(Box::from_raw(self.get_proc));
             drop(Box::from_raw(self.wake));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A copy next to the program that will not load is what the message
+    /// is about, not the names tried after it.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_failure_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled = dir.path().join("libmpv.so.2");
+        std::fs::write(&bundled, b"not a library").unwrap();
+        let missing = dir.path().join("gone.so");
+        let names = vec![missing, bundled.clone(), PathBuf::from("libinstant-slideshow-none.so")];
+        let why = load(names).err().unwrap();
+        assert!(why.contains(&bundled.display().to_string()), "{why}");
+        assert!(!why.contains("instant-slideshow-none"), "{why}");
+    }
+
+    #[test]
+    fn a_missing_dependency_is_said() {
+        let bundled = std::env::temp_dir().join("libmpv-2.dll");
+        let why = system_load_error(&bundled, &std::io::Error::from_raw_os_error(MOD_NOT_FOUND));
+        assert!(why.contains(&format!("a DLL that {} needs is missing", bundled.display())), "{why}");
+        // A name looked up on the search path may itself be what is missing.
+        let why = system_load_error(Path::new("mpv-2.dll"), &std::io::Error::from_raw_os_error(MOD_NOT_FOUND));
+        assert!(why.starts_with("libmpv could not be loaded: mpv-2.dll: "), "{why}");
+        // Other reasons are the system's own words.
+        let denied = std::io::Error::from_raw_os_error(5);
+        assert_eq!(system_load_error(&bundled, &denied), format!("libmpv could not be loaded: {}: {denied}", bundled.display()));
     }
 }
