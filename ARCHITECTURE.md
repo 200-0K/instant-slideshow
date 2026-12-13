@@ -139,7 +139,10 @@ frames there at random.
   slideshow never stops on it.
 - mpv keeps the last frame at the end of a file and stays unpaused
   (`keep-open-pause=no`): the viewer alone decides about pause, replays and
-  moving on.
+  moving on. A seek never goes past the last frame, where mpv may stop
+  without ever saying the file ended (libmpv 0.37 with sound, after such a
+  seek while paused); a file that plays, near its end, and has not moved
+  for 1.5 seconds counts as ended all the same.
 
 **One settings file, many writers.** The window and the web server may run
 at the same time. Every change goes through `Store::edit`, a locked
@@ -260,8 +263,9 @@ common change has one place to start:
   longer wanted;
 - the viewer keeping its slide, or its failure, across a rebuild, failed
   sharper decodes, vector zoom steps and which files count as failed
-  (`app/viewer.rs`), and an animation waiting for its decoder
-  (`app/slides.rs`);
+  (`app/viewer.rs`), where a seek in a video lands and when one that
+  stopped at its end counts as ended (`app/video.rs`), and an animation
+  waiting for its decoder (`app/slides.rs`);
 - a double-click leaving the slide, its clock and its pause as they were,
   and a single click stepping back once, after the double-click time
   (`app/mod.rs`);

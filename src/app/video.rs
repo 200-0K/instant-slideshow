@@ -35,6 +35,16 @@ const P_VID: u64 = 7;
 /// so the slideshow never stops on it.
 const STALL: Duration = Duration::from_secs(10);
 
+/// mpv may stop at the very end of a file without ever saying it ended
+/// (libmpv 0.37 with sound, when a seek while paused landed at or past the
+/// last frame).  A file that plays this near its end (seconds) and whose
+/// position has not moved for `STUCK` has ended all the same.
+const NEAR_END: f64 = 0.5;
+const STUCK: Duration = Duration::from_millis(1500);
+/// A seek goes no nearer the end than this (seconds), so it lands on a
+/// frame before the last one at any common frame rate.
+const SEEK_END: f64 = 0.25;
+
 /// The framebuffer mpv draws into, and its texture.
 struct Target {
     fbo: glow::Framebuffer,
@@ -81,6 +91,11 @@ pub struct Video {
     /// Our file plays and has a picture: what mpv draws now is its own.
     live: bool,
     asked_at: Instant,
+    /// mpv's pause, as last set.
+    paused: bool,
+    /// When the position last moved, or playing was last asked for (see
+    /// `ended_at`).
+    moved_at: Instant,
     pub duration: f64,
     pub position: f64,
     /// Played to the end: mpv holds the last frame.
@@ -160,6 +175,8 @@ impl Video {
             phase: Phase::Done,
             live: false,
             asked_at: Instant::now(),
+            paused: false,
+            moved_at: Instant::now(),
             duration: 0.0,
             position: 0.0,
             eof: false,
@@ -181,6 +198,7 @@ impl Video {
         self.phase = Phase::Waiting;
         self.live = false;
         self.asked_at = Instant::now();
+        self.moved_at = self.asked_at;
         self.duration = 0.0;
         self.position = 0.0;
         self.eof = false;
@@ -214,13 +232,17 @@ impl Video {
     /// this is the one place its pause state is decided.
     pub fn set_pause(&mut self, paused: bool) {
         let _ = self.mpv.set_flag("pause", paused);
+        self.paused = paused;
+        self.moved_at = Instant::now();
     }
 
     /// Jump to `seconds`; `exact` for the final position of a drag.
     pub fn seek(&mut self, seconds: f64, exact: bool) {
-        let t = format!("{:.3}", seconds.max(0.0));
+        let at = seek_target(seconds, self.duration);
+        let t = format!("{at:.3}");
         let _ = self.mpv.command(0, &["seek", &t, if exact { "absolute+exact" } else { "absolute+keyframes" }]);
-        self.position = seconds;
+        self.position = at;
+        self.moved_at = Instant::now();
     }
 
     /// Play from the start.
@@ -253,8 +275,21 @@ impl Video {
     }
 
     /// When the current file is given up if it still shows nothing.
-    pub fn deadline(&self) -> Option<Instant> {
+    fn give_up_at(&self) -> Option<Instant> {
         (self.item.is_some() && !self.has_picture()).then_some(self.asked_at + STALL)
+    }
+
+    /// When the current file counts as ended though mpv has not said so:
+    /// it plays, near its end, and stopped moving (see `NEAR_END`).
+    fn ended_at(&self) -> Option<Instant> {
+        let playing = self.phase == Phase::Playing && (self.live || self.no_video) && !self.paused;
+        if playing && !self.eof && self.error.is_none() { stuck_at(self.position, self.duration, self.moved_at) } else { None }
+    }
+
+    /// The next moment the player changes on its own, with no word from
+    /// mpv to wake the app.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.give_up_at().into_iter().chain(self.ended_at()).min()
     }
 
     /// Handle mpv's events and draw a new frame if one is due.  `bound` is
@@ -265,8 +300,16 @@ impl Video {
         while let Some(ev) = self.mpv.next_event() {
             redraw |= self.on_event(ev);
         }
-        if self.deadline().is_some_and(|t| Instant::now() >= t) {
+        let now = Instant::now();
+        if self.give_up_at().is_some_and(|t| now >= t) {
             self.error = Some(format!("no picture after {} seconds", STALL.as_secs()));
+            redraw = true;
+        }
+        // As at a real end: the viewer plays it again or moves on.
+        if self.ended_at().is_some_and(|t| now >= t) {
+            log::info!("the video stopped {:.2} s before its end: taken as its end", self.duration - self.position);
+            self.eof = true;
+            self.plays += 1;
             redraw = true;
         }
         let Some(gfx) = gfx else { return redraw };
@@ -363,7 +406,10 @@ impl Video {
             // The rest describe the file playing, which may not be ours yet.
             _ if self.phase != Phase::Playing => {}
             (P_DURATION, Value::Double(d)) => self.duration = d,
-            (P_TIME, Value::Double(t)) => self.position = t,
+            (P_TIME, Value::Double(t)) => {
+                self.position = t;
+                self.moved_at = Instant::now();
+            }
             (P_EOF, Value::Flag(eof)) => {
                 if eof && !self.eof {
                     self.plays += 1;
@@ -495,6 +541,20 @@ fn free(gfx: &mut Gfx, t: Target) {
     gfx.painter.free_texture(t.id);
 }
 
+/// When a file playing at `position` of `duration` seconds, whose position
+/// last moved at `moved_at`, has ended though mpv has not said so; None
+/// while it is not near its end (or its length is unknown).
+fn stuck_at(position: f64, duration: f64, moved_at: Instant) -> Option<Instant> {
+    (duration > 0.0 && position >= duration - NEAR_END).then_some(moved_at + STUCK)
+}
+
+/// Where a seek to `seconds` goes in a file of `duration` seconds (0 when
+/// not known yet): not past the last frame, nor before the start.
+fn seek_target(seconds: f64, duration: f64) -> f64 {
+    let last = if duration > 0.0 { duration - SEEK_END } else { f64::INFINITY };
+    seconds.min(last).max(0.0)
+}
+
 /// libmpv expects OpenGL's default state for these; egui leaves them changed.
 fn clean_state(gl: &glow::Context) {
     // SAFETY: plain state changes on the current context.
@@ -503,5 +563,34 @@ fn clean_state(gl: &glow::Context) {
         gl.disable(glow::SCISSOR_TEST);
         gl.disable(glow::FRAMEBUFFER_SRGB);
         gl.color_mask(true, true, true, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_seek_lands_before_the_last_frame() {
+        // A click at the far end of the seek bar of an 8 s file at 30 fps,
+        // whose last frame starts at 7.967 s.
+        assert!(seek_target(8.0, 8.0) < 8.0 - 2.0 / 30.0);
+        assert!(seek_target(9.0, 8.0) < 8.0 - 2.0 / 30.0);
+        assert_eq!(seek_target(3.0, 8.0), 3.0);
+        assert_eq!(seek_target(-1.0, 8.0), 0.0);
+        // Shorter than the margin, or of a length not known yet.
+        assert_eq!(seek_target(0.2, 0.2), 0.0);
+        assert_eq!(seek_target(5.0, 0.0), 5.0);
+    }
+
+    #[test]
+    fn a_file_that_stops_moving_at_its_end_has_ended() {
+        let t = Instant::now();
+        // Where a seek to the very end lands, and mpv stopped there.
+        assert_eq!(stuck_at(seek_target(8.0, 8.0), 8.0, t), Some(t + STUCK));
+        assert_eq!(stuck_at(1199.99, 1200.0, t), Some(t + STUCK));
+        // Anywhere else it may be loading or waiting on a slow disk.
+        assert_eq!(stuck_at(4.0, 8.0, t), None);
+        assert_eq!(stuck_at(0.0, 0.0, t), None);
     }
 }
