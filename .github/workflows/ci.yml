@@ -183,6 +183,47 @@ jobs:
             instant-slideshow-*.tar.gz
             instant-slideshow-*.zip
 
+      # Run the zip's program as a user would, from a copy of its folder: a
+      # picture, then a video, each to its first frame.  These machines
+      # have no graphics card, so Mesa's software OpenGL (llvmpipe) stands
+      # in, next to the copy only; libmpv and vulkan-1.dll load from the
+      # zip's files, and with no sound device the video plays silently.
+      - name: Run the zip's program
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          MESA_RELEASE: "26.3.1"
+          MESA_ASSET: mesa3d-26.3.1-release-msvc.7z
+          MESA_SHA256: 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1
+          GALLIUM_DRIVER: llvmpipe
+          RUST_LOG: info
+        run: |
+          curl -fsSL --retry 3 -o mesa.7z "https://github.com/pal1000/mesa-dist-win/releases/download/$MESA_RELEASE/$MESA_ASSET"
+          echo "$MESA_SHA256  mesa.7z" | sha256sum -c -
+          run=$RUNNER_TEMP/run
+          mkdir "$run"
+          cp instant-slideshow-${{ matrix.name }}/*.exe instant-slideshow-${{ matrix.name }}/*.dll "$run/"
+          7z e -o"$run" mesa.7z x64/opengl32.dll x64/libgallium_wgl.dll
+          cp assets/icon.png "$run/still.png"
+          cp assets/keepawake.mp4 "$run/clip.mp4"
+          bad=0
+          for f in still.png clip.mp4; do
+            echo "::group::$f"
+            status=0
+            timeout 120 "$run/instant-slideshow.exe" --bench startup "$run/$f" > "$run/out.txt" 2> "$run/log.txt" || status=$?
+            cat "$run/log.txt" "$run/out.txt"
+            echo "::endgroup::"
+            fail() { echo "::error::$f: $1"; bad=1; }
+            [ $status = 0 ] || fail "the program ended with status $status"
+            grep -q '"first_image_ms"' "$run/out.txt" || fail "no first frame"
+            grep -q ' INFO instant_slideshow::app::gfx\] OpenGL' "$run/log.txt" || fail "no OpenGL"
+            if [ $f = clip.mp4 ]; then
+              grep -qi 'instant_slideshow::media::mpv\] using .*libmpv-2\.dll' "$run/log.txt" || fail "libmpv-2.dll did not load"
+            fi
+            if grep -E ' (WARN|ERROR) instant_slideshow' "$run/log.txt"; then fail "warnings or errors above"; fi
+          done
+          exit $bad
+
   release:
     name: Release
     needs: [check, package]
