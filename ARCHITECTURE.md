@@ -153,7 +153,8 @@ so positions mean the same file in both.
   holds until the playlist is built again, so a delete or undo elsewhere
   does not cut off a video that is playing.
 - **Undo.** The server remembers its 20 latest deletes. Undo names one of
-  them, so a client cannot restore anything else from the trash.
+  them, so a client cannot restore anything else from the trash. The page
+  keeps them too, and after an undo offers the one before.
 - **Rescans.** A folder opened again after five minutes, or a list file
   that changed, is read again in the background; the old playlist serves
   until the new one is swapped in. A rescan that finds the same files in

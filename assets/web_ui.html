@@ -46,6 +46,8 @@
     border: 0;
     padding: 0;
     cursor: pointer;
+    /* Two quick taps are two taps, never a zoom. */
+    touch-action: manipulation;
   }
   svg { display: block; }
   [hidden] { display: none !important; }
@@ -266,6 +268,7 @@
   .dur .ctl { width: 30px; margin: 0 -5px; color: #969696; }
   #durText { width: 50px; text-align: center; color: var(--icon); font-size: 16px; }
   .trash { color: #c87878; }
+  .trash:disabled { opacity: 0.4; cursor: default; }
   .trash:active { color: #ff3c3c; }
   .trash:active svg { background: #5a1919; border-radius: 4px; box-shadow: 0 0 0 3px #5a1919; }
 
@@ -416,30 +419,42 @@
 
   // Filled in by the server: the limits shared with the desktop app
   // (default_duration, max_duration, loader_delay_ms), whether a delete can
-  // be undone on the PC (can_undo) and what its trash is called (trash).
+  // be undone on the PC (can_undo), how many it keeps (undo_depth) and what
+  // its trash is called (trash).
   const CONFIG = JSON.parse($('config').textContent);
   const touchOnly = matchMedia('(hover: none)').matches;
 
   // ---------- helpers ----------
 
+  // A tap this soon after what is under the finger changed is most likely
+  // the second tap of a double tap, aimed at what was there before: the
+  // buttons that delete and restore ignore it.
+  const TAP_GUARD_MS = 600;
+
   // A message at the bottom: an error unless `info`, gone after 8 s unless
   // `sticky`, with an optional button: `action` = {label, run}.
   let bannerTimer = 0;
   let bannerOffline = false;     // the banner says the PC cannot be reached
+  let bannerAt = 0;              // when it last changed
+  let bannerRun = null;          // what its button does
   function showBanner(message, { sticky = false, info = false, action = null } = {}) {
     els.bannerText.textContent = message;
     els.bannerAction.hidden = !action;
-    if (action) {
-      els.bannerAction.textContent = action.label;
-      els.bannerAction.onclick = action.run;
-    }
+    if (action) els.bannerAction.textContent = action.label;
+    bannerRun = action && action.run;
     els.banner.classList.toggle('info', info);
     els.banner.hidden = false;
     bannerOffline = false;
+    bannerAt = performance.now();
     clearTimeout(bannerTimer);
     if (!sticky) bannerTimer = setTimeout(() => { els.banner.hidden = true; }, 8000);
   }
   els.banner.addEventListener('click', () => { els.banner.hidden = true; });
+  els.bannerAction.addEventListener('click', (e) => {
+    // An Undo that replaced the one just tapped stays for a deliberate tap.
+    if (performance.now() - bannerAt < TAP_GUARD_MS) e.stopPropagation();
+    else if (bannerRun) bannerRun();
+  });
 
   // Said once, and taken back by the next request that gets through.
   function unreachable() {
@@ -631,6 +646,7 @@
     pressing: false,    // a header button is held: freeze, like the desktop
     durationDirty: false,   // changed here, so saves carry it (see flushSession)
     items: new Map(),   // index -> {name, path, hold_ms, kind, g, f}
+    shownAt: 0,         // when the slide at index appeared
   };
   const preloaded = new Set();
   let viewerOpen = false;
@@ -851,6 +867,7 @@
       if (!video && !state.paused) keepAwake(true);     // a video before it may have kept the screen on
       renderMute();
       state.ready = true;
+      state.shownAt = performance.now();
       state.elapsed = 0;
       state.played = !video;     // a video has yet to play through once
       // The neighbours load once this slide is up: on a slow link they
@@ -1113,6 +1130,11 @@
     scheduleSessionSave();
   }
 
+  // The deletes that can still be undone, newest last, as the desktop's
+  // Ctrl+Z goes back through them.  The server keeps as many.
+  const undos = [];
+  const undoAction = (d) => (d ? { label: 'Undo', run: () => undoDelete(d) } : null);
+
   async function deleteSlide(i) {
     const id = state.id, sort = state.sort;
     const shown = state.items.get(i);
@@ -1120,14 +1142,17 @@
     // A slow Recycle Bin can outlast the viewer: an answer for a list that
     // is no longer open must not be applied to whatever is open now.
     const stillOpen = () => viewerOpen && state.id === id && state.sort === sort;
+    // One at a time: the second tap of a double tap must not delete again.
+    els.trashBtn.disabled = true;
     els.busy.hidden = false;
     try {
       const data = await post('/api/delete', { id, sort, i, v: state.version }, { timeout: 0 });
       // The desktop's toast, with its Ctrl+Z as a button.
-      const deleted = { id, sort, name, undo: data.undo };
+      const deleted = CONFIG.can_undo ? { id, sort, name, undo: data.undo } : null;
+      if (deleted && undos.push(deleted) > CONFIG.undo_depth) undos.shift();
       showBanner('Moved ' + name + ' to the ' + CONFIG.trash + (data.total ? '' : '. That was the last one.'), {
         info: true,
-        action: CONFIG.can_undo ? { label: 'Undo', run: () => undoDelete(deleted) } : null,
+        action: undoAction(deleted),
       });
       if (!stillOpen()) return;
       // The new version also makes the next session save go out even though
@@ -1142,14 +1167,23 @@
         showBanner('Delete failed: ' + e.message, { sticky: true });
       }
     } finally {
+      els.trashBtn.disabled = false;
       els.busy.hidden = true;
     }
   }
 
+  // Restore a delete; the message then offers the one before it, if any.
   async function undoDelete(d) {
+    const at = undos.indexOf(d);
+    if (at < 0) return;     // already restored
+    undos.splice(at, 1);
     try {
       const data = await post('/api/undo-delete', { id: d.id, sort: d.sort, undo: d.undo }, { timeout: 0 });
-      showBanner('Restored ' + d.name, { info: true });
+      const before = undos[undos.length - 1];
+      showBanner('Restored ' + d.name + (before ? '. Undo again to restore ' + before.name + '.' : ''), {
+        info: true,
+        action: undoAction(before),
+      });
       if (!viewerOpen) {
         loadRecents();
       } else if (state.id === d.id && state.sort === d.sort) {
@@ -1159,7 +1193,12 @@
         else applyPlaylist(data.total, data.version, data.index, true);
       }
     } catch (e) {
-      showBanner('Could not restore ' + d.name + ': ' + e.message, { sticky: true });
+      // Not reached: it is still in the trash, and can be tried again.
+      if (e.offline) undos.splice(at, 0, d);
+      showBanner('Could not restore ' + d.name + ': ' + e.message, {
+        sticky: true,
+        action: e.offline ? { label: 'Retry', run: () => undoDelete(d) } : null,
+      });
     }
   }
 
@@ -1181,8 +1220,10 @@
   // Both act on the slide on screen.  While the next one is still loading
   // the previous image is showing but state.index is already the new one,
   // so they wait until it lands (the timer is frozen while they are held).
+  // The trash also waits a moment after it lands: a double tap's second tap
+  // was meant for the slide before (see TAP_GUARD_MS).
   els.trashBtn.addEventListener('click', () => {
-    if (!state.ready) return;
+    if (!state.ready || performance.now() - state.shownAt < TAP_GUARD_MS) return;
     // Where the trash cannot give files back (macOS), there is no Undo, so
     // the button asks first.
     const shown = state.items.get(state.index);

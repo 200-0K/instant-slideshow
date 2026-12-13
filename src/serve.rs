@@ -85,6 +85,7 @@ static PAGE: LazyLock<String> = LazyLock::new(|| {
         "max_duration": store::MAX_DURATION,
         "loader_delay_ms": 300,
         "can_undo": ops::CAN_RESTORE,
+        "undo_depth": UNDO_DEPTH,
         "trash": TRASH,
     });
     include_str!("../assets/web_ui.html").replacen(slot, &slot.replace("{}", &config.to_string()), 1)
