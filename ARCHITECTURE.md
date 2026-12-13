@@ -359,7 +359,8 @@ common change has one place to start:
   recent row removed, a menu, list or the scrubber closed, or a dialog
   closed over the window (`app/mod.rs`);
 - the controls taking the pointer only where they are drawn, a tap
-  setting the volume, and messages and toasts wrapped to the window, clear
+  setting the volume also once the finger lifted, but a click on a menu
+  item over it not, and messages and toasts wrapped to the window, clear
   of each other (`app/chrome.rs`), and the start screen's help line staying
   in view however long the Recent list, and its title bar going fullscreen
   only when both clicks are on it (`app/picker.rs`);

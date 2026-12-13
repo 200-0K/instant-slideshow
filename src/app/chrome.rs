@@ -737,11 +737,13 @@ pub fn double_clicked(r: &egui::Response) -> bool {
 
 /// Where along a slider a tap landed (0..=1), for taps so quick that press
 /// and release arrive in one frame, which `Slider` does not see as a change.
+/// Only a tap on the slider itself: not a click on a menu item over it.  A
+/// lifted finger leaves no pointer, so the tap is where the pointer acted.
 fn tapped(r: &egui::Response) -> Option<f64> {
-    if r.changed() || r.dragged() || r.drag_stopped() {
+    if r.changed() || r.dragged() || r.drag_stopped() || !r.contains_pointer() {
         return None;
     }
-    let p = r.ctx.input(|i| i.pointer.primary_clicked().then(|| i.pointer.latest_pos()).flatten())?;
+    let p = r.ctx.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten())?;
     let x = r.rect.shrink2(vec2(r.rect.height() / 2.0, 0.0));
     r.rect.contains(p).then(|| (((p.x - x.left()) / x.width().max(1.0)) as f64).clamp(0.0, 1.0))
 }
@@ -900,22 +902,41 @@ mod tests {
     }
 
     #[test]
-    fn a_tap_on_the_volume_sets_it() {
-        // A touch screen sends the press and the release in one frame.
-        let ctx = egui::Context::default();
+    fn a_tap_on_the_volume_sets_it_but_a_click_on_a_menu_over_it_does_not() {
+        // A touch screen sends the press and the release in one frame, and
+        // then takes the pointer away.
         let size = vec2(400.0, 100.0);
         let slot = Rect::from_min_size(pos2(100.0, 40.0), vec2(200.0, 20.0));
-        let set = std::cell::Cell::new(None);
-        let mut ui = |ui: &mut egui::Ui| set.set(ui.scope_builder(UiBuilder::new().max_rect(slot), |ui| volume_slider(ui, 100.0)).inner);
-        frames(&ctx, size, Pos2::ZERO, &mut ui);
-        assert_eq!(set.get(), None);
         let at = pos2(140.0, 50.0);
         let press =
             |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        let events = vec![egui::Event::PointerMoved(at), press(true), press(false)];
-        let _ =
-            ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), events, ..Default::default() }, &mut ui);
-        assert!(set.get().is_some_and(|v| (40.0..60.0).contains(&v)), "{:?}", set.get());
+        let click = vec![egui::Event::PointerMoved(at), press(true), press(false)];
+        let tap = [click.clone(), vec![egui::Event::PointerGone]].concat();
+        for (events, menu) in [(&click, false), (&tap, false), (&click, true), (&tap, true)] {
+            let ctx = egui::Context::default();
+            let (set, chosen) = (std::cell::Cell::new(None), std::cell::Cell::new(false));
+            let mut ui = |ui: &mut egui::Ui| {
+                set.set(ui.scope_builder(UiBuilder::new().max_rect(slot), |ui| volume_slider(ui, 100.0)).inner);
+                if menu {
+                    // An item of a menu open over the slider.
+                    let item = egui::Area::new(Id::unique("menu")).order(Order::Foreground).fixed_pos(pos2(120.0, 30.0));
+                    item.show(ui.ctx(), |ui| chosen.set(ui.add_sized(vec2(100.0, 40.0), egui::Button::new("Delete")).clicked()));
+                }
+            };
+            let input = |events| egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), events, ..Default::default() };
+            for _ in 0..4 {
+                let _ = ctx.run_ui(input(vec![egui::Event::PointerGone]), &mut ui);
+            }
+            assert_eq!(set.get(), None);
+            let _ = ctx.run_ui(input(events.clone()), &mut ui);
+            let case = (events.len(), menu);
+            assert_eq!(chosen.get(), menu, "{case:?}");
+            if menu {
+                assert_eq!(set.get(), None, "{case:?}");
+            } else {
+                assert!(set.get().is_some_and(|v| (40.0..60.0).contains(&v)), "{:?} {case:?}", set.get());
+            }
+        }
     }
 
     #[test]
