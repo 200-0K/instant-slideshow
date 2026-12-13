@@ -1,0 +1,17 @@
+==========================================================================
+OpenSSL, in libmpv-2.dll
+==========================================================================
+
+Source:  https://github.com/openssl/openssl.git
+Commit:  3733e3e5032ce5cac5ad63d5ebd1cc0bb61230a9, 10 December 2026
+Version: 4.2.0-dev
+Licence: Apache-2.0
+
+-- crypto/cryptlib.c, its copyright lines --------------------------------
+
+Copyright 1998-2026 The OpenSSL Project Authors. All Rights Reserved.
+Copyright (c) 2002, Oracle and/or its affiliates. All rights reserved
+
+-- LICENSE.txt -----------------------------------------------------------
+
+[The Apache License, version 2.0: its full text is under that heading after the last library.]

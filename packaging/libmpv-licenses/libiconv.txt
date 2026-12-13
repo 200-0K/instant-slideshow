@@ -1,0 +1,16 @@
+==========================================================================
+GNU libiconv, in libmpv-2.dll
+==========================================================================
+
+Source:  https://ftp.gnu.org/pub/gnu/libiconv/libiconv-1.19.1.tar.gz
+SHA-256: 9a06844846d664d7122161700c10a64480d7c7bcead3091925a785b38c91edab
+Version: 1.19.1
+Licence: LGPL-2.1-or-later (the library)
+
+-- lib/iconv.c, its copyright lines --------------------------------------
+
+Copyright (C) 1999-2026 Free Software Foundation, Inc.
+
+-- COPYING.LIB -----------------------------------------------------------
+
+[The GNU Lesser General Public License, version 2.1: its full text is under that heading after the last library.]

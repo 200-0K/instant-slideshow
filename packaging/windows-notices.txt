@@ -2,7 +2,9 @@ Libraries that come with Instant Slideshow for Windows
 ======================================================
 
 Next to instant-slideshow.exe, this zip holds two libraries made by
-others: libmpv-2.dll and vulkan-1.dll. Their notices come first; those of
+others: libmpv-2.dll and vulkan-1.dll. Their notices come first: what each
+is, the Vulkan loader's licence, then a section for each library built
+into libmpv-2.dll and the licence texts those sections refer to. Those of
 what is built into the program itself follow.
 
 
@@ -11,7 +13,7 @@ libmpv-2.dll
 
 The video player: libmpv, from mpv at commit afd386480c (v0.42.0-269),
 with FFmpeg N-129782-ga08586ab6 and the other libraries that
-mpv-winbuild-cmake builds in (x264, x265, dav1d, libass and more). It is
+mpv-winbuild-cmake builds in, each named in its own section below. It is
 that project's build of 10 December 2026:
 
   release 20261210, file mpv-dev-x86_64-20261210-git-afd386480c.7z
@@ -19,8 +21,8 @@ that project's build of 10 December 2026:
 
 FFmpeg is configured with --enable-gpl --enable-version3, so the library
 as a whole is under the GNU General Public License, version 3 or later,
-whose text is in LICENSE. The libraries in it keep their own licences,
-all compatible with that one.
+whose text is in LICENSE. The libraries in it keep their own licences:
+their sections give each one's copyright notices and licence.
 
 Its corresponding source:
 
@@ -28,8 +30,8 @@ Its corresponding source:
   https://github.com/shinchiro/mpv-winbuild-cmake/tree/75033c1e5b207aee88d0c44a5839331ba64dfb5d
 - mpv: https://github.com/mpv-player/mpv/tree/afd386480c
 - FFmpeg: https://github.com/FFmpeg/FFmpeg/tree/a08586ab6
-- every other library: the repository that the recipe's packages/*.cmake
-  file for it names, as it was on 10 December 2026.
+- every other library: the source and commit, or the file, that its
+  section names, as the recipe fetched them for that build.
 
 
 vulkan-1.dll

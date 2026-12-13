@@ -1,0 +1,15 @@
+==========================================================================
+libdvdnav, in libmpv-2.dll
+==========================================================================
+
+Source:  https://code.videolan.org/videolan/libdvdnav.git
+Commit:  8147ccd35e5aae4afdd21171cf7b6b4d8f179d28, 21 August 2026
+Licence: GPL-2.0-or-later
+
+-- src/dvdnav.c, its copyright lines -------------------------------------
+
+Copyright (C) 2000 Rich Wareham <richwareham@users.sourceforge.net>
+
+-- COPYING ---------------------------------------------------------------
+
+[The GNU General Public License, version 2: its full text is under that heading after the last library.]

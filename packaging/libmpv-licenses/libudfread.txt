@@ -1,0 +1,15 @@
+==========================================================================
+libudfread, in libmpv-2.dll
+==========================================================================
+
+Source:  https://code.videolan.org/videolan/libudfread.git
+Commit:  b0bc6957e7e07d5f35391f210596d9eb71cffdd9, 30 August 2026
+Licence: LGPL-2.1-or-later
+
+-- src/udfread.h, its copyright lines ------------------------------------
+
+Copyright (C) 2014-2026 VLC authors and VideoLAN
+
+-- COPYING ---------------------------------------------------------------
+
+[The GNU Lesser General Public License, version 2.1: its full text is under that heading after the last library.]

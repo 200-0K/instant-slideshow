@@ -1,0 +1,175 @@
+==========================================================================
+ZVBI (libzvbi), in libmpv-2.dll
+==========================================================================
+
+Source:  https://github.com/zapping-vbi/zvbi.git
+Commit:  34bb6f660c5c1bacd4a66cc7b22311e4ca3c1ab5, 22 October 2026
+Licence: LGPL-2.0-or-later; some files GPL-2.0-only, GPL-2.0-or-later,
+         LGPL-2.1-or-later, MIT or BSD
+
+-- COPYING.md ------------------------------------------------------------
+
+**zvbi/libzvbi, https://github.com/zapping-vbi/zvbi**
+
+=======================================================================
+
+**Unless otherwise specified below, zvbi files have the following copyright and license:**
+
+Copyright (c) 1995-1997 Martin Buck \<martin-2.buck@student.uni-ulm.de>
+Copyright (c) 1998-1999 Edgar Toernig \<froese@gmx.de>
+Copyright (c) 1999      Paul Ortyl \<ortylp@from.pl>
+Copyright (c) 2000-2013 Michael H. Schimek <mschimek@gmx.at, mschimek@users.sf.net>
+Copyright (c) 2002      Dave Chapman
+Copyright (c) 2002      Gerd Knorr
+Copyright (c) 2002-2004 Tom Zoerner \<tomzo@nefkom.net>
+Copyright (c) 2003      James Mastros
+Copyright (c) 2003-2007 Mark K. Kim \<dev@cbreak.org>
+Copyright (c) 2003-2007 Mike Baker \<mbm@linux.com>
+Copyright (c) 2003-2007 Timecop \<timecop@japan.co.jp>
+Copyright (c) 2022-2026 Ileana Dumitrescu \<ileanadumitrescu95@gmail.com>
+
+License: GPL-2+
+
+=======================================================================
+
+**All files in examples/\* have the follwing copyright and license:**
+
+Copyright (c) 2005-2009 Michael H. Schimek \<mschimek@users.sf.net>
+
+License: BSD-2-Clause
+
+=======================================================================
+
+**Files in po/\* have the follwing copyright and license:**
+
+po/de.po
+Copyright (c) 2000-2002 Michael H. Schimek <mschimek@gmx.at, mschimek@users.sf.net>
+
+po/es.po
+Copyright (c) 2000      Joseba García Etxebarria \<josebag@mixmail.com>
+Copyright (c) 2000-2001 Iñaki García Etxebarria \<garetxe@users.sf.net>
+
+po/fr.po
+Copyright (c) 2001-2002 Christian Marillat \<marillat.christian@wanadoo.fr>
+
+po/it.po
+Copyright (c) 2002-2004 Pino Toscano \<toscano.pino@tiscali.it>
+
+po/nl.po
+Copyright (c) 2001      Ime Smits \<ime@iae.nl>
+Copyright (c) 2001      Reinout van Schouwen \<reinout@cs.vu.nl>
+Copyright (c) 2001      Guus Bonnema \<abonnema@xs4all.nl>
+
+po/pl.po
+Copyright (c) 2000      Paweł Sakowski \<pawel@sakowski.eu.org>
+
+po/sv.po
+Copyright (C) 2001      Henrik Isacsson \<snout@ctrl-c.liu.se>
+
+License: GPL-2+
+
+=======================================================================
+
+**All files in src/\* have the follwing copyright and license:**
+
+Copyright (c) 1998      Manish Singh \<yosh@gimp.org>
+Copyright (c) 1999-2008 Michael H. Schimek <mschimek@gmx.at, mschimek@users.sf.net>
+Copyright (c) 2000      Stefan Westerfeld \<stefan@space.twc.de>
+Copyright (c) 2000-2003 Iñaki G. Etxebarria \<garetxe@users.sf.net>
+Copyright (c) 2003-2004 Tom Zoerner \<tomzo@nefkom.net>
+
+License: LGPL-2+
+
+=======================================================================
+
+**The files src/dvb/dmx.h and src/dvb/frontend.h have the following copyright and license:**
+
+Copyright (c) 2000 Andre Draszik \<ad@convergence.de>
+Copyright (c) 2000 Holger Waechtler \<holger@convergence.de>
+Copyright (c) 2000 Marcus Metzler \<marcus@convergence.de>
+Copyright (c) 2000 Ralph  Metzler \<ralph@convergence.de>
+
+License: LGPL-2.1+
+
+=======================================================================
+
+**The files src/packet-830.\* and src/pdc.\* have the following copyright and license:**
+
+Copyright (c) 2000-2004 Michael H. Schimek \<mschimek@users.sf.net>
+
+License: GPL-2
+
+=======================================================================
+
+**The files src/ure.\* have the following copyright and license:**
+
+Copyright (c) 1997-1999 Computing Research Labs, New Mexico State University
+Copyright (c) 1997-1999 Iñaki García Etxebarrria \<garetxe@users.sf.net>
+Copyright (c) 1997-1999 Michael H. Schimek <mschimek@gmx.at, mschimek@users.sf.net>
+
+License: MIT
+
+=======================================================================
+
+**The file src/videodev2k.h has the following copyright and license:**
+
+Copyright (c) 1999-2007 Bill Dirks \<bill@thedirks.org>
+Copyright (c) 1999-2007 Justin Schoeman
+Copyright (c) 1999-2007 Hans Verkuil \<hverkuil@xs4all.nl>
+
+License: GPL-2+ or BSD-3-Clause
+
+=======================================================================
+
+**The files src/strptime.\* have the following license:**
+
+License: LGPL v2.1+
+
+=======================================================================
+
+
+[The GNU General Public License, version 2: its full text is under that heading after the last library.]
+
+=======================================================================
+
+[The GNU Library General Public License, version 2: its full text is under that heading after the last library.]
+
+=======================================================================
+
+[The GNU Lesser General Public License, version 2.1: its full text is under that heading after the last library.]
+
+=======================================================================
+
+<p style="text-align:center;">The 2-Clause BSD License
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+=======================================================================
+
+<p style="text-align:center;">The 3-Clause BSD License
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+=======================================================================
+
+<p style="text-align:center;">The MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

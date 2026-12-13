@@ -249,11 +249,15 @@ crates and fonts built into the program, which
 those of the two libraries next to the exe come first
 (`packaging/windows-notices.txt`): `libmpv-2.dll`, under GPL-3.0-or-later,
 with where its corresponding source is, and `vulkan-1.dll`, the Khronos
-Vulkan loader, under Apache-2.0.
+Vulkan loader, under Apache-2.0. Then come, from
+`packaging/libmpv-licenses/`, a section for each library built into
+`libmpv-2.dll`, with its source, commit, licence and copyright notices,
+and the long licence texts (GPL-2.0, LGPL, Apache-2.0, MPL-2.0) that the
+sections refer to.
 
 Both libraries are pinned in `.github/workflows/ci.yml`, and the Windows
-build fails if `packaging/windows-notices.txt` does not name the pin. To
-move to another:
+build fails if `packaging/windows-notices.txt` does not name the pin, or
+`packaging/libmpv-licenses/RELEASE` the libmpv file. To move to another:
 
 - **libmpv:** mpv-winbuild-cmake keeps only its latest 30 releases (about
   two months), so a pin that old no longer downloads and the Windows build
@@ -264,7 +268,17 @@ move to another:
   refs/tags/RELEASE`), and the mpv and FFmpeg versions (`strings
   libmpv-2.dll | grep -E '^(mpv v|N-[0-9]+-g)'`). The build checks that
   `libmpv-2.dll` still imports nothing but Windows' own DLLs and
-  `vulkan-1.dll`.
+  `vulkan-1.dll`. Then redo `packaging/libmpv-licenses/` for the new
+  build, and only then put the file's name in its `RELEASE`. The recipe
+  builds most libraries from the head of their branch, so most sections
+  change with every release. Diff the recipe's `packages/*.cmake` between
+  the two releases' commits for libraries added or dropped. For each
+  library, take the newest commit before the release's date (and check it
+  against the library's version in `strings libmpv-2.dll`, where it has
+  one), run `git diff OLD NEW -- FILES` on the files its section quotes,
+  and carry over what changed and the new commit. subrandr's crates come
+  from its `Cargo.lock`, and the Rust standard library's commit is in the
+  DLL's `/rustc/…` paths.
 - **Vulkan loader:** set `VULKAN_LOADER_TAG` and `VULKAN_LOADER_COMMIT`
   (the tag's commit), and change both in the notices.
 - **Crates:** a crate under a licence that `packaging/about.toml` does not

@@ -1,0 +1,15 @@
+==========================================================================
+libdvdread, in libmpv-2.dll
+==========================================================================
+
+Source:  https://code.videolan.org/videolan/libdvdread.git
+Commit:  7055e82edce2a3dbe7f3403259b6c7886d555f12, 2 December 2026
+Licence: GPL-2.0-or-later
+
+-- src/dvd_reader.c, its copyright lines ---------------------------------
+
+Copyright (C) 2001-2004 Billy Biggs <vektor@dumbterm.net>,
+
+-- COPYING ---------------------------------------------------------------
+
+[The GNU General Public License, version 2: its full text is under that heading after the last library.]

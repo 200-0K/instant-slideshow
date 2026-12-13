@@ -1,0 +1,54 @@
+==========================================================================
+VapourSynth headers, in libmpv-2.dll
+==========================================================================
+
+Source:  https://github.com/vapoursynth/vapoursynth.git
+Commit:  e70cd6319ec988aa9786b799fc450fe933f6754d, 5 December 2026
+Licence: LGPL-2.1-or-later
+
+Only its headers are built in: libmpv loads VSScript.dll from a VapourSynth
+installation, if there is one.
+
+-- include/VSScript4.h, its notice ---------------------------------------
+
+Copyright (c) 2013-2020 Fredrik Mellbin
+
+This file is part of VapourSynth.
+
+VapourSynth is free software; you can redistribute it and/or
+modify it under the terms of the GNU Lesser General Public
+License as published by the Free Software Foundation; either
+version 2.1 of the License, or (at your option) any later version.
+
+VapourSynth is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public
+License along with VapourSynth; if not, write to the Free Software
+Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+
+-- include/VapourSynth4.h, its notice ------------------------------------
+
+Copyright (c) 2012-2026 Fredrik Mellbin
+
+This file is part of VapourSynth.
+
+VapourSynth is free software; you can redistribute it and/or
+modify it under the terms of the GNU Lesser General Public
+License as published by the Free Software Foundation; either
+version 2.1 of the License, or (at your option) any later version.
+
+VapourSynth is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+Lesser General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public
+License along with VapourSynth; if not, write to the Free Software
+Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+
+-- COPYING.LESSER --------------------------------------------------------
+
+[The GNU Lesser General Public License, version 2.1: its full text is under that heading after the last library.]

@@ -1,0 +1,15 @@
+==========================================================================
+GNU FriBidi, in libmpv-2.dll
+==========================================================================
+
+Source:  https://github.com/fribidi/fribidi.git
+Commit:  15393e4937aa95bcf865d92143735746aeb654fa, 30 October 2026
+Licence: LGPL-2.1-or-later
+
+-- lib/fribidi.h, its copyright lines ------------------------------------
+
+Copyright (C) 2004 Sharif FarsiWeb, Inc
+
+-- COPYING ---------------------------------------------------------------
+
+[The GNU Lesser General Public License, version 2.1: its full text is under that heading after the last library.]
