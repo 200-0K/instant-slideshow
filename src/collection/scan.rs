@@ -290,13 +290,14 @@ enum Skip {
     Unreadable,
 }
 
+/// `meta` gives the entry's own metadata, not its link target's; it is only
+/// asked for where attributes exist.
 #[cfg(windows)]
-fn skip_by_attributes(entry: &fs::DirEntry, opts: &ScanOptions) -> Option<Skip> {
+fn skip_by_attributes(meta: impl FnOnce() -> std::io::Result<fs::Metadata>, opts: &ScanOptions) -> Option<Skip> {
     use std::os::windows::fs::MetadataExt;
     const HIDDEN: u32 = 0x2;
     const SYSTEM: u32 = 0x4;
-    // Free on Windows: the attributes come with the directory listing.
-    let Ok(meta) = entry.metadata() else { return Some(Skip::Unreadable) };
+    let Ok(meta) = meta() else { return Some(Skip::Unreadable) };
     let attrs = meta.file_attributes();
     if !opts.include_hidden && attrs & (HIDDEN | SYSTEM) != 0 {
         return Some(Skip::Hidden);
@@ -305,21 +306,22 @@ fn skip_by_attributes(entry: &fs::DirEntry, opts: &ScanOptions) -> Option<Skip> 
 }
 
 #[cfg(not(windows))]
-fn skip_by_attributes(_: &fs::DirEntry, _: &ScanOptions) -> Option<Skip> {
+fn skip_by_attributes(_: impl FnOnce() -> std::io::Result<fs::Metadata>, _: &ScanOptions) -> Option<Skip> {
     None
 }
 
 impl Shared {
-    /// Whether to read the folder a link (or junction) leads to: not when it
-    /// is inside a tree already being read, or holds the root (a loop).  A
-    /// folder that holds a tree followed earlier is read, all but that tree:
-    /// every file is listed once, whichever link the scan reaches first.
+    /// Whether to read the folder a link (or junction) leads to: not when
+    /// the walk of the root or of a tree already being read reaches it, or
+    /// when it holds the root (a loop).  A folder that holds a tree followed
+    /// earlier is read, all but that tree: every file is listed once,
+    /// whichever link the scan reaches first.
     fn follow(&self, link: &Path) -> bool {
         let Ok(target) = fs::canonicalize(link) else { return false };
         let mut links = self.links.lock().expect("scan links poisoned");
         let Links { root, trees, skip } = &mut *links;
         let root = root.get_or_insert_with(|| fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone()));
-        if target.starts_with(&*root) || root.starts_with(&target) || trees.iter().any(|t| target.starts_with(t)) {
+        if root.starts_with(&target) || std::iter::once(&*root).chain(trees.iter()).any(|t| self.walk_reaches(t, &target)) {
             return false;
         }
         let inner: Vec<PathBuf> = trees.iter().filter_map(|t| t.strip_prefix(&target).ok()).map(|rel| link.join(rel)).collect();
@@ -329,6 +331,21 @@ impl Shared {
         }
         trees.push(target);
         true
+    }
+
+    /// Whether walking the folder `tree` reaches `target`, both real paths:
+    /// not when `target` lies in a folder the walk leaves out (hidden,
+    /// online-only, unreadable, or not named in Unicode).  A link into such
+    /// a folder is the only way its files are shown.
+    fn walk_reaches(&self, tree: &Path, target: &Path) -> bool {
+        let Ok(rel) = target.strip_prefix(tree) else { return false };
+        // Real paths: every step is a plain folder that `read_folder` meets.
+        let mut at = tree.to_path_buf();
+        rel.components().all(|step| {
+            at.push(step);
+            step.as_os_str().to_str().is_some_and(|name| self.opts.include_hidden || !name.starts_with('.'))
+                && skip_by_attributes(|| fs::symlink_metadata(&at), &self.opts).is_none()
+        })
     }
 
     /// Whether the walk must leave out subfolder `name` of `parent`: a link
@@ -381,11 +398,19 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
             skipped += 1;
             continue;
         };
-        match skip_by_attributes(&entry, opts) {
+        // Free on Windows: the attributes come with the directory listing.
+        match skip_by_attributes(|| entry.metadata(), opts) {
             None => {}
             Some(Skip::Hidden) => continue,
             Some(Skip::OnlineOnly) => {
-                online_only += 1;
+                // Counted only where ticking "Include online-only files"
+                // would show more: a picture or video, or a subfolder the
+                // session reads.  Other subfolders are left out either way.
+                match (ft.is_dir(), opts.recursive) {
+                    (true, true) => online_only += 1,
+                    (true, false) => left_out += 1,
+                    (false, _) => online_only += u32::from(Format::from_name(name).is_some()),
+                }
                 continue;
             }
             Some(Skip::Unreadable) => {
@@ -607,40 +632,113 @@ mod tests {
         assert_eq!(c.stats.skipped, 1, "the dangling link");
     }
 
+    /// Assert that a scan of `root` lists the files named `expected` (in
+    /// name order), in every order, with 1, 2 and 8 threads, five times
+    /// each: the workers reach links in a different order every time.
     #[cfg(unix)]
-    #[test]
-    fn links_to_nested_folders_list_every_file_once() {
-        use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
-        let outside = dir.path().join("outside");
-        fs::create_dir_all(outside.join("sub")).unwrap();
-        for f in ["top1.jpg", "top2.jpg", "sub/s1.jpg"] {
-            fs::write(outside.join(f), b"").unwrap();
-        }
-        // One link to the whole library and one into it, each name first
-        // in turn: whichever the scan follows first, nothing is lost or
-        // listed twice.
-        for (outer, inner) in [("a/all", "b/fav"), ("b/all", "a/fav")] {
-            let root = dir.path().join(format!("root-{}", &outer[..1]));
-            for (link, to) in [(outer, outside.clone()), (inner, outside.join("sub"))] {
-                fs::create_dir_all(root.join(&link[..1])).unwrap();
-                symlink(to, root.join(link)).unwrap();
-            }
-            for sort in Sort::ALL {
-                for threads in [1, 2, 8] {
-                    for _ in 0..5 {
-                        let (mut c, root_id) = Collection::for_folder(&root.to_string_lossy(), sort, 7);
-                        let (feed, inbox) = channel(Arc::new(|| {}));
-                        let opts = ScanOptions { threads, ..ScanOptions::new(sort, true) };
-                        let _scan = scan_folder(&root, root_id, c.dir_ids(), opts, feed);
-                        inbox.drain_to_end(|m| c.apply(m));
-                        let mut names: Vec<_> = rel(&c, &root).iter().map(|p| p.rsplit('/').next().unwrap().to_owned()).collect();
-                        names.sort();
-                        assert_eq!(names, ["s1.jpg", "top1.jpg", "top2.jpg"], "{outer} {sort:?} {threads}: {:?}", rel(&c, &root));
-                    }
+    fn assert_listed_once(root: &Path, include_hidden: bool, expected: &[&str]) {
+        for sort in Sort::ALL {
+            for threads in [1, 2, 8] {
+                for _ in 0..5 {
+                    let (mut c, root_id) = Collection::for_folder(&root.to_string_lossy(), sort, 7);
+                    let (feed, inbox) = channel(Arc::new(|| {}));
+                    let opts = ScanOptions { threads, include_hidden, ..ScanOptions::new(sort, true) };
+                    let _scan = scan_folder(root, root_id, c.dir_ids(), opts, feed);
+                    inbox.drain_to_end(|m| c.apply(m));
+                    let mut names: Vec<_> = rel(&c, root).iter().map(|p| p.rsplit('/').next().unwrap().to_owned()).collect();
+                    names.sort();
+                    let at = format!("{} {sort:?} {threads} hidden {include_hidden}", root.display());
+                    assert_eq!(names, expected, "{at}: {:?}", rel(&c, root));
                 }
             }
         }
+    }
+
+    /// Make each empty file of `files` under `dir`, and each link of
+    /// `links` (to a path under `dir`), with the folders on their way.
+    #[cfg(unix)]
+    fn make(dir: &Path, files: &[&str], links: &[(&str, &str)]) {
+        for f in files {
+            fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            fs::write(dir.join(f), b"").unwrap();
+        }
+        for (link, to) in links {
+            fs::create_dir_all(dir.join(link).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(dir.join(to), dir.join(link)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_to_nested_folders_list_every_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        make(dir.path(), &["lib/top1.jpg", "lib/top2.jpg", "lib/sub/s1.jpg", "hid/t.jpg", "hid/.h/sub/s.jpg"], &[]);
+        let (lib, hid) = (["s1.jpg", "top1.jpg", "top2.jpg"], ["s.jpg", "t.jpg"]);
+        // One link to a whole library and one into it, each name first in
+        // turn: whichever the scan follows first, nothing is lost or listed
+        // twice.  The library's walk does not enter its hidden folder, so
+        // a link into that folder is followed too, as the only way to show
+        // it; with hidden folders included, the library's walk shows it.
+        for (root, links, expected) in [
+            ("r1", &[("r1/a/all", "lib"), ("r1/b/fav", "lib/sub")][..], &lib[..]),
+            ("r2", &[("r2/b/all", "lib"), ("r2/a/fav", "lib/sub")], &lib),
+            ("r3", &[("r3/a/fav", "hid/.h/sub"), ("r3/z/all", "hid")], &hid),
+            ("r4", &[("r4/z/fav", "hid/.h/sub"), ("r4/a/all", "hid")], &hid),
+            ("r5", &[("r5/a", "hid/.h/sub"), ("r5/b", "hid"), ("r5/c", "hid/.h/sub")], &hid),
+        ] {
+            make(dir.path(), &[], links);
+            for include_hidden in [false, true] {
+                assert_listed_once(&dir.path().join(root), include_hidden, expected);
+            }
+        }
+        // Links into the root's own hidden folders, the inner one first by
+        // name or not.
+        make(dir.path(), &["r6/t.jpg", "r6/.h/sub/s.jpg"], &[("r6/fav", "r6/.h/sub")]);
+        make(dir.path(), &["r7/t.jpg", "r7/.h/x.jpg", "r7/.h/sub/s.jpg"], &[("r7/fav", "r7/.h/sub"), ("r7/more", "r7/.h")]);
+        make(dir.path(), &["r8/t.jpg", "r8/.h/x.jpg", "r8/.h/sub/s.jpg"], &[("r8/fav", "r8/.h/sub"), ("r8/a", "r8/.h")]);
+        for include_hidden in [false, true] {
+            assert_listed_once(&dir.path().join("r6"), include_hidden, &hid);
+            assert_listed_once(&dir.path().join("r7"), include_hidden, &["s.jpg", "t.jpg", "x.jpg"]);
+            assert_listed_once(&dir.path().join("r8"), include_hidden, &["s.jpg", "t.jpg", "x.jpg"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_files_do_not_hide_that_subfolders_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        make(dir.path(), &["s1/x.jpg"], &[("a.jpg", "gone.jpg"), ("b.jpg", "gone.jpg")]);
+        let c = run(dir.path(), Sort::Name, false);
+        assert_eq!(c.count(0xff), 0);
+        let why = c.stats.why_empty().unwrap();
+        assert_eq!(why, "Subfolders are left out: see Include subfolders in the menu\n2 files unreadable");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn online_only_counts_what_including_it_would_show() {
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+        use windows::core::PCWSTR;
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["a.jpg", "b.mp4", "notes.txt", "pics/x.jpg"] {
+            fs::create_dir_all(dir.path().join(f).parent().unwrap()).unwrap();
+            fs::write(dir.path().join(f), b"").unwrap();
+        }
+        for p in ["a.jpg", "b.mp4", "notes.txt", "pics"] {
+            let p = dir.path().join(p);
+            let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+            let set = unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_OFFLINE) };
+            if set.is_err() || fs::symlink_metadata(&p).unwrap().file_attributes() & FILE_ATTRIBUTE_OFFLINE.0 == 0 {
+                return; // a file system that does not keep the attribute
+            }
+        }
+        // Not notes.txt, which would not show either way; nor the folder
+        // without subfolders, which is left out either way.
+        let st = run(dir.path(), Sort::Name, true).stats;
+        assert_eq!((st.online_only, st.folders_left_out), (3, 0));
+        let st = run(dir.path(), Sort::Name, false).stats;
+        assert_eq!((st.online_only, st.folders_left_out), (2, 1));
     }
 
     #[test]

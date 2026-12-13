@@ -122,9 +122,10 @@ pub enum Msg {
     /// Its last batch still follows, empty.
     Unreadable(PathBuf),
     /// Files left out: online-only placeholders that opening would
-    /// download, and others that cannot be shown (names that are not valid
-    /// Unicode, broken links, unreadable entries).  `folders` counts the
-    /// subfolders not read because the session leaves subfolders out.
+    /// download (pictures, videos and subfolders), and others that cannot be
+    /// shown (names that are not valid Unicode, broken links, unreadable
+    /// entries).  `folders` counts the subfolders not read because the
+    /// session leaves subfolders out.
     Skipped {
         online_only: u32,
         other: u32,
@@ -138,7 +139,8 @@ pub enum Msg {
 #[derive(Default, Clone, Debug)]
 pub struct Stats {
     pub unreadable_dirs: u32,
-    /// Files not downloaded yet (see `ScanOptions::include_cloud`).
+    /// Pictures, videos and subfolders not downloaded yet, which
+    /// `ScanOptions::include_cloud` would show.
     pub online_only: u32,
     pub skipped: u32,
     pub non_media_lines: u32,
@@ -167,23 +169,30 @@ impl Stats {
     }
 
     /// Why a source that has been read to the end shows nothing, when that
-    /// is known.
+    /// is known: every reason, one a line.  Left-out subfolders come first,
+    /// as the likeliest, and one reason never hides another.
     pub fn why_empty(&self) -> Option<String> {
         if let Some(f) = &self.failure {
             return Some(f.clone());
         }
-        if self.online_only > 0 {
-            let files = count(self.online_only, "file is", "files are");
-            return Some(format!("{files} online only. To show them, tick \u{201c}Include online-only files\u{201d} on the start screen."));
-        }
         if self.non_media_lines > 0 {
+            // A list: nothing else is counted for it.
             return Some(format!("{} of the list: no pictures or videos", count(self.non_media_lines, "line", "lines")));
         }
-        let notes = self.notes();
-        if !notes.is_empty() {
-            return Some(notes.join(", "));
+        let mut why = Vec::new();
+        if self.folders_left_out > 0 {
+            why.push("Subfolders are left out: see Include subfolders in the menu".to_owned());
         }
-        (self.folders_left_out > 0).then(|| "Subfolders are left out: see Include subfolders in the menu".to_owned())
+        if self.online_only > 0 {
+            let files = count(self.online_only, "file is", "files are");
+            why.push(format!("{files} online only. To show them, tick \u{201c}Include online-only files\u{201d} on the start screen."));
+        }
+        // What could not be read; online-only files have their line above.
+        let unreadable = Stats { online_only: 0, ..self.clone() }.notes();
+        if !unreadable.is_empty() {
+            why.push(unreadable.join(", "));
+        }
+        (!why.is_empty()).then(|| why.join("\n"))
     }
 }
 
@@ -1286,17 +1295,28 @@ mod tests {
     fn says_what_was_left_out() {
         let mut st = Stats::default();
         assert_eq!(st.why_empty(), None);
-        // Left-out subfolders explain an empty folder only when nothing
-        // else does.
+        let subfolders = "Subfolders are left out: see Include subfolders in the menu";
+        let online = "1 file is online only. To show them, tick \u{201c}Include online-only files\u{201d} on the start screen.";
+        let unreadable = "2 folders unreadable, 1,204 files unreadable";
         st.folders_left_out = 3;
-        assert!(st.why_empty().unwrap().starts_with("Subfolders are left out"));
+        assert_eq!(st.why_empty().as_deref(), Some(subfolders));
+        // Every reason shows, one a line: unreadable or online-only files
+        // at the top never hide that the pictures may be in subfolders.
         st.unreadable_dirs = 2;
         st.skipped = 1204;
         assert_eq!(st.notes(), ["2 folders unreadable", "1,204 files unreadable"]);
-        assert_eq!(st.why_empty().as_deref(), Some("2 folders unreadable, 1,204 files unreadable"));
+        assert_eq!(st.why_empty().unwrap(), [subfolders, unreadable].join("\n"));
         st.online_only = 1;
-        assert!(st.why_empty().unwrap().starts_with("1 file is online only."));
+        assert_eq!(st.notes(), ["2 folders unreadable", "1 not downloaded", "1,204 files unreadable"]);
+        assert_eq!(st.why_empty().unwrap(), [subfolders, online, unreadable].join("\n"));
+        st.folders_left_out = 0;
+        assert_eq!(st.why_empty().unwrap(), [online, unreadable].join("\n"));
+        (st.unreadable_dirs, st.skipped) = (0, 0);
+        assert_eq!(st.why_empty().as_deref(), Some(online));
+        // A failure says it all.
         st.failure = Some("Cannot read /r".into());
         assert_eq!(st.why_empty().as_deref(), Some("Cannot read /r"));
+        let list = Stats { non_media_lines: 2, ..Stats::default() };
+        assert_eq!(list.why_empty().as_deref(), Some("2 lines of the list: no pictures or videos"));
     }
 }

@@ -11,7 +11,7 @@
 
 use std::io::{BufReader, Read};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use fast_image_resize as fr;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
@@ -130,6 +130,18 @@ fn jxl_limits() -> Limits {
     l
 }
 
+/// Wait for the turn of a JPEG XL decode that needs more than `MAX_ALLOC`
+/// (27 bytes a pixel, as measured on a 100 MP photo); `None` for a smaller
+/// one.  One such decode runs at a time in the whole app, across the
+/// loader's workers and the web view's conversions, so that several never
+/// add up to more memory than the computer has: a failed allocation aborts
+/// the whole app instead of failing one slide.
+fn big_jxl_turn((w, h): (u32, u32)) -> Option<MutexGuard<'static, ()>> {
+    static TURN: Mutex<()> = Mutex::new(());
+    // A decode that panicked leaves nothing behind to clean up.
+    (u64::from(w) * u64::from(h) * 27 > MAX_ALLOC).then(|| TURN.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 /// Refuse a decode that needs more than `MAX_ALLOC` bytes.  A damaged
 /// header can claim 65535x65535 pixels, and a failed allocation aborts the
 /// whole app instead of failing one slide.
@@ -165,6 +177,7 @@ pub fn decode(path: &Path, format: Format, bound: Option<(u32, u32)>) -> Result<
             let file = std::fs::File::open(path).map_err(err)?;
             let mut dec = jxl_oxide::integration::JxlDecoder::new(BufReader::new(file)).map_err(err)?;
             dec.set_limits(jxl_limits()).map_err(err)?;
+            let _turn = big_jxl_turn(dec.dimensions());
             // Already upright: jxl-oxide applies the codestream's orientation,
             // which the format makes authoritative.  The Exif copy that
             // `orientation()` would apply again is only kept for rebuilding
@@ -624,11 +637,20 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_xl_beyond_40_mp_decodes() {
+    fn jpeg_xl_beyond_40_mp_decodes_one_at_a_time() {
         // 8256x5504 in one flat colour (6 KB): jxl-oxide's own working set
         // for it is about a gigabyte, more than the output budget.
         let s = decode(&fixture("flat45mp.jxl"), Format::Jxl, Some((1920, 1080))).unwrap();
         assert_eq!(((s.pixels.width, s.pixels.height), s.full_size), ((1620, 1080), (8256, 5504)));
+        // Such a decode waits while another has the turn.  A header that
+        // claims 8192x65535 fails at once, once it has its turn.
+        let turn = big_jxl_turn((8256, 5504)).expect("45 MP takes turns");
+        assert!(big_jxl_turn((6000, 4000)).is_none(), "24 MP does not");
+        let waiting = std::thread::spawn(|| decode(&fixture("huge.jxl"), Format::Jxl, Some((1920, 1080))).is_err());
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!waiting.is_finished(), "it waits for the turn taken above");
+        drop(turn);
+        assert!(waiting.join().unwrap());
     }
 
     #[test]
