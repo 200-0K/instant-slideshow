@@ -191,7 +191,10 @@ jobs:
       #  - a picture, then a video, each to its first frame;
       #  - a 2 s video on its own for 13 s, which must keep playing round;
       #  - 30 s of Next every 250 ms through a picture and videos of four
-      #    sizes and codecs, whose memory must level off.
+      #    sizes and codecs, whose memory must level off;
+      #  - two launches with a file each, a moment apart, as Explorer's
+      #    "Open with" on two files makes: the second must hand its file to
+      #    the first one's window and end.
       - name: Run the zip's program
         if: runner.os == 'Windows'
         shell: bash
@@ -240,6 +243,20 @@ jobs:
           try "a slide every 250 ms" --bench soak -s name "$run/media"
           check 'r.get("slides_shown", 0) >= 60' "too few slides shown"
           check 'r["rss_mb_end"] <= r["rss_mb_every_10s"][1] + 100' "memory grew by more than 100 MB after the first 10 s"
+          what="hand over"
+          echo "::group::$what"
+          "$run/instant-slideshow.exe" "$run/media/e_still.png" 2> "$run/first.txt" &
+          first=$!
+          for _ in $(seq 50); do grep -q 'taking the paths' "$run/first.txt" && break; sleep 0.1; done
+          status=0
+          timeout 20 "$run/instant-slideshow.exe" "$run/media/b_1280x720.mp4" 2> "$run/second.txt" || status=$?
+          taskkill //F //PID "$(cat "/proc/$first/winpid")" || true
+          wait "$first" || true
+          cat "$run/first.txt" "$run/second.txt"
+          echo "::endgroup::"
+          [ $status = 0 ] || fail "the second launch ended with status $status"
+          grep -q 'handed over to the window' "$run/second.txt" || fail "the second launch did not hand over"
+          grep -q 'paths from another launch: 1' "$run/first.txt" || fail "the first window took no paths"
           exit $bad
 
   release:

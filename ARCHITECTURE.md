@@ -35,6 +35,7 @@ src/
     picker.rs        the start screen
     place.rs         where the window opens; its place, saved
     source.rs        opening a folder, list or file as a session
+    handoff.rs       Windows: one window for Explorer's several launches
     ops.rs           blocking file operations on their own thread
     texture.rs       GPU textures, freed only between frames
     bench.rs         scripted runs for BENCHMARKS.md (hidden --bench)
@@ -58,17 +59,25 @@ seconds (a stalled network share).
 The scanner reads folders in the session's own walk order. For Name order,
 the first slide is known once the folders on the way down to it have been
 read. For the other orders, the saved position (the file path) is registered
-up front and shown at once. Scanning never opens files, because opening is
-what is slow under antivirus and what downloads cloud placeholders. The file
-type comes from the extension, and the decoder checks the contents. The
-one exception is the media filter: whether a GIF, WebP or PNG animates is in
-its headers, so while a filter shows images or animations but not both,
-`collection/probe.rs` reads them on a thread of its own and refiles what the
-extension guessed wrong (the web view, which needs the whole playlist at
-once, reads them eight at a time). For the same reason camcorder `.mod`
-and `.ts` files are left out: Go modules, tracker music and TypeScript
-share those names, and only opening a file tells them apart (a cold scan
-of 48,000 TypeScript files took 70 ms, and 1 s when it looked inside each).
+up front and shown at once. Whether it and its folder are still there is
+asked on a thread of their own, for 1.5 s at most, so a sleeping or
+unplugged drive does not freeze the window: without an answer, a slideshow
+resumes at its saved place in the order instead, and a file just opened, or
+the slide on screen when the order changes, shows all the same. Of several
+paths opened at once, lists and folders are looked into the same way (a
+list's first MiB, a folder's first 10,000 entries, 1.5 s for all of them)
+for the first that holds something to play. Scanning never opens files,
+because opening is what is slow under antivirus and what downloads cloud
+placeholders. The file type comes from the extension, and the decoder checks
+the contents. The one exception is the media filter: whether a GIF, WebP or
+PNG animates is in its headers, so while a filter shows images or animations
+but not both, `collection/probe.rs` reads them on a thread of its own and
+refiles what the extension guessed wrong (the web view, which needs the
+whole playlist at once, reads them eight at a time). For the same reason
+camcorder `.mod` and `.ts` files are left out: Go modules, tracker music and
+TypeScript share those names, and only opening a file tells them apart (a
+cold scan of 48,000 TypeScript files took 70 ms, and 1 s when it looked
+inside each).
 
 A new order or subfolder setting builds the slideshow again, starting at the
 current file as at a saved position. The slide on screen is carried across
@@ -194,6 +203,21 @@ loader are seen to load and play on Windows before a user tries. At start,
 (`SetDllDirectoryW("")`, which keeps PATH): "Open with" makes it the
 folder of the picture opened, where a planted `mpv-2.dll` or
 `vulkan-1.dll` would otherwise load with the user's rights.
+
+"Open with" on several selected files, and Enter on them, start the
+program once for each file, all within a moment. A launch given paths and
+no options first offers them over a named pipe of the user's own
+(`\\.\pipe\InstantSlideshow-<session>-<SID>`; under its default access
+rights other users' programs cannot write to it, and a launch hands over
+only to a window that runs as the same user, since any program may make a
+pipe of any name first); when a window takes them, the launch exits.
+Otherwise it makes the pipe (the first to do so wins) and, for 3 s after
+it started, takes other launches' paths (`app/handoff.rs`): the window
+then opens what all of them together would, if its own path holds nothing
+to play, and otherwise notes the others as a drop of several does. Later
+launches open windows of their own, as before, and anything that fails
+leaves each launch to open its own. CI starts two launches of the zip's
+program to see the second hand over to the first.
 
 **One settings file, many writers.** The window and the web server may run
 at the same time. Every change goes through `Store::edit`, a locked
@@ -366,11 +390,14 @@ common change has one place to start:
   only when both clicks are on it (`app/picker.rs`);
 - the store's edits, backup copy and legacy import, checkpoint merges and
   settings changes, and session summaries;
-- opening, reordering and the start screen's defaults, and on Windows
-  following a shortcut (`app/source.rs`);
-- several paths on the command line, of which the first that plays opens,
-  and `--last` and `--serve` refusing them (`main.rs`), and why libmpv did
-  not load (`media/mpv.rs`);
+- opening, reordering and the start screen's defaults, the start file and
+  folder checked within a time limit, and on Windows following a shortcut
+  (`app/source.rs`);
+- several paths on the command line, of which the first known to hold
+  something to play opens, paths another launch handed over, only
+  launches with nothing but paths handing them over, and `--last` and
+  `--serve` refusing them (`main.rs`), the hand-over's message
+  (`app/handoff.rs`), and why libmpv did not load (`media/mpv.rs`);
 - where the window opens (`app/place.rs`) and which character a key
   stands for in shortcuts;
 - restoring from a trash on another filesystem or mount, with the file's

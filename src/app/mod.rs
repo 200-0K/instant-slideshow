@@ -10,6 +10,7 @@ mod awake;
 pub mod bench;
 pub mod chrome;
 mod gfx;
+pub mod handoff;
 pub(crate) mod ops;
 mod picker;
 mod place;
@@ -19,7 +20,7 @@ mod texture;
 mod video;
 mod viewer;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -82,9 +83,9 @@ pub enum Launch {
     Picker,
     /// The start screen, saying why what was asked cannot open.
     Error(String),
-    /// A slideshow, already scanning and decoding, and a note to show over
-    /// it.
-    Show(Session, Option<String>),
+    /// A slideshow, already scanning and decoding, the file it starts at
+    /// (see `source::start`) and a note to show over it.
+    Show(Session, Option<source::StartFile>, Option<String>),
 }
 
 /// Options from the command line.
@@ -205,6 +206,8 @@ pub struct App {
     asking: bool,
     /// Files dropped this turn: winit reports each item on its own.
     dropped: Vec<PathBuf>,
+    /// The launch's paths, while other launches may still add theirs.
+    batch: Option<Batch>,
     cursor_hidden: bool,
     resize_cursor: Option<ResizeDirection>,
     deadline: Option<Instant>,
@@ -299,6 +302,15 @@ enum Pressed {
     Other,
 }
 
+/// The paths this window was launched with, and those other launches of
+/// the same gesture handed over so far (see `handoff`), while more may
+/// come; and the folder or list it opened for them (None: none).
+struct Batch {
+    arrivals: handoff::Arrivals,
+    paths: Vec<PathBuf>,
+    on_screen: Option<PathBuf>,
+}
+
 /// A finger on the picture: where and when it touched down, where it is
 /// now, and whether the chrome showed then.
 struct Finger {
@@ -355,6 +367,7 @@ impl App {
             answers: channel(),
             asking: false,
             dropped: Vec::new(),
+            batch: None,
             cursor_hidden: false,
             resize_cursor: None,
             deadline: None,
@@ -372,8 +385,15 @@ impl App {
         match launch {
             Launch::Picker => {}
             Launch::Error(e) => self.picker.error = Some(e),
-            Launch::Show(session, note) => self.show_noted(session, note),
+            Launch::Show(session, start, note) => self.show_noted(session, start, note),
         }
+    }
+
+    /// Take the paths that other launches of the same gesture hand over
+    /// (see `handoff`); `paths` are this window's own.
+    pub fn listen(&mut self, arrivals: handoff::Arrivals, paths: Vec<PathBuf>) {
+        arrivals.wake_with(self.wake.clone());
+        self.batch = Some(Batch { arrivals, paths, on_screen: self.showing() });
     }
 
     /// Why the window could not be made, if it could not.
@@ -391,10 +411,11 @@ impl App {
         self.state.settings.screen.unwrap_or((1920, 1080))
     }
 
-    fn show(&mut self, session: Session) {
+    /// Play `session`, from `start` (its file, known to be there) if given.
+    fn show(&mut self, session: Session, start: Option<source::StartFile>) {
         self.leave_viewer();
         let bound = self.bound();
-        let mut v = Viewer::new(session.clone(), &self.state.settings, self.wake.clone(), bound);
+        let mut v = Viewer::new(session.clone(), start, &self.state.settings, self.wake.clone(), bound);
         v.undo = std::mem::take(&mut self.undo);
         self.state.upsert(session.clone());
         self.saver.save(move |st| st.upsert(session));
@@ -404,8 +425,8 @@ impl App {
         self.redraw();
     }
 
-    fn show_noted(&mut self, session: Session, note: Option<String>) {
-        self.show(session);
+    fn show_noted(&mut self, session: Session, start: Option<source::StartFile>, note: Option<String>) {
+        self.show(session, start);
         if let Some(note) = note
             && let Screen::Viewer(v) = &mut self.screen
         {
@@ -432,11 +453,7 @@ impl App {
     /// screen's settings say.
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
         match first_playable(&paths) {
-            Ok((t, note)) => {
-                self.reload_recents();
-                let s = source::open_session(&t, &self.state, None);
-                self.show_noted(s, note);
-            }
+            Ok((t, note)) => self.open(&t, note),
             Err(e) => {
                 if let Screen::Viewer(v) = &mut self.screen {
                     v.toast(e);
@@ -445,6 +462,43 @@ impl App {
                 }
                 self.redraw();
             }
+        }
+    }
+
+    /// Play `t`, a folder or file the user opened, with `note` over it.
+    fn open(&mut self, t: &source::Target, note: Option<String>) {
+        self.reload_recents();
+        let s = source::open_session(t, &self.state, None);
+        let start = source::start_opened(t, &s);
+        self.show_noted(s, start, note);
+    }
+
+    /// The folder or list on screen; None on the start screen.
+    fn showing(&self) -> Option<PathBuf> {
+        match &self.screen {
+            Screen::Viewer(v) => Some(v.session.source.clone()),
+            Screen::Picker => None,
+        }
+    }
+
+    /// Paths that other launches handed over: the slideshow is what all of
+    /// them together open, unless the user has moved on.
+    fn arrived(&mut self, b: &mut Batch, paths: Vec<PathBuf>) {
+        b.paths.extend(paths);
+        if self.showing() != b.on_screen {
+            return;
+        }
+        match rechoose(&b.paths, b.on_screen.as_deref()) {
+            Some((Some(t), note)) => {
+                b.on_screen = Some(t.source.clone());
+                self.open(&t, Some(note));
+            }
+            Some((None, note)) => {
+                if let Screen::Viewer(v) = &mut self.screen {
+                    v.toast(note);
+                }
+            }
+            None => {}
         }
     }
 
@@ -502,15 +556,16 @@ impl App {
         let Some(row) = self.state.recents.get(i).cloned() else { return };
         self.reload_recents();
         let mut s = self.state.find(&row.source, row.sort).cloned().unwrap_or(row);
-        if let Some(why) = source::unavailable(&s.source) {
-            self.picker.error = Some(why);
-            self.redraw();
-            return;
-        }
         if restart {
             s.restart();
         }
-        self.show(s);
+        match source::check(&s) {
+            Ok(start) => self.show(s, start),
+            Err(why) => {
+                self.picker.error = Some(why);
+                self.redraw();
+            }
+        }
     }
 
     /// Play the slideshow on screen in another order, from the picture on
@@ -539,8 +594,11 @@ impl App {
     /// Play the slideshow on screen as `s` instead: a new collection, but the
     /// slide on screen stays as it is (see `Viewer::adopt`).
     fn replay(&mut self, s: Session) {
+        // The slide on screen was there a moment ago.
+        let shown = self.viewer().and_then(|v| v.current().map(|id| v.src.coll.path(id)));
+        let start = if shown.is_some() && shown == s.last_path { source::start_seen(&s) } else { source::start(&s) };
         let carry = self.viewer().map(Viewer::carry);
-        self.show(s);
+        self.show(s, start);
         if let (Some(c), Screen::Viewer(v)) = (carry, &mut self.screen) {
             v.adopt(c);
         }
@@ -1522,6 +1580,13 @@ impl ApplicationHandler<UserEvent> for App {
             let dropped = std::mem::take(&mut self.dropped);
             self.open_paths(dropped);
         }
+        if let Some(mut b) = self.batch.take() {
+            let (paths, more) = b.arrivals.take();
+            if !paths.is_empty() {
+                self.arrived(&mut b, paths);
+            }
+            self.batch = more.then_some(b);
+        }
         // Once the turn's events are in: a maximise moves the window before
         // the system says it is maximised.
         if std::mem::take(&mut self.place_changed) {
@@ -1642,22 +1707,40 @@ fn any_case(ext: &str) -> String {
 }
 
 /// Of several folders or files given at once (dropped, or on the command
-/// line), the first that can be played, with a note saying so: one
-/// slideshow, not one after another.  Failing that, why the first cannot.
+/// line), the first known to hold something to play (see
+/// `source::plays`), else the first that opens at all, with a note saying
+/// so: one slideshow, not one after another.  Failing that, why the first
+/// cannot.  One path opens as it is.
 pub fn first_playable(paths: &[PathBuf]) -> Result<(source::Target, Option<String>), String> {
-    let mut error = None;
+    let note = |path: &PathBuf| (paths.len() > 1).then(|| format!("Opened {}: drop one folder or file at a time", viewer::file_name(path)));
+    // Looking inside lists and folders takes no longer than this in all.
+    let deadline = Instant::now() + source::AVAILABLE_WAIT;
+    let (mut first, mut error) = (None, None);
     for path in paths {
         match source::classify(path) {
+            Ok(t) if paths.len() == 1 || source::plays(&t, deadline) => return Ok((t, note(path))),
             Ok(t) => {
-                let note = (paths.len() > 1).then(|| format!("Opened {}: drop one folder or file at a time", viewer::file_name(path)));
-                return Ok((t, note));
+                first.get_or_insert((t, path));
             }
             Err(e) => {
                 error.get_or_insert(e);
             }
         }
     }
-    Err(error.unwrap_or_else(|| "Nothing to open".into()))
+    match first {
+        Some((t, path)) => Ok((t, note(path))),
+        None => Err(error.unwrap_or_else(|| "Nothing to open".into())),
+    }
+}
+
+/// What paths that other launches handed over change (see `handoff`):
+/// `paths` are the window's own and every one that arrived, `on_screen`
+/// the folder or list it shows.  The slideshow to open instead, if any,
+/// and the note naming what plays.
+pub fn rechoose(paths: &[PathBuf], on_screen: Option<&Path>) -> Option<(Option<source::Target>, String)> {
+    let (t, note) = first_playable(paths).ok()?;
+    let other = Some(t.source.as_path()) != on_screen;
+    Some((other.then_some(t), note?))
 }
 
 /// Parse a sort order name from the command line.
