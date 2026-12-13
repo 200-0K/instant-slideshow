@@ -154,6 +154,9 @@ impl Video {
             ("load-scripts", "no"),
             ("ytdl", "no"),
             ("audio-display", "no"),
+            // With no sound device, a file without a picture plays silently
+            // for its length rather than failing.
+            ("audio-fallback-to-null", "yes"),
             ("volume", vol.as_str()),
             ("mute", if muted { "yes" } else { "no" }),
         ];

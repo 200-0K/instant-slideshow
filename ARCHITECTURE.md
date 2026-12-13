@@ -152,6 +152,8 @@ frames there at random.
   stopped anywhere for 10 seconds (mpv's core idle, not waiting for a
   network cache), as a cut-off file does after a paused seek past its real
   end; its seek bar then ends where it stopped.
+- With no sound device, sound plays silently (`audio-fallback-to-null`),
+  so a file without a picture still runs for its length.
 - A seek bar belongs to its file, and while its handle is held the slide
   stays and its video neither replays nor moves on. From where it is put,
   a video plays to its end before the slideshow moves on.
