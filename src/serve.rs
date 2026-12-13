@@ -76,19 +76,23 @@ const CHANGED: &str = "the slideshow changed since it was loaded; reload it and 
 /// What this computer's trash is called.
 const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "trash" };
 
-/// The page, with its settings filled in: the limits it shares with the
-/// desktop, and what this computer's trash is called and can do.
+/// Where the page's settings go.
+const CONFIG_SLOT: &str = r#"<script id="config" type="application/json">{}</script>"#;
+
+/// The page, with its settings filled in: the limits and slide-time steps
+/// it shares with the desktop, and what this computer's trash is called and
+/// can do.
 static PAGE: LazyLock<String> = LazyLock::new(|| {
-    let slot = r#"<script id="config" type="application/json">{}</script>"#;
     let config = json!({
         "default_duration": store::DEFAULT_DURATION,
         "max_duration": store::MAX_DURATION,
+        "duration_stops": store::DURATION_STOPS,
         "loader_delay_ms": 300,
         "can_undo": ops::CAN_RESTORE,
         "undo_depth": UNDO_DEPTH,
         "trash": TRASH,
     });
-    include_str!("../assets/web_ui.html").replacen(slot, &slot.replace("{}", &config.to_string()), 1)
+    include_str!("../assets/web_ui.html").replacen(CONFIG_SLOT, &CONFIG_SLOT.replace("{}", &config.to_string()), 1)
 });
 
 pub struct Options {
@@ -1191,6 +1195,17 @@ mod tests {
         assert_eq!(Args::from_query("g=1f&f=3").file().ok(), Some((0x1f, 3)));
         assert!(Args::from_query("g=zz&f=3").file().is_err());
         assert!(Args::from_query("g=1f").file().is_err());
+    }
+
+    #[test]
+    fn page_gets_its_settings() {
+        let (open, close) = CONFIG_SLOT.split_once("{}").unwrap();
+        let start = PAGE.find(open).expect("the config slot") + open.len();
+        let end = start + PAGE[start..].find(close).unwrap();
+        let config: Value = serde_json::from_str(&PAGE[start..end]).unwrap();
+        assert_eq!(config["duration_stops"], json!(store::DURATION_STOPS));
+        assert_eq!(config["max_duration"], json!(store::MAX_DURATION));
+        assert_eq!(config["undo_depth"], json!(UNDO_DEPTH));
     }
 
     /// A playlist of `paths`, as build `generation`.

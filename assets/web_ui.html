@@ -418,9 +418,9 @@
   };
 
   // Filled in by the server: the limits shared with the desktop app
-  // (default_duration, max_duration, loader_delay_ms), whether a delete can
-  // be undone on the PC (can_undo), how many it keeps (undo_depth) and what
-  // its trash is called (trash).
+  // (default_duration, max_duration, loader_delay_ms), its slide-time steps
+  // (duration_stops), whether a delete can be undone on the PC (can_undo),
+  // how many it keeps (undo_depth) and what its trash is called (trash).
   const CONFIG = JSON.parse($('config').textContent);
   const touchOnly = matchMedia('(hover: none)').matches;
 
@@ -1115,16 +1115,18 @@
     else playVideo();
   }
 
+  // Tenths only where there are any, as on the desktop: "3600s" fits.
   function renderDuration() {
-    els.durText.textContent = (state.durationMs / 1000).toFixed(1) + 's';
+    els.durText.textContent = +(state.durationMs / 1000).toFixed(1) + 's';
   }
 
-  // Same steps as the desktop (store::step_duration): whole seconds,
-  // stopping at 1s, without raising a shorter duration set on the PC.
-  function stepDuration(steps) {
-    const s = state.durationMs / 1000;
-    const floor = Math.min(s, 1);
-    state.durationMs = Math.round(Math.max(floor, Math.min(CONFIG.max_duration, s + steps)) * 1000);
+  // One step up (1) or down (-1) the desktop's ladder of slide times
+  // (store::step_duration), without raising a shorter one set on the PC.
+  function stepDuration(dir) {
+    const d = state.durationMs / 1000, stops = CONFIG.duration_stops;
+    const next = dir > 0 ? stops.find((s) => s > d + 1e-9) : [...stops].reverse().find((s) => s < d - 1e-9);
+    if (next === undefined) return;
+    state.durationMs = Math.round(Math.min(CONFIG.max_duration, next) * 1000);
     state.durationDirty = true;
     renderDuration();
     scheduleSessionSave();
@@ -1288,7 +1290,8 @@
     else show(state.index + (delta > 0 ? 1 : -1));
   }, { passive: false });
 
-  // Keys: arrows, space and M.  Esc does nothing, as on the desktop.
+  // Keys: arrows, space and M, and Esc goes back to the list, as on the
+  // desktop.
   window.addEventListener('keydown', (e) => {
     if (!viewerOpen) return;
     if (!state.paused) keepAwake(true);     // if refused so far, a key allows it
@@ -1296,6 +1299,7 @@
     else if (e.key === 'ArrowLeft') { e.preventDefault(); show(state.index - 1); }
     else if (e.key === ' ' || e.key === 'Spacebar') { e.preventDefault(); togglePause(); }
     else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); toggleMute(); }
+    else if (e.key === 'Escape') { e.preventDefault(); history.back(); }     // as the back button does
   });
 
   // -- session sync --
