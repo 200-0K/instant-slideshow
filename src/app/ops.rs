@@ -182,12 +182,19 @@ fn put_back(item: trash::TrashItem) -> Result<(), RestoreError> {
 }
 
 /// The trash crate moves a file back by renaming it, which cannot cross
-/// filesystems, yet a volume without a trash of its own (a disk or NAS
-/// mounted where the user cannot write) has its files copied to the home
-/// trash.  Those are copied back.  A failed restore leaves nothing under
-/// the file's name, so it can be tried again.
+/// filesystems or mount points, yet a volume without a trash of its own (a
+/// disk or NAS mounted where the user cannot write) has its files copied
+/// to the home trash.  Those are copied back.  A failed restore leaves
+/// nothing under the file's name, so it can be tried again.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 fn put_back(item: trash::TrashItem) -> Result<(), RestoreError> {
+    put_back_by(item, |item| trash::os_limited::restore_all([item]))
+}
+
+/// `put_back`, moving the file with `restore_all`: the trash crate's, or in
+/// tests one that fails as it can.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn put_back_by(item: trash::TrashItem, restore_all: impl FnOnce(trash::TrashItem) -> Result<(), trash::Error>) -> Result<(), RestoreError> {
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
     // The trash keeps the file in `files`, beside `info` with its record,
@@ -209,13 +216,20 @@ fn put_back(item: trash::TrashItem) -> Result<(), RestoreError> {
     // `restore_all` claims the name with an empty file before it renames
     // the trashed file over it, and leaves that file if the rename fails.
     let free = to.symlink_metadata().is_err();
-    trash::os_limited::restore_all([item]).map_err(|e| {
-        let placeholder = || to.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0);
-        if free && !matches!(e, trash::Error::RestoreCollision { .. }) && trashed.symlink_metadata().is_ok() && placeholder() {
-            let _ = std::fs::remove_file(&to);
-        }
-        failure(e)
-    })
+    let Err(e) = restore_all(item) else { return Ok(()) };
+    let placeholder = || to.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0);
+    let cleared = free
+        && !matches!(e, trash::Error::RestoreCollision { .. })
+        && trashed.symlink_metadata().is_ok()
+        && placeholder()
+        && std::fs::remove_file(&to).is_ok();
+    // Two mounts of one filesystem (a bind mount, say) have the same
+    // device number, yet a rename cannot cross from one to the other.
+    let crossed = matches!(&e, trash::Error::FileSystem { source, .. } if source.kind() == ErrorKind::CrossesDevices);
+    if cleared && crossed && meta.is_file() {
+        return copy_back(&trashed, &to, &info);
+    }
+    Err(failure(e))
 }
 
 /// Copy a trashed file back to `to`, where nothing may be yet, then take it
@@ -356,9 +370,14 @@ mod tests {
         if dev(&trash) == dev(&photos) {
             return None;
         }
-        std::fs::create_dir(trash.path().join("files")).unwrap();
-        std::fs::create_dir(trash.path().join("info")).unwrap();
+        make_trash(trash.path());
         Some((trash, photos))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    fn make_trash(trash: &Path) {
+        std::fs::create_dir(trash.join("files")).unwrap();
+        std::fs::create_dir(trash.join("info")).unwrap();
     }
 
     /// `name`'s entry in the trash, as the trash crate lists it.
@@ -390,6 +409,38 @@ mod tests {
 
         // Emptied from the trash meanwhile: no use trying again.
         assert!(!put_back(trashed(trash, photos, "c.jpg")).err().unwrap().retry);
+    }
+
+    /// Two mounts of one filesystem (a bind mount) have the same device
+    /// number, yet the trash crate's rename between them fails as between
+    /// filesystems, once it has claimed the name with an empty file.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn a_rename_refused_between_mounts_is_copied_back() {
+        let (trash, photos) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (trash, photos) = (trash.path(), photos.path());
+        make_trash(trash);
+        let fail = |kind: std::io::ErrorKind| {
+            move |item: trash::TrashItem| {
+                std::fs::File::create_new(item.original_path()).unwrap();
+                Err(trash::Error::FileSystem { path: item.original_path(), source: kind.into() })
+            }
+        };
+        std::fs::write(trash.join("files/a.jpg"), b"picture").unwrap();
+        let crossed = fail(std::io::ErrorKind::CrossesDevices);
+        assert!(put_back_by(trashed(trash, photos, "a.jpg"), crossed).is_ok());
+        assert_eq!(std::fs::read(photos.join("a.jpg")).unwrap(), b"picture");
+        assert!(!trash.join("files/a.jpg").exists());
+        assert!(!trash.join("info/a.jpg.trashinfo").exists());
+
+        // Refused for another reason: nothing is left under the name, and
+        // the file stays in the trash.
+        std::fs::write(trash.join("files/b.jpg"), b"picture").unwrap();
+        let denied = fail(std::io::ErrorKind::PermissionDenied);
+        let e = put_back_by(trashed(trash, photos, "b.jpg"), denied).err().unwrap();
+        assert!(e.retry);
+        assert!(photos.join("b.jpg").symlink_metadata().is_err());
+        assert!(trash.join("files/b.jpg").exists());
     }
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
