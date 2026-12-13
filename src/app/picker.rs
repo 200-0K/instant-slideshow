@@ -9,6 +9,13 @@ use crate::store::{self, Session, Settings, SourceKind, State};
 use super::Cmd;
 use super::chrome::{BAR_HEIGHT, Icon, icon_atom, icon_button, paint_icon};
 
+/// The height the help line at the foot of the start screen takes; where
+/// that leaves too little for the Recent list, the line is left out.
+const FOOTER: f32 = 44.0;
+/// The Recent list is at least this tall (two rows); in a window too short
+/// for that, the whole start screen scrolls instead.
+const MIN_LIST: f32 = 150.0;
+
 #[derive(Default)]
 pub struct Picker {
     pub error: Option<String>,
@@ -25,9 +32,9 @@ impl Picker {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_gray(18));
         // A title bar to move the window by (unless fullscreen), with the
-        // window buttons.
+        // window buttons.  Tab does not stop on it.
         let bar = egui::Rect::from_min_size(rect.min, vec2(rect.width(), BAR_HEIGHT));
-        let bg = ui.interact(bar, egui::Id::unique("picker-drag"), Sense::click_and_drag());
+        let bg = ui.interact(bar, egui::Id::unique("picker-drag"), Sense::CLICK | Sense::DRAG);
         if bg.drag_started() && !fullscreen {
             out.push(Cmd::DragWindow);
         }
@@ -47,53 +54,82 @@ impl Picker {
             vec2(width, rect.height() - BAR_HEIGHT - 32.0),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)), |ui| {
-            ui.add_space(8.0);
-            ui.label(RichText::new("Instant Slideshow").size(26.0).color(Color32::from_gray(240)));
-            ui.label(
-                RichText::new("Open a folder, a picture, or a list of files — or drop one on this window.").color(Color32::from_gray(150)),
-            );
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                for (icon, label, cmd) in [(Icon::Folder, "Open folder…", Cmd::PickFolder), (Icon::Picture, "Open file…", Cmd::PickFile)]
-                {
-                    let text = RichText::new(label).size(15.0);
-                    if ui.add(egui::Button::new((icon_atom(icon), text)).min_size(vec2(150.0, 34.0))).clicked() {
-                        out.push(cmd);
-                    }
-                }
-            });
-            ui.add_space(10.0);
-            self.defaults(ui, state, out);
-            ui.add_space(18.0);
-            if state.recents.is_empty() {
-                ui.label(RichText::new("Slideshows you open appear here, and continue where you left off.").color(Color32::from_gray(120)));
-            } else {
-                ui.label(RichText::new("Recent").size(17.0).color(Color32::from_gray(220)));
-                ui.add_space(4.0);
-                let mut list = egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 44.0);
-                if std::mem::take(&mut self.scroll_to_top) {
-                    list = list.vertical_scroll_offset(0.0);
-                }
-                list.show(ui, |ui| {
-                    for (i, s) in state.recents.iter().enumerate() {
-                        recent_row(ui, i, s, out);
-                    }
-                });
+            // A window too short for all of it scrolls as a whole.
+            let room = ui.available_height();
+            let to_top = std::mem::take(&mut self.scroll_to_top);
+            let mut screen = egui::ScrollArea::vertical().id_salt("start-screen").auto_shrink([false, false]);
+            if to_top {
+                screen = screen.vertical_scroll_offset(0.0);
             }
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                ui.label(
-                    RichText::new(
-                        "In a slideshow:   arrow keys step   Space pause   G jump   1 2 3 0 filter   Del delete   \
-                         F11 fullscreen   Esc returns here",
-                    )
-                    .size(12.0)
-                    .color(Color32::from_gray(100)),
-                );
+            screen.show(ui, |ui| {
+                let top = ui.cursor().top();
+                self.header(ui, state, out);
+                if state.recents.is_empty() {
+                    ui.label(
+                        RichText::new("Slideshows you open appear here, and continue where you left off.").color(Color32::from_gray(120)),
+                    );
+                } else {
+                    ui.label(RichText::new("Recent").size(17.0).color(Color32::from_gray(220)));
+                    ui.add_space(4.0);
+                    let mut rows = |ui: &mut egui::Ui| {
+                        for (i, s) in state.recents.iter().enumerate() {
+                            // By what it is, not where: a row removed takes
+                            // the focus with it, rather than passing it to the
+                            // row that moves up into its place.
+                            ui.push_id((&s.source, s.sort), |ui| recent_row(ui, i, s, out));
+                        }
+                    };
+                    let list = room - (ui.cursor().top() - top) - FOOTER;
+                    if list >= MIN_LIST {
+                        let mut area = egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(list);
+                        if to_top {
+                            area = area.vertical_scroll_offset(0.0);
+                        }
+                        area.show(ui, rows);
+                    } else {
+                        rows(ui);
+                    }
+                }
+                // The help line at the foot, where there is room for it.
+                let left = room - (ui.cursor().top() - top) - ui.spacing().item_spacing.y;
+                if left >= FOOTER {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), left), Layout::bottom_up(Align::Min), |ui| {
+                        ui.label(
+                            RichText::new(
+                                "In a slideshow:   arrow keys step   Space pause   G jump   1 2 3 0 filter   Del delete   \
+                                 F11 fullscreen   Esc returns here",
+                            )
+                            .size(12.0)
+                            .color(Color32::from_gray(100)),
+                        );
+                    });
+                }
             });
         });
         if let Some(e) = &self.error {
             show_error(ui.ctx(), rect, width, e);
         }
+    }
+
+    /// The title, the Open buttons and the settings for what they open.
+    fn header(&mut self, ui: &mut egui::Ui, state: &mut State, out: &mut Vec<Cmd>) {
+        ui.add_space(8.0);
+        ui.label(RichText::new("Instant Slideshow").size(26.0).color(Color32::from_gray(240)));
+        ui.label(
+            RichText::new("Open a folder, a picture, or a list of files — or drop one on this window.").color(Color32::from_gray(150)),
+        );
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            for (icon, label, cmd) in [(Icon::Folder, "Open folder…", Cmd::PickFolder), (Icon::Picture, "Open file…", Cmd::PickFile)] {
+                let text = RichText::new(label).size(15.0);
+                if reveal(ui.add(egui::Button::new((icon_atom(icon), text)).min_size(vec2(150.0, 34.0)))).clicked() {
+                    out.push(cmd);
+                }
+            }
+        });
+        ui.add_space(10.0);
+        self.defaults(ui, state, out);
+        ui.add_space(18.0);
     }
 
     /// How a folder or file opened here (or dropped, or named on the
@@ -105,15 +141,12 @@ impl Picker {
         let mut dragging = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Order").color(Color32::from_gray(150)));
-            egui::ComboBox::from_id_salt("default-sort")
-                .selected_text(st.sort.label(false))
-                .show_ui(ui, |ui| {
-                    for s in Sort::ALL {
-                        ui.selectable_value(&mut st.sort, s, s.label(false));
-                    }
-                })
-                .response
-                .on_hover_text(TIP);
+            let sort = egui::ComboBox::from_id_salt("default-sort").selected_text(st.sort.label(false)).show_ui(ui, |ui| {
+                for s in Sort::ALL {
+                    ui.selectable_value(&mut st.sort, s, s.label(false));
+                }
+            });
+            reveal(sort.response).on_hover_text(TIP);
             ui.add_space(8.0);
             let time = ui
                 .add(
@@ -126,12 +159,12 @@ impl Picker {
                         .update_while_editing(false),
                 )
                 .on_hover_text("Seconds per slide: drag, or click and type");
-            dragging = time.dragged();
+            dragging = reveal(time).dragged();
             ui.label(RichText::new("per slide").color(Color32::from_gray(150)));
             ui.add_space(8.0);
-            ui.checkbox(&mut st.recursive, "Include subfolders").on_hover_text(TIP);
+            reveal(ui.checkbox(&mut st.recursive, "Include subfolders")).on_hover_text(TIP);
             if cfg!(windows) {
-                ui.checkbox(&mut st.include_cloud_files, "Include online-only files")
+                reveal(ui.checkbox(&mut st.include_cloud_files, "Include online-only files"))
                     .on_hover_text("OneDrive and other cloud files not downloaded yet. Showing one downloads it.");
             }
         });
@@ -143,6 +176,14 @@ impl Picker {
             out.push(Cmd::SaveSettings(base));
         }
     }
+}
+
+/// Scroll a widget into view when Tab moves to it: egui does not.
+fn reveal(r: egui::Response) -> egui::Response {
+    if r.gained_focus() {
+        r.scroll_to_me(None);
+    }
+    r
 }
 
 /// Seconds as typed into the slide time: "5", "5 s", "5s" or "2,5".
@@ -174,7 +215,8 @@ fn show_error(ctx: &egui::Context, rect: egui::Rect, width: f32, e: &str) {
 /// Continue button.
 fn recent_row(ui: &mut egui::Ui, i: usize, s: &Session, out: &mut Vec<Cmd>) {
     // The row's own sense lies under its buttons, which get their clicks.
-    let row = ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
+    // Tab passes it by, for its buttons.
+    let row = ui.scope_builder(UiBuilder::new().sense(Sense::CLICK), |ui| {
         // A label would take the double-click.
         ui.style_mut().interaction.selectable_labels = false;
         let lit = ui.rect_contains_pointer(ui.response().rect);
@@ -190,16 +232,16 @@ fn recent_row(ui: &mut egui::Ui, i: usize, s: &Session, out: &mut Vec<Cmd>) {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // The second click of a double-click would remove the
                     // row that moves up under the pointer.
-                    let x = icon_button(ui, Icon::Remove, "Remove from this list");
+                    let x = reveal(icon_button(ui, Icon::Remove, "Remove from this list"));
                     if x.clicked() && !x.double_clicked() {
                         out.push(Cmd::Forget(i));
                     }
                     let fresh = if s.sort == Sort::Random { "From the beginning, in a new random order" } else { "From the first slide" };
-                    if s.last_path.is_some() && ui.button("Start over").on_hover_text(fresh).clicked() {
+                    if s.last_path.is_some() && reveal(ui.button("Start over")).on_hover_text(fresh).clicked() {
                         out.push(Cmd::Restart(i));
                     }
                     let label = if s.last_path.is_some() { "Continue" } else { "Start" };
-                    if ui.add(egui::Button::new(RichText::new(label).strong()).min_size(vec2(84.0, 28.0))).clicked() {
+                    if reveal(ui.add(egui::Button::new(RichText::new(label).strong()).min_size(vec2(84.0, 28.0)))).clicked() {
                         out.push(Cmd::Resume(i));
                     }
                     ui.with_layout(Layout::top_down(Align::Min), |ui| row_text(ui, s));

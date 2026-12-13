@@ -200,7 +200,8 @@ impl Viewer {
             ui.painter().rect_filled(bar, CornerRadius::ZERO, Color32::from_black_alpha(170));
             // The bar's empty space moves the window, like a title bar, but
             // not a fullscreen one: Windows would slide it off its monitor.
-            let bg = ui.interact(bar, Id::unique("top-bar-drag"), Sense::click_and_drag());
+            // It is no place for Tab to stop.
+            let bg = ui.interact(bar, Id::unique("top-bar-drag"), Sense::CLICK | Sense::DRAG);
             if bg.drag_started() && !win.fullscreen {
                 out.push(Cmd::DragWindow);
             }
@@ -339,28 +340,34 @@ impl Viewer {
     fn menu(&self, ui: &mut egui::Ui, out: &mut Vec<Cmd>, compact: bool) {
         let r = icon_button(ui, Icon::Menu, "Menu");
         egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            menu_item(ui, out, "Start screen", "Esc", Cmd::Picker);
-            menu_item(ui, out, "Jump to…", "G", Cmd::View(Action::ToggleScrubber));
-            ui.separator();
-            if compact {
-                ui.menu_button("Order", |ui| self.order_choices(ui, out));
-                ui.menu_button("Show", |ui| self.filter_choices(ui, out));
-            }
-            if self.session.kind == SourceKind::Folder {
-                let mut on = self.session.recursive;
-                if ui.checkbox(&mut on, "Include subfolders").changed() {
-                    out.push(Cmd::Subfolders(on));
-                    ui.close();
-                }
-            }
-            ui.separator();
-            menu_item(ui, out, "Copy picture", "Ctrl+C", Cmd::View(Action::Copy));
-            menu_item(ui, out, "Show in folder", "", Cmd::View(Action::Reveal));
-            menu_item(ui, out, "Rotate", "R", Cmd::View(Action::Rotate(1)));
-            ui.separator();
-            menu_item(ui, out, "Delete", "Del", Cmd::View(Action::Delete));
-            menu_item(ui, out, "Undo delete", "Ctrl+Z", Cmd::View(Action::Undo));
+            // In a short window it scrolls rather than running off the foot.
+            let room = (ui.ctx().content_rect().height() - BAR_HEIGHT - 16.0).max(80.0);
+            egui::ScrollArea::vertical().max_height(room).show(ui, |ui| self.menu_items(ui, out, compact));
         });
+    }
+
+    fn menu_items(&self, ui: &mut egui::Ui, out: &mut Vec<Cmd>, compact: bool) {
+        menu_item(ui, out, "Start screen", "Esc", Cmd::Picker);
+        menu_item(ui, out, "Jump to…", "G", Cmd::View(Action::ToggleScrubber));
+        ui.separator();
+        if compact {
+            ui.menu_button("Order", |ui| self.order_choices(ui, out));
+            ui.menu_button("Show", |ui| self.filter_choices(ui, out));
+        }
+        if self.session.kind == SourceKind::Folder {
+            let mut on = self.session.recursive;
+            if ui.checkbox(&mut on, "Include subfolders").changed() {
+                out.push(Cmd::Subfolders(on));
+                ui.close();
+            }
+        }
+        ui.separator();
+        menu_item(ui, out, "Copy picture", "Ctrl+C", Cmd::View(Action::Copy));
+        menu_item(ui, out, "Show in folder", "", Cmd::View(Action::Reveal));
+        menu_item(ui, out, "Rotate", "R", Cmd::View(Action::Rotate(1)));
+        ui.separator();
+        menu_item(ui, out, "Delete", "Del", Cmd::View(Action::Delete));
+        menu_item(ui, out, "Undo delete", "Ctrl+Z", Cmd::View(Action::Undo));
     }
 
     /// "1,234 / 56,789", with a note while the scan still runs and how many
@@ -542,15 +549,23 @@ pub enum Icon {
 }
 
 /// A flat button with a drawn icon (crisp at any scale, no font needed).
+/// Tab stops on it, and shows it lit and outlined.
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 28.0), Sense::click());
+    icon_button_sensing(ui, icon, tip, Sense::click())
+}
+
+fn icon_button_sensing(ui: &mut egui::Ui, icon: Icon, tip: &str, sense: Sense) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 28.0), sense);
     let resp = resp.on_hover_text(tip);
-    if resp.hovered() {
+    let lit = resp.hovered() || resp.has_focus();
+    if lit {
         let fill = if matches!(icon, Icon::Close) { Color32::from_rgb(196, 43, 28) } else { Color32::from_white_alpha(28) };
         ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
     }
-    let c = if resp.hovered() { Color32::WHITE } else { Color32::from_gray(215) };
-    paint_icon(ui.painter(), icon, rect.center(), c);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, CornerRadius::same(4), ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+    }
+    paint_icon(ui.painter(), icon, rect.center(), if lit { Color32::WHITE } else { Color32::from_gray(215) });
     resp
 }
 
@@ -636,16 +651,19 @@ pub fn paint_icon(p: &egui::Painter, icon: Icon, m: Pos2, c: Color32) {
     }
 }
 
-/// Close, fullscreen and minimise, right to left.
+/// Close, fullscreen and minimise, right to left.  Tab passes them by:
+/// Enter on the start screen must never close the window, and the keys
+/// do all three.
 pub fn window_buttons(ui: &mut egui::Ui, out: &mut Vec<Cmd>, fullscreen: bool) {
-    if icon_button(ui, Icon::Close, "Close").clicked() {
+    let button = |ui: &mut egui::Ui, icon, tip| icon_button_sensing(ui, icon, tip, Sense::CLICK).clicked();
+    if button(ui, Icon::Close, "Close") {
         out.push(Cmd::Close);
     }
     let tip = if fullscreen { "Leave fullscreen (Esc)" } else { "Fullscreen (F11)" };
-    if icon_button(ui, Icon::Fullscreen, tip).clicked() {
+    if button(ui, Icon::Fullscreen, tip) {
         out.push(Cmd::Fullscreen);
     }
-    if !fullscreen && icon_button(ui, Icon::Minimize, "Minimise").clicked() {
+    if !fullscreen && button(ui, Icon::Minimize, "Minimise") {
         out.push(Cmd::Minimize);
     }
 }

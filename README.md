@@ -114,7 +114,10 @@ Moving the mouse shows the controls; they stay while the pointer is on
 them. They include a button back to the start screen, the seek bar for
 videos, the slide time (click it for a choice, or scroll over it), the order
 and what to show, and a menu with the actions above and Include subfolders.
-The taskbar shows the name of the folder or list that is playing.
+The taskbar shows the name of the folder or list that is playing. On the
+start screen, Tab moves through the buttons and the Recent list, and
+outlines the one that Enter or Space will press; with none outlined, Enter
+continues the most recent slideshow.
 
 On a touch screen, tap the left or right third of the picture, or swipe, to
 go back or on. Tap the middle to show the controls, and again to pause.
