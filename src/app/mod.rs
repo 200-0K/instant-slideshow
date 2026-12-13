@@ -186,8 +186,12 @@ pub struct App {
     /// brings it to the front does only that.
     focused: bool,
     focused_at: Option<Instant>,
-    /// The last left press, which the next may make a double click.
+    /// The last left press or tap, which the next may make a double click.
     last_click: Option<Click>,
+    /// A left press, and a finger, that go nowhere until let go (see
+    /// `Click::away`).
+    ignored_press: bool,
+    ignored_finger: Option<u64>,
     /// The finger on the picture, while one is.
     finger: Option<Finger>,
     /// Deletes that can still be undone, from slideshows left.
@@ -234,11 +238,30 @@ const SWIPE: f32 = 60.0;
 /// Width of the invisible frame that resizes the borderless window.
 const RESIZE_BORDER: f64 = 6.0;
 
-/// A left press: when, where (points), and what it hit.
+/// A left press or a tap: when, where, and what it hit.
 struct Click {
     at: Instant,
-    pos: egui::Pos2,
+    /// Where (points); None once the window moved or changed size under
+    /// it, as where it was in the window says nothing about the next press.
+    pos: Option<egui::Pos2>,
     hit: Hit,
+    /// Its click took away what it hit: it showed the other screen, or
+    /// moved the window.  The rest of its burst lands on something the user
+    /// never aimed at, so it goes nowhere, not even to egui.
+    away: bool,
+}
+
+impl Click {
+    /// Whether a press at `at`, `pos` is the next of this one's burst: soon
+    /// after it, and close to it unless the window moved since.
+    fn followed_by(&self, at: Instant, pos: Option<egui::Pos2>) -> bool {
+        let near = match (self.pos, pos) {
+            (None, _) => true,
+            (Some(a), Some(b)) => (b - a).length() < DOUBLE_CLICK_SLOP,
+            (Some(_), None) => false,
+        };
+        at.duration_since(self.at) < DOUBLE_CLICK && near
+    }
 }
 
 /// What a press hit.
@@ -312,6 +335,8 @@ impl App {
             focused: true,
             focused_at: None,
             last_click: None,
+            ignored_press: false,
+            ignored_finger: None,
             finger: None,
             undo: Vec::new(),
             answers: channel(),
@@ -726,7 +751,17 @@ impl App {
             b.on_frame(Instant::now(), v.current(), v.position(), picture);
         }
         for c in cmds {
+            // Another screen, or the window moved: what the click hit is
+            // gone from under the pointer (see `Click::away`).
+            let away = match c {
+                Cmd::Fullscreen => Some(true),
+                Cmd::Picker | Cmd::Resume(_) | Cmd::Restart(_) => Some(false),
+                _ => None,
+            };
             self.run(c, event_loop);
+            if let Some(moved) = away {
+                took_away(&mut self.last_click, moved);
+            }
         }
     }
 
@@ -1043,6 +1078,37 @@ impl App {
         }
     }
 
+    /// Whether `event` belongs to a left press or a finger that goes
+    /// nowhere: the rest of a burst whose first click took away what it hit
+    /// (see `Click::away`).
+    fn ignored(&mut self, event: &WindowEvent) -> bool {
+        match event {
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                let pos = self.cursor.map(|c| self.points(c));
+                self.ignored_press = lands_away(&mut self.last_click, Instant::now(), pos);
+                self.ignored_press
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                std::mem::take(&mut self.ignored_press)
+            }
+            WindowEvent::Touch(t) if t.phase == TouchPhase::Started => {
+                let pos = self.points(t.location);
+                let away = touch_down(&mut self.last_click, Instant::now(), pos);
+                if away {
+                    self.ignored_finger = Some(t.id);
+                }
+                away
+            }
+            WindowEvent::Touch(t) if self.ignored_finger == Some(t.id) => {
+                if matches!(t.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                    self.ignored_finger = None;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Touch on the picture: a tap on the left or right third, or a swipe,
     /// steps back or on; a tap in the middle shows the controls, or pauses
     /// while they show.  While zoomed in, a finger pans instead of swiping.
@@ -1056,6 +1122,12 @@ impl App {
             }
             // A second finger makes it neither a tap nor a swipe.
             TouchPhase::Started | TouchPhase::Cancelled => self.finger = None,
+            // A control under the finger took it: by now egui knows, though
+            // it could not when the finger came down (a finger does not
+            // hover first).
+            TouchPhase::Moved | TouchPhase::Ended if consumed => {
+                self.finger.take_if(|f| f.id == t.id);
+            }
             TouchPhase::Moved => {
                 let Some(f) = self.finger.as_mut().filter(|f| f.id == t.id) else { return };
                 let last = std::mem::replace(&mut f.last, t.location);
@@ -1085,19 +1157,14 @@ impl App {
         if d.length() >= TAP_SLOP || f.at.elapsed() >= TAP_TIME {
             return None;
         }
-        if end.x < width / 3.0 {
-            Some(Action::Prev)
-        } else if end.x > width * 2.0 / 3.0 {
-            Some(Action::Next)
-        } else if f.chrome {
-            Some(Action::TogglePause)
-        } else {
+        let action = tap_action(end.x, width, f.chrome);
+        if action.is_none() {
             if let Some(v) = self.viewer() {
                 v.activity = Instant::now();
             }
             self.redraw();
-            None
         }
+        action
     }
 }
 
@@ -1106,9 +1173,10 @@ impl App {
 /// press and close to it, it is the second of a double click.  On the
 /// picture, that toggles fullscreen and leaves the slide as it is, video
 /// and clock included, whether the first press hit the picture or only
-/// brought the window to the front or closed a menu.  After a press on a
-/// control it does nothing: the second press of a double click on
-/// Continue, say, lands on the slideshow that the first opened.
+/// brought the window to the front or closed a menu.  A burst that began on
+/// a control (or with a tap) does nothing here, however long it goes on:
+/// after a click on the menu's Rotate, which closes the menu, the rest of a
+/// triple click lands on the picture.
 ///
 /// A single press on the picture steps back, but only once the time for a
 /// second press has passed, so that a double click never shows the slide
@@ -1116,16 +1184,18 @@ impl App {
 /// instead.  A press on a control calls off a step still waiting: the
 /// user has moved on.
 fn left_press(last: &mut Option<Click>, v: Option<&mut Viewer>, at: Instant, pos: Option<egui::Pos2>, hit: Hit) -> Pressed {
-    let first =
-        last.take().filter(|c| pos.is_some_and(|pos| at.duration_since(c.at) < DOUBLE_CLICK && (pos - c.pos).length() < DOUBLE_CLICK_SLOP));
+    let first = last.take().filter(|c| c.followed_by(at, pos));
     match (first.map(|c| c.hit), v) {
-        (Some(Hit::Control), _) => Pressed::Other,
+        (Some(Hit::Control), _) => {
+            *last = pos.map(|pos| Click { at, pos: Some(pos), hit: Hit::Control, away: false });
+            Pressed::Other
+        }
         (Some(_), Some(v)) if hit != Hit::Control => {
             v.back_at = None;
             Pressed::Double
         }
         (_, v) => {
-            *last = pos.map(|pos| Click { at, pos, hit });
+            *last = pos.map(|pos| Click { at, pos: Some(pos), hit, away: false });
             match (hit, v) {
                 (Hit::Picture, Some(v)) => {
                     if v.view.zoom <= 1.0 {
@@ -1141,6 +1211,54 @@ fn left_press(last: &mut Option<Click>, v: Option<&mut Viewer>, at: Instant, pos
             }
         }
     }
+}
+
+/// What a tap at `x` across a picture `width` wide asks for: back or on at
+/// the sides, and in the middle a pause while the controls show, or else
+/// only to show them (None).
+fn tap_action(x: f32, width: f32, chrome: bool) -> Option<Action> {
+    if x < width / 3.0 {
+        Some(Action::Prev)
+    } else if x > width * 2.0 / 3.0 {
+        Some(Action::Next)
+    } else {
+        chrome.then_some(Action::TogglePause)
+    }
+}
+
+/// The click `last` remembers showed the other screen, or (`moved`) moved
+/// the window: what it hit is gone from under the pointer.
+fn took_away(last: &mut Option<Click>, moved: bool) {
+    if let Some(c) = last {
+        c.away = true;
+        if moved {
+            c.pos = None;
+        }
+    }
+}
+
+/// A finger came down at `at`, `pos`: whether it goes nowhere (see
+/// `lands_away`).  If not, it is remembered: a tap acts by itself, on a
+/// control or in `App::on_touch`, so a press that follows it in a burst
+/// does nothing more.
+fn touch_down(last: &mut Option<Click>, at: Instant, pos: egui::Pos2) -> bool {
+    if lands_away(last, at, Some(pos)) {
+        return true;
+    }
+    *last = Some(Click { at, pos: Some(pos), hit: Hit::Control, away: false });
+    false
+}
+
+/// Whether a left press or a tap at `at`, `pos` goes nowhere: it comes in a
+/// burst after a click that took away what it hit (see `Click::away`).  The
+/// burst goes on from it, so a triple click is one burst too.
+fn lands_away(last: &mut Option<Click>, at: Instant, pos: Option<egui::Pos2>) -> bool {
+    let Some(c) = last.as_mut().filter(|c| c.away && c.followed_by(at, pos)) else { return false };
+    c.at = at;
+    if pos.is_some() {
+        c.pos = pos;
+    }
+    true
 }
 
 /// The window's icon.  On Windows, the exe's (build.rs puts it there in
@@ -1240,7 +1358,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        if self.gfx.is_none() {
+        if self.gfx.is_none() || self.ignored(&event) {
             return;
         }
         // Pressing on the window's edge resizes it; egui never sees that.
@@ -1251,7 +1369,7 @@ impl ApplicationHandler<UserEvent> for App {
             if let Some(g) = &self.gfx {
                 let _ = g.window.drag_resize_window(dir);
             }
-            self.last_click = Some(Click { at: Instant::now(), pos: self.points(cursor), hit: Hit::Control });
+            self.last_click = Some(Click { at: Instant::now(), pos: Some(self.points(cursor)), hit: Hit::Control, away: false });
             return;
         }
         // Read before egui sees the event: a click that closes a menu does
@@ -1459,7 +1577,7 @@ mod tests {
     use egui::pos2;
     use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
-    use super::{DOUBLE_CLICK, Hit, Pressed, left_press};
+    use super::{DOUBLE_CLICK, Hit, Pressed, lands_away, left_press, tap_action, took_away, touch_down};
     use crate::app::viewer::Action;
     use crate::app::viewer::tests::{folder, name, scanned, shown, viewer};
     use crate::collection::Sort;
@@ -1491,9 +1609,17 @@ mod tests {
     enum Input {
         /// A left press at x (y is 200) that hit this, in the slideshow.
         Press(Hit, u64, f32),
-        /// A left press on a control of the start screen, which opened the
+        /// A left press on Continue or Start over, which opened the
         /// slideshow.
         StartScreen(u64, f32),
+        /// The click of the press before showed the other screen, or (true)
+        /// moved the window.
+        Took(bool),
+        /// A tap at x on the picture, in a window 1280 wide, with the
+        /// controls showing.
+        Tap(u64, f32),
+        /// A tap at x that a control took.
+        TapControl(u64, f32),
         /// A key, the wheel, or another mouse button.
         Do(Action, u64),
     }
@@ -1501,7 +1627,7 @@ mod tests {
     #[test]
     fn presses_step_back_or_go_fullscreen_as_the_user_meant() {
         use Hit::{Control, Picture, Window};
-        use Input::{Do, Press, StartScreen};
+        use Input::{Do, Press, StartScreen, Tap, TapControl, Took};
         let dir = folder();
         for (name, grey) in [("d.png", 60), ("e.png", 180)] {
             image::GrayImage::from_pixel(256, 256, image::Luma([grey])).save(dir.path().join(name)).unwrap();
@@ -1533,6 +1659,22 @@ mod tests {
             ("d.png", vec![StartScreen(0, 300.0), Press(Picture, 120, 301.0), Press(Picture, 600, 301.0)], "c.png", false),
             ("d.png", vec![StartScreen(0, 300.0), Press(Picture, 120, 500.0)], "c.png", false),
             ("d.png", vec![Press(Control, 0, 300.0), Press(Control, 120, 300.0)], "d.png", false),
+            // A burst that began there does nothing, however long.
+            ("d.png", vec![StartScreen(0, 300.0), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0)], "d.png", false),
+            ("d.png", vec![StartScreen(0, 300.0), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0), Press(Picture, 450, 300.0)], "d.png", false),
+            ("d.png", vec![StartScreen(0, 300.0), Press(Picture, 300, 301.0), Press(Picture, 600, 301.0), Press(Picture, 900, 301.0)], "d.png", false),
+            // Nor does one that began on a control which then went away
+            // (a menu's Rotate), leaving the picture under the pointer.
+            ("d.png", vec![Press(Control, 0, 300.0), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 300.0), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0), Press(Picture, 450, 300.0)], "d.png", false),
+            // The top bar's fullscreen button moves the window under the
+            // pointer: the rest of the burst lands elsewhere in it.
+            ("d.png", vec![Press(Control, 0, 1218.0), Took(true), Press(Picture, 120, 1378.0)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 1218.0), Took(true), Press(Picture, 120, 1378.0), Press(Picture, 240, 1379.0)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 1218.0), Took(true), Press(Control, 120, 1378.0), Press(Picture, 240, 1378.0)], "d.png", false),
+            // So does a double click on the bar, for a triple click.
+            ("d.png", vec![Press(Control, 0, 300.0), Press(Control, 120, 300.0), Took(true), Press(Picture, 240, 460.0)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 1218.0), Took(true), Press(Picture, 600, 1378.0)], "c.png", false),
             // A press that brought the window to the front or closed a menu
             // does only that, but can begin a double click.
             ("d.png", vec![Press(Window, 0, 300.0)], "d.png", false),
@@ -1543,6 +1685,22 @@ mod tests {
             // Zoomed in, a press pans; two still go fullscreen.
             ("d.png", vec![Do(Action::Zoom(2.0, None), 0), Press(Picture, 10, 300.0)], "d.png", false),
             ("d.png", vec![Do(Action::Zoom(2.0, None), 0), Press(Picture, 10, 300.0), Press(Picture, 130, 300.0)], "d.png", true),
+            // Pairs on the picture: a triple click is a double and a single.
+            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 300.0), Press(Picture, 240, 300.0)], "c.png", true),
+            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 300.0), Press(Picture, 240, 300.0), Press(Picture, 360, 300.0)], "d.png", false),
+            // Taps follow the same rule.  The second tap of a double tap on
+            // Start over (69% across) or Continue (63%), or on the
+            // fullscreen button, neither steps nor pauses.
+            ("d.png", vec![TapControl(0, 889.0), Took(false), Tap(120, 889.0)], "d.png", false),
+            ("d.png", vec![TapControl(0, 803.0), Took(false), Tap(120, 803.0)], "d.png", false),
+            ("d.png", vec![TapControl(0, 803.0), Took(false), Tap(120, 803.0), Tap(240, 804.0)], "d.png", false),
+            ("d.png", vec![TapControl(0, 1218.0), Took(true), Tap(120, 1378.0)], "d.png", false),
+            ("d.png", vec![TapControl(0, 803.0), Took(false), Tap(500, 1000.0)], "e.png", false),
+            // Quick taps on the picture step each time; a press made of a
+            // tap does nothing more.
+            ("c.png", vec![Tap(0, 1000.0), Tap(150, 1001.0)], "e.png", false),
+            ("c.png", vec![Tap(0, 100.0), Tap(150, 101.0)], "a.png", false),
+            ("c.png", vec![Tap(0, 1000.0), Press(Picture, 30, 1000.0)], "d.png", false),
         ];
         for (row, (from, inputs, to, fullscreen)) in table.into_iter().enumerate() {
             let mut v = viewer(dir.path(), Sort::Name, from);
@@ -1557,11 +1715,26 @@ mod tests {
                 match input {
                     Press(hit, ms, x) => {
                         v.pump(None, at(ms));
-                        toggled ^= left_press(&mut last, Some(&mut v), at(ms), Some(pos2(x, 200.0)), hit) == Pressed::Double;
+                        let pos = Some(pos2(x, 200.0));
+                        if !lands_away(&mut last, at(ms), pos) {
+                            toggled ^= left_press(&mut last, Some(&mut v), at(ms), pos, hit) == Pressed::Double;
+                        }
                         end = at(ms);
                     }
                     StartScreen(ms, x) => {
                         assert_eq!(left_press(&mut last, None, at(ms), Some(pos2(x, 200.0)), Control), Pressed::Other);
+                        took_away(&mut last, false);
+                        end = at(ms);
+                    }
+                    Took(moved) => took_away(&mut last, moved),
+                    Tap(ms, x) | TapControl(ms, x) => {
+                        v.pump(None, at(ms));
+                        if !touch_down(&mut last, at(ms), pos2(x, 200.0))
+                            && matches!(input, Tap(..))
+                            && let Some(a) = tap_action(x, 1280.0, true)
+                        {
+                            v.apply(a);
+                        }
                         end = at(ms);
                     }
                     Do(a, ms) => {
@@ -1572,7 +1745,7 @@ mod tests {
                 }
             }
             v.pump(None, end + DOUBLE_CLICK * 2);
-            assert_eq!((name(&v).as_str(), toggled), (to, fullscreen), "row {row}");
+            assert_eq!((name(&v).as_str(), toggled, v.paused), (to, fullscreen, false), "row {row}");
             // Staying is staying: the slide is not shown anew.
             if from == to {
                 assert_eq!(v.shown_at, clock, "row {row}");

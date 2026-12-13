@@ -201,7 +201,7 @@ impl Viewer {
             if bg.drag_started() && !win.fullscreen {
                 out.push(Cmd::DragWindow);
             }
-            if bg.double_clicked() {
+            if double_clicked(&bg) {
                 out.push(Cmd::Fullscreen);
             }
             let inner = bar.shrink2(vec2(10.0, 0.0));
@@ -720,6 +720,19 @@ fn volume_slider(ui: &mut egui::Ui, volume: f64) -> Option<f64> {
     let mut vol = volume;
     let r = ui.add(egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false)).on_hover_text(format!("Volume {vol:.0}"));
     if r.changed() { Some(vol) } else { tapped(&r).map(|f| f * 100.0) }
+}
+
+/// Whether `r` was double-clicked, both clicks on it.  egui counts clicks on
+/// the pointer, whatever they hit, so a click on a button, or on the screen
+/// before, and then one on `r` would be a double-click too.
+pub fn double_clicked(r: &egui::Response) -> bool {
+    if !r.clicked() {
+        return false;
+    }
+    let (id, now) = (r.id.with("clicked at"), r.ctx.input(|i| i.time));
+    let before: Option<f64> = r.ctx.data_mut(|d| d.get_temp_mut_or(id, None).replace(now));
+    let delay = r.ctx.options(|o| o.input_options.max_double_click_delay);
+    r.double_clicked() && before.is_some_and(|t| now - t < delay)
 }
 
 /// Where along a slider a tap landed (0..=1), for taps so quick that press

@@ -7,7 +7,7 @@ use crate::collection::Sort;
 use crate::store::{self, Session, Settings, SourceKind, State};
 
 use super::Cmd;
-use super::chrome::{BAR_HEIGHT, Icon, icon_atom, icon_button, paint_icon};
+use super::chrome::{BAR_HEIGHT, Icon, double_clicked, icon_atom, icon_button, paint_icon};
 
 /// The height the help line at the foot of the start screen takes; where
 /// that leaves too little for the Recent list, the line is left out.
@@ -38,7 +38,7 @@ impl Picker {
         if bg.drag_started() && !fullscreen {
             out.push(Cmd::DragWindow);
         }
-        if bg.double_clicked() {
+        if double_clicked(&bg) {
             out.push(Cmd::Fullscreen);
         }
         ui.scope_builder(
@@ -254,7 +254,7 @@ fn recent_row(ui: &mut egui::Ui, i: usize, s: &Session, out: &mut Vec<Cmd>) {
             });
         });
     });
-    if row.response.double_clicked() {
+    if double_clicked(&row.response) {
         out.push(Cmd::Resume(i));
     }
 }
@@ -309,6 +309,39 @@ mod tests {
         }
         // Too short for it and two rows of the list, it is left out.
         assert!(!help_shown(egui::vec2(1088.0, 360.0), 5));
+    }
+
+    #[test]
+    fn a_double_click_on_the_title_bar_needs_both_clicks_on_it() {
+        let (ctx, mut picker, mut state) = (egui::Context::default(), Picker::default(), State::default());
+        let size = egui::vec2(1280.0, 800.0);
+        // Where the slideshow's Home button is, on the start screen's bar.
+        let at = egui::pos2(26.0, 19.0);
+        let mut frame = |time: f64, pressed: Option<bool>, picker_shown: bool| {
+            let mut events = vec![egui::Event::PointerMoved(at)];
+            if let Some(pressed) = pressed {
+                let modifiers = egui::Modifiers::NONE;
+                events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers });
+            }
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
+            let input = egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() };
+            let mut out = Vec::new();
+            let _ = ctx.run_ui(input, |ui| {
+                if picker_shown {
+                    picker.ui(ui, &mut state, &mut out, false);
+                } else {
+                    ui.put(egui::Rect::from_center_size(at, egui::vec2(32.0, 28.0)), egui::Button::new("Home"));
+                }
+            });
+            out.iter().filter(|c| matches!(c, Cmd::Fullscreen)).count()
+        };
+        // A click on Home opens the start screen, under a second click.
+        let clicks = [(0.0, None, false), (0.02, Some(true), false), (0.08, Some(false), false), (0.1, None, true)];
+        let second = [(0.15, Some(true), true), (0.2, Some(false), true), (0.25, None, true)];
+        assert_eq!(clicks.into_iter().chain(second).map(|(t, p, s)| frame(t, p, s)).sum::<usize>(), 0);
+        // Two clicks on the bar itself.
+        let double = [(1.0, Some(true)), (1.05, Some(false)), (1.15, Some(true)), (1.2, Some(false)), (1.25, None)];
+        assert_eq!(double.into_iter().map(|(t, p)| frame(t, p, true)).sum::<usize>(), 1);
     }
 
     #[test]
