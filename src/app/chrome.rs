@@ -442,9 +442,7 @@ impl Viewer {
                 if icon_button(ui, icon, tip).clicked() {
                     out.push(Cmd::View(Action::Mute));
                 }
-                ui.spacing_mut().slider_width = 80.0;
-                let mut vol = volume;
-                if ui.add(egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false)).on_hover_text(format!("Volume {vol:.0}")).changed() {
+                if let Some(vol) = volume_slider(ui, volume) {
                     out.push(Cmd::View(Action::Volume(vol)));
                 }
             });
@@ -716,6 +714,14 @@ pub fn window_buttons(ui: &mut egui::Ui, out: &mut Vec<Cmd>, fullscreen: bool) {
     }
 }
 
+/// The volume the slider was dragged or tapped to, if it was.
+fn volume_slider(ui: &mut egui::Ui, volume: f64) -> Option<f64> {
+    ui.spacing_mut().slider_width = 80.0;
+    let mut vol = volume;
+    let r = ui.add(egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false)).on_hover_text(format!("Volume {vol:.0}"));
+    if r.changed() { Some(vol) } else { tapped(&r).map(|f| f * 100.0) }
+}
+
 /// Where along a slider a tap landed (0..=1), for taps so quick that press
 /// and release arrive in one frame, which `Slider` does not see as a change.
 fn tapped(r: &egui::Response) -> Option<f64> {
@@ -878,6 +884,25 @@ mod tests {
             });
             assert_eq!(ctx.memory(|m| m.area_rect(id)), Some(bar), "at {size:?}");
         }
+    }
+
+    #[test]
+    fn a_tap_on_the_volume_sets_it() {
+        // A touch screen sends the press and the release in one frame.
+        let ctx = egui::Context::default();
+        let size = vec2(400.0, 100.0);
+        let slot = Rect::from_min_size(pos2(100.0, 40.0), vec2(200.0, 20.0));
+        let set = std::cell::Cell::new(None);
+        let mut ui = |ui: &mut egui::Ui| set.set(ui.scope_builder(UiBuilder::new().max_rect(slot), |ui| volume_slider(ui, 100.0)).inner);
+        frames(&ctx, size, Pos2::ZERO, &mut ui);
+        assert_eq!(set.get(), None);
+        let at = pos2(140.0, 50.0);
+        let press =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let events = vec![egui::Event::PointerMoved(at), press(true), press(false)];
+        let _ =
+            ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), events, ..Default::default() }, &mut ui);
+        assert!(set.get().is_some_and(|v| (40.0..60.0).contains(&v)), "{:?}", set.get());
     }
 
     #[test]

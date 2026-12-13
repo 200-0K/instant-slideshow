@@ -300,10 +300,10 @@ common change has one place to start:
   stepping back once, after the double-click time, or at once when
   another move comes first; and the second press of a double-click on
   Continue doing nothing in the slideshow it opened (`app/mod.rs`);
-- the controls taking the pointer only where they are drawn, and messages
-  and toasts wrapped to the window, clear of each other (`app/chrome.rs`),
-  and the start screen's help line staying in view however long the
-  Recent list (`app/picker.rs`);
+- the controls taking the pointer only where they are drawn, a tap
+  setting the volume, and messages and toasts wrapped to the window, clear
+  of each other (`app/chrome.rs`), and the start screen's help line staying
+  in view however long the Recent list (`app/picker.rs`);
 - the store's edits, backup copy and legacy import, checkpoint merges and
   settings changes, and session summaries;
 - opening, reordering and the start screen's defaults, and on Windows
