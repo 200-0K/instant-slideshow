@@ -4,7 +4,8 @@ SRT (libsrt), in libmpv-2.dll
 
 Source:  https://github.com/Haivision/srt.git
 Commit:  90afa5a8ea760c914b4d1552ee63c3596c69b8eb, 9 December 2026
-Licence: MPL-2.0
+Licence: MPL-2.0; the files from UDT BSD-3-Clause and md5.cpp zlib-style,
+          as below
 
 -- srtcore/srt.h, its copyright lines ------------------------------------
 
@@ -13,3 +14,97 @@ Copyright (c) 2018 Haivision Systems Inc.
 -- LICENSE ---------------------------------------------------------------
 
 [The Mozilla Public License, version 2.0: its full text is under that heading after the last library.]
+
+-- srtcore: the files that come from UDT, their notice -------------------
+
+Thirty of SRT's files come from UDT. Each carries one of these copyright
+lines, and then the notice below them.
+
+Copyright (c) 2001 - 2009, The Board of Trustees of the University of Illinois.
+  buffer_rcv.cpp, buffer_snd.h, buffer_tools.h, cache.cpp, common.h
+Copyright (c) 2001 - 2010, The Board of Trustees of the University of Illinois.
+  api.h, epoll.h
+Copyright (c) 2001 - 2011, The Board of Trustees of the University of Illinois.
+  api.cpp, buffer_snd.cpp, buffer_tools.cpp, cache.h, channel.cpp,
+  channel.h, core.cpp, core.h, epoll.cpp, handshake.cpp, handshake.h,
+  list.cpp, list.h, packet.cpp, packet.h, queue.cpp, queue.h,
+  socketconfig.cpp, socketconfig.h, udt.h, window.cpp, window.h
+Copyright (c) 2001 - 2016, The Board of Trustees of the University of Illinois.
+  common.cpp
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+* Redistributions of source code must retain the above
+  copyright notice, this list of conditions and the
+  following disclaimer.
+
+* Redistributions in binary form must reproduce the
+  above copyright notice, this list of conditions
+  and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the University of Illinois
+  nor the names of its contributors may be used to
+  endorse or promote products derived from this
+  software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+-- srtcore/md5.cpp, its notice -------------------------------------------
+
+Copyright (C) 1999, 2000, 2002 Aladdin Enterprises.  All rights reserved.
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+
+L. Peter Deutsch
+ghost@aladdin.com
+
+-- srtcore/md5.h, its notice ---------------------------------------------
+
+Copyright (C) 1999, 2002 Aladdin Enterprises.  All rights reserved.
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+
+L. Peter Deutsch
+ghost@aladdin.com

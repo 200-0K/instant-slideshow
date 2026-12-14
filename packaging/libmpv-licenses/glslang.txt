@@ -203,3 +203,20 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ** FROM,OUT OF OR IN CONNECTION WITH THE MATERIALS OR THE USE OR OTHER DEALINGS
 ** IN THE MATERIALS.
 */
+
+-- its other files, their copyright lines --------------------------------
+
+Files under the licences above that name other holders carry these
+lines (one for each holder):
+
+Copyright(C) 2021 Advanced Micro Devices, Inc.
+Modifications Copyright (C) 2020 Advanced Micro Devices, Inc. All rights reserved.
+Copyright (c) 2022, 2025 ARM Limited
+Copyright (C) 2017, 2022-2025 Arm Limited.
+Copyright 2026 Google LLC
+Copyright (C) 2025 Jan Kelemen
+Copyright (C) 2014-2016 LunarG, Inc.
+Copyright (C) 2023 Mobica Limited.
+Copyright (c) 2002-2010 The ANGLE Project Authors.
+Copyright (c) 2020, Travis Fort
+Copyright (c) 2019, Viktor Latypov

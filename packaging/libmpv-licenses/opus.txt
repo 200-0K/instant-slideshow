@@ -82,3 +82,21 @@ https://datatracker.ietf.org/ipr/1526/
 Its neural network weights (dnn/*_data.c) come from Xiph's
 https://media.xiph.org/opus/models/opus_data-8a07d57c4fce6fb30f23b3e0d264004e04f1d7b421f5392ef61543d021a439af.tar.gz,
 which has no licence file of its own: it is part of Opus.
+
+-- its other files, their copyright lines --------------------------------
+
+Files under the licence above that name other holders carry these
+lines (one for each holder):
+
+Copyright (c) 2008, Xiph.Org Foundation, CSIRO
+Copyright (c) 2008-2011 Octasic Inc.
+Copyright (c) 2010-2011 Xiph.Org Foundation, Skype Limited
+Copyright (c) 2012 Daala project contributors. All rights reserved.
+Copyright (c) 2013 Jean-Marc Valin and John Ridges
+Copyright (c) 2013 Parrot
+Copyright (c) 2014, Cisco Systems, INC MingXiang WeiZhou MinPeng YanWang
+Copyright (c) 2014-2020, Cisco Systems, INC
+Copyright (c) 2017 Google Inc.
+Copyright (c) 2024 Arm Limited
+Copyright (c) 2026 Apple Inc.
+Copyright (c) 2026 Lynne

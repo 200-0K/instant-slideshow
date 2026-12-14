@@ -258,15 +258,20 @@ GPL-3.0-or-later. See [LICENSE](LICENSE).
 Both packages hold `THIRD-PARTY-NOTICES.txt`: the licences of the Rust
 crates and fonts built into the program, which
 [cargo-about](https://github.com/EmbarkStudios/cargo-about) gathers as
-`packaging/about.toml` and `packaging/about.hbs` say. In the Windows zip,
+`packaging/about.toml` and `packaging/about.hbs` say, then those that
+cargo-about does not see (`packaging/program-notices.txt`): the Rust
+standard library's, and the notices in rav1d's files, such as its
+`x86inc.asm`'s. In the Windows zip,
 those of the two libraries next to the exe come first
-(`packaging/windows-notices.txt`): `libmpv-2.dll`, under GPL-3.0-or-later,
-with where its corresponding source is, and `vulkan-1.dll`, the Khronos
+(`packaging/windows-notices.txt`): `libmpv-2.dll`, with where its
+corresponding source is and the licences of its parts, which do not all
+fit together (FFmpeg's GPL-3.0-or-later, OpenSSL's Apache-2.0 and a
+GPL-2.0-only file of ZVBI's among them), and `vulkan-1.dll`, the Khronos
 Vulkan loader, under Apache-2.0. Then come, from
 `packaging/libmpv-licenses/`, a section for each library built into
 `libmpv-2.dll`, with its source, commit, licence and copyright notices,
-and the long licence texts (GPL-2.0, LGPL, Apache-2.0, MPL-2.0) that the
-sections refer to.
+those of its files with other holders or terms, and the long licence
+texts (GPL-2.0, LGPL, Apache-2.0, MPL-2.0) that the sections refer to.
 
 Both libraries are pinned in `.github/workflows/ci.yml`, and the Windows
 build fails if `packaging/windows-notices.txt` does not name the pin, or
@@ -289,11 +294,21 @@ build fails if `packaging/windows-notices.txt` does not name the pin, or
   library, take the newest commit before the release's date (and check it
   against the library's version in `strings libmpv-2.dll`, where it has
   one), run `git diff OLD NEW -- FILES` on the files its section quotes,
-  and carry over what changed and the new commit. subrandr's crates come
-  from its `Cargo.lock`, and the Rust standard library's commit is in the
-  DLL's `/rustc/…` paths.
+  and carry over what changed and the new commit. Then look through the
+  headers of the files the new build compiles that the section does not
+  quote yet (`licensecheck -r --copyright`), for notices of other holders
+  or under other licences. subrandr's crates come from its `Cargo.lock`,
+  and the Rust standard library's commit is in the DLL's `/rustc/…` paths.
 - **Vulkan loader:** set `VULKAN_LOADER_TAG` and `VULKAN_LOADER_COMMIT`
   (the tag's commit), and change both in the notices.
+- **rav1d:** its notices in `packaging/program-notices.txt` are for the
+  commit that `Cargo.toml` pins, and the notices job fails if they name
+  another. Redo them from the new commit's `src/ext/x86/x86inc.asm`,
+  `src/rust_api.rs` and the `src/x86/*.asm` its `build.rs` assembles.
+- **Rust:** CI builds with the stable Rust of the day, whose standard
+  library texts change little. Those in `packaging/program-notices.txt`
+  are from the release they name: compare its files and its
+  `library/Cargo.lock` with a newer release's now and then.
 - **Crates:** a crate under a licence that `packaging/about.toml` does not
   accept stops the build until it is looked at, and so does one whose
   licence file there no longer has the checksum given.

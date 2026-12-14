@@ -163,3 +163,11 @@ ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+-- its other files, their copyright lines --------------------------------
+
+Files under the licence above that name other holders carry these
+lines (one for each holder):
+
+Copyright © 2018, Niklas Haas
+Copyright © 2018-2022, Two Orioles, LLC

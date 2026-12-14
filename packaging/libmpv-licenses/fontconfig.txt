@@ -208,3 +208,12 @@ fontconfig/src/ftglue.[ch]
  *
  * PS: This "glue" code is explicitely put in the public domain
  */
+
+-- its other files, their copyright lines --------------------------------
+
+Files under the licence above that name other holders carry these
+lines (one for each holder):
+
+Copyright (C) 2025 fontconfig Authors
+Copyright 2025 Google LLC.
+Copyright © 2000 Tuomas J. Lukka

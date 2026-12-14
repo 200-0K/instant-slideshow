@@ -7,6 +7,11 @@ Commit:  34bb6f660c5c1bacd4a66cc7b22311e4ca3c1ab5, 22 October 2026
 Licence: LGPL-2.0-or-later; some files GPL-2.0-only, GPL-2.0-or-later,
          LGPL-2.1-or-later, MIT or BSD
 
+Of the GPL-2.0-only files below, src/packet-830.* and src/pdc.*,
+libmpv-2.dll holds the code of src/packet-830.c, whose Teletext packet
+8/30 decoders are linked in but never run, and none of src/pdc.c. The
+libmpv-2.dll section at the top says what this means for its licence.
+
 -- COPYING.md ------------------------------------------------------------
 
 **zvbi/libzvbi, https://github.com/zapping-vbi/zvbi**

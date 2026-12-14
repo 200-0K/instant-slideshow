@@ -209,3 +209,23 @@ software".
 We specifically permit and encourage the use of this software as the basis of
 commercial products, provided that all warranty or liability claims are
 assumed by the product vendor.
+
+-- its other files, their copyright lines --------------------------------
+
+Files under the licence above that name other holders carry these
+lines (one for each holder):
+
+Copyright (C) 1995-2026 Jean-loup Gailly and Mark Adler
+Copyright (C) 1999-2006, MIYASAKA Masaru.
+Copyright (C) 2011, Nokia Corporation and/or its subsidiary(-ies).
+Copyright (C) 2014, Linaro Limited.
+Copyright (C) 2015-2016, 2018, 2022, Matthieu Darbois.
+Copyright (C) 2016-2018, Loongson Technology Corporation Limited, BeiJing.
+Copyright (C) 2018, Matthias Räncker.
+Copyright (C) 2019, Google LLC.
+Copyright (C) 2020, Arm Limited.
+Copyright (C) 2021 Alex Richardson
+Copyright (C) 2022, Institute of Software, Chinese Academy of Sciences.
+Copyright (C) 2023, Aliaksiej Kandracienka.
+Copyright (C) 2025, Samsung Electronics Co., Ltd.
+Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
