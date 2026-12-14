@@ -424,9 +424,9 @@ common change has one place to start:
   only when both clicks are on it (`app/picker.rs`);
 - the store's edits, backup copy and legacy import, checkpoint merges and
   settings changes, and session summaries;
-- opening, reordering and the start screen's defaults, the start file and
-  folder checked within a time limit, and on Windows following a shortcut
-  (`app/source.rs`);
+- opening (everything, from the file opened), reordering and the start
+  screen's defaults, the start file and folder checked within a time
+  limit, and on Windows following a shortcut (`app/source.rs`);
 - several paths on the command line, of which the first known to hold
   something to play opens, paths another launch handed over, only
   launches with nothing but paths handing them over, and `--last` and

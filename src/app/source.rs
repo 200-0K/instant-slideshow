@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::collection::listfile::{self, ListRead};
 use crate::collection::scan::{self, Inbox, Scan, ScanOptions};
 use crate::collection::{Collection, Sort, modified_ns};
-use crate::media::format::Format;
+use crate::media::format::{ALL_CATEGORIES, Format};
 use crate::media::loader::Wake;
 use crate::store::{Session, Settings, SourceKind, State};
 
@@ -255,13 +255,20 @@ pub fn session_for(target: &Target, state: &State, sort: Sort) -> Session {
 /// The session a folder or file opened by the user plays (picked, dropped
 /// or named on the command line): the one remembered for that source in
 /// `sort`, or by default the start screen's order, with the start
-/// screen's slide time and choice of subfolders.  A recent slideshow
-/// continued from the start screen keeps its own.
+/// screen's slide time and choice of subfolders, showing everything (the
+/// start screen has no filter, and the file opened must be in what plays).
+/// A recent slideshow continued from the start screen keeps its own.
 pub fn open_session(target: &Target, state: &State, sort: Option<Sort>) -> Session {
     let st = &state.settings;
     let mut s = session_for(target, state, sort.unwrap_or(st.sort));
     s.duration = st.duration;
     s.set_recursive(st.recursive);
+    if s.mask() != ALL_CATEGORIES {
+        s.filter = ALL_CATEGORIES;
+        // Its place's number and its count were of what the filter showed.
+        s.last_index = None;
+        s.total = None;
+    }
     s
 }
 
@@ -368,6 +375,27 @@ mod tests {
         let s = open_session(&target, &state, None);
         assert_eq!((s.sort, s.recursive), (Sort::Name, false));
         assert_eq!(open_session(&target, &state, Some(Sort::Date)).sort, Sort::Date);
+    }
+
+    #[test]
+    fn opening_plays_everything_starting_at_the_file_opened() {
+        let mut state = State::default();
+        let mut videos = folder(Sort::Random, 5.0, true);
+        videos.filter = 2;
+        videos.last_path = Some("/pics/clip.mp4".into());
+        videos.last_index = Some(0);
+        videos.total = Some(1);
+        state.recents.push(videos.clone());
+        // A photo of the folder, opened: it is in what plays.
+        let photo = Target { source: "/pics".into(), kind: SourceKind::Folder, start_file: Some("/pics/x.jpg".into()) };
+        let s = open_session(&photo, &state, None);
+        assert_eq!((s.seed, s.filter, s.mask()), (videos.seed, ALL_CATEGORIES, ALL_CATEGORIES));
+        assert_eq!((s.last_path.as_deref(), s.last_index, s.total), (Some(Path::new("/pics/x.jpg")), None, None));
+        // The folder itself: at the remembered file, whose number was among
+        // the videos only.
+        let whole = Target { source: "/pics".into(), kind: SourceKind::Folder, start_file: None };
+        let s = open_session(&whole, &state, None);
+        assert_eq!((s.filter, s.last_path, s.last_index, s.total), (ALL_CATEGORIES, videos.last_path, None, None));
     }
 
     #[test]

@@ -68,9 +68,10 @@ instant-slideshow --last                # continue the most recent slideshow
 instant-slideshow --last -s name        # the same, by name, from the same picture
 ```
 
-A folder or file you open plays in the order, slide time and choice of
-subfolders set on the start screen, unless options say otherwise; a recent
-slideshow continued from the start screen keeps its own.
+A folder or file you open shows everything in it, in the order, slide time
+and choice of subfolders set on the start screen, unless options say
+otherwise. A recent slideshow continued from the start screen, or with
+`--last`, keeps its own, and its choice of what to show (videos only, say).
 
 | Option | Meaning |
 | --- | --- |
