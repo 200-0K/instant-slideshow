@@ -779,9 +779,13 @@ impl Collection {
         let pos = match ix.position(id, |a, b| st.cmp(a, b)) {
             Some(p) => p + usize::from(forward),
             None if st.sort == Sort::Native && st.items[id as usize].seq == UNSEEN => {
-                let k = hint.unwrap_or(0);
-                let at = ix.select(k, mask).unwrap_or(ix.len());
-                if forward { at } else { at.min(ix.len()) }
+                match ix.select(hint.unwrap_or(0), mask) {
+                    Some(at) => at,
+                    // The scan has not reached its place yet: nothing found
+                    // so far is next to it, either way.
+                    None if !self.done => return None,
+                    None => ix.len(),
+                }
             }
             None => ix.partition(|x| st.cmp(x, id) == Ordering::Less),
         };
@@ -1294,6 +1298,22 @@ mod tests {
         // Nothing left in the filter: it stays.
         c.set_category(a, Category::Image);
         assert_eq!((nav.onward(&c), nav.current), (None, Some(a)));
+    }
+
+    #[test]
+    fn a_resumed_slide_the_scan_has_not_reached_has_no_neighbours_yet() {
+        let mut c = Collection::for_list(Sort::Native, 0);
+        let resumed = c.preregister(Path::new("/p/z900.jpg"), 0).unwrap();
+        let mut nav = Navigator::new(0xff);
+        nav.jump(resumed);
+        nav.hint = Some(900);
+        let names: Vec<String> = (0..100).map(|k| format!("/p/a{k:03}.jpg")).collect();
+        c.apply(lines(&names.iter().map(String::as_str).collect::<Vec<_>>()));
+        // Neither way: the last found so far is 800 slides before it.
+        assert_eq!((nav.prev(&c), nav.next(&c), nav.current), (None, None, Some(resumed)));
+        c.apply(Msg::Done);
+        // The scan ended without it: from where it would be, the last.
+        assert_eq!(nav.prev(&c), c.at_rank(99, 0xff));
     }
 
     #[test]

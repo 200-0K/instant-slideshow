@@ -163,6 +163,8 @@ pub struct Viewer {
     pub nav_at: Instant,
     /// The slide whose picture is on screen, kept briefly while the next loads.
     pub last_drawn: Option<u32>,
+    /// Since when nothing at all has been drawn (see `blank_until`).
+    pub blank_since: Option<Instant>,
     pub paused: bool,
     paused_elapsed: Duration,
     /// When a click on the picture steps back, once no second click has
@@ -233,6 +235,7 @@ impl Viewer {
             shown_at: None,
             nav_at: now,
             last_drawn: None,
+            blank_since: None,
             paused: false,
             paused_elapsed: Duration::ZERO,
             back_at: None,
@@ -509,8 +512,12 @@ impl Viewer {
         {
             at(t);
         }
-        if self.nav.current.is_some_and(|id| !self.has_picture(id)) && now < self.nav_at + self.hold() {
-            at(self.nav_at + self.hold());
+        if self.nav.current.is_some_and(|id| !self.has_picture(id)) {
+            for t in [self.nav_at + self.hold(), self.blank_until()] {
+                if now < t {
+                    at(t);
+                }
+            }
         }
         if let Some(t) = self.current_video().and_then(Video::deadline) {
             at(t);
@@ -611,6 +618,13 @@ impl Viewer {
     /// picture yet.
     pub fn hold(&self) -> Duration {
         if self.nav.current.is_some_and(|id| self.src.coll.format(id).is_video()) { HOLD_FOR_VIDEO } else { HOLD_PREVIOUS }
+    }
+
+    /// Until when the screen may stay blank while the current slide has no
+    /// picture: counted from the first blank frame, not the latest step, so
+    /// a held arrow key cannot keep it blank without a word.
+    pub fn blank_until(&self) -> Instant {
+        self.blank_since.map_or(self.nav_at, |b| b.min(self.nav_at)) + self.hold()
     }
 
     /// The current slide's video, if it is one and it is playing.
@@ -834,10 +848,14 @@ impl Viewer {
         }
         self.loader.request(jobs);
 
-        // The slide held on screen while this one opens keeps its frames
-        // until this one has a picture (from wherever it was, see `adopt`).
-        let held = self.last_drawn.filter(|_| !self.has_picture(cur));
-        let stale: Vec<u32> = self.players.keys().copied().filter(|&id| !keep.contains(&id) && Some(id) != held).collect();
+        // The slide held on screen while this one opens keeps its picture
+        // or frames until this one has a picture (from wherever it was, see
+        // `adopt`): stepping fast must not evict it and leave the screen
+        // black.
+        if let Some(held) = self.last_drawn.filter(|&l| !self.has_picture(cur) && !keep.contains(&l)) {
+            keep.push(held);
+        }
+        let stale: Vec<u32> = self.players.keys().copied().filter(|&id| !keep.contains(&id)).collect();
         for id in stale {
             if let Some(p) = self.players.remove(&id) {
                 p.bury(&mut self.graveyard);
@@ -885,8 +903,12 @@ impl Viewer {
                 self.failed_files.remove(&id);
                 // A decode settles whether a GIF, WebP or PNG animates.
                 self.dirty |= self.src.coll.set_category(id, Category::Image);
-                // A smaller one than is cached came too late to be of use.
-                if self.cache.peek(id).is_some_and(|e| covers(e.img.size(), (s.pixels.width, s.pixels.height))) {
+                // A smaller one than is cached came too late to be of use, as
+                // did one of a slide passed meanwhile: kept, it would push
+                // out the pictures around the current slide.
+                if (!current && !self.keep.contains(&id))
+                    || self.cache.peek(id).is_some_and(|e| covers(e.img.size(), (s.pixels.width, s.pixels.height)))
+                {
                     return;
                 }
                 let mut img = Img::Cpu(s.pixels);

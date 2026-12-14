@@ -39,10 +39,16 @@ impl Viewer {
         let rect = ui.max_rect();
         let ctx = ui.ctx().clone();
         self.dirty = false;
-        if !self.draw_media(ui, rect, now) {
+        if self.draw_media(ui, rect, now) {
+            self.blank_since = None;
+        } else {
             // Only a picture that is on screen may be held for the next.
             self.last_drawn = None;
-            self.draw_message(ui, rect, now);
+            if self.draw_message(ui, rect, now) {
+                self.blank_since = None;
+            } else {
+                self.blank_since.get_or_insert(now);
+            }
         }
         let alpha = self.chrome_alpha(now);
         if alpha > 0.0 {
@@ -157,7 +163,9 @@ impl Viewer {
     }
 
     /// Text in place of a picture: loading, failed, empty, no video support.
-    fn draw_message(&self, ui: &egui::Ui, rect: Rect, now: Instant) {
+    /// Returns false when it drew nothing: the screen is left blank for a
+    /// moment rather than flash "Loading…" before a quick decode.
+    fn draw_message(&self, ui: &egui::Ui, rect: Rect, now: Instant) -> bool {
         let coll = &self.src.coll;
         let (title, detail) = match self.nav.current {
             Some(id) => {
@@ -168,10 +176,10 @@ impl Viewer {
                     (format!("Cannot play {name}"), e.to_owned())
                 } else if self.current_video().is_some_and(|v| v.no_video) {
                     (name, "Sound only".to_owned())
-                } else if now >= self.nav_at + self.hold() {
+                } else if now >= self.blank_until() {
                     (name, "Loading…".to_owned())
                 } else {
-                    return;
+                    return false;
                 }
             }
             None if coll.done && coll.count(self.nav.mask) == 0 && !coll.is_empty() => {
@@ -187,6 +195,7 @@ impl Viewer {
         for (at, galley) in message_layout(p, rect, title, detail) {
             p.galley(at, galley, Color32::PLACEHOLDER);
         }
+        true
     }
 
     fn top_bar(&mut self, ctx: &egui::Context, rect: Rect, alpha: f32, out: &mut Vec<Cmd>, win: WinState) {

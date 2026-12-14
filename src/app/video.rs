@@ -167,6 +167,12 @@ impl Video {
             ("osd-level", "0"),
             ("load-scripts", "no"),
             ("ytdl", "no"),
+            // No looking for subtitle, sound or cover files beside the video:
+            // that lists its whole folder first, which on a network share
+            // or a big phone dump leaves a black box for seconds.
+            ("sub-auto", "no"),
+            ("audio-file-auto", "no"),
+            ("cover-art-auto", "no"),
             ("audio-display", "no"),
             // With no sound device, a file without a picture plays silently
             // for its length rather than failing.

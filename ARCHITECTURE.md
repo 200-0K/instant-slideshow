@@ -117,7 +117,12 @@ a damaged or hostile file costs one slide, not the app.
 
 **Bounded memory.**
 - Decoded stills go into a least-recently-used cache with a byte budget
-  (`cache_mb`); the current slide and its neighbours are never evicted.
+  (`cache_mb`); the current slide and its neighbours are never evicted,
+  nor is the picture held on screen while the current slide decodes, so
+  stepping fast through big photos never leaves the screen black. A still
+  that comes back after its slide was passed is not kept. If nothing can
+  be held, the file's name and "Loading…" show after a moment, counted from
+  the first blank frame rather than the latest step.
 - A JPEG XL photo above about 38 MP (25 MP with 16-bit alpha) needs more
   than the decode budget while it decodes, up to four times as much, so
   such photos decode one at a time, in the window and the web view
@@ -165,7 +170,9 @@ renders each frame into a framebuffer object (FBO) of ours, which is then
 drawn like any picture, so zoom, rotation and fit are shared. Hardware
 decoding is `auto-safe`. On software OpenGL (llvmpipe and the like) the
 `gpu-dumb-mode` option is set, because mpv's full pipeline renders black
-frames there at random.
+frames there at random. mpv does not look for subtitle, sound or cover
+files beside a video: that lists the whole folder before the first frame,
+seconds on a network share.
 
 - Frames are drawn on the window's thread, so every other call to mpv is
   asynchronous: a synchronous one can wait on mpv while mpv waits for its
