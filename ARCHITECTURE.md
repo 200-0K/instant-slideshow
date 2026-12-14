@@ -333,13 +333,25 @@ so positions mean the same file in both.
   decoded and re-encoded as JPEG, or as PNG when they have alpha, two at a
   time, as one decode may take up to a gigabyte. A big JPEG XL waits for
   its turn without being one of the two, so smaller pictures convert
-  meanwhile. Of those waiting, the newest a client (an address) asked for
-  goes first, and clients take turns. One with two newer of its client
-  waiting behind it is answered 503 without being decoded: the page wants
-  only the slide on screen and one neighbour still to load, so it has moved
-  on, and browsers give no sign that they dropped a picture. The page
-  preloads the next slide before the one before it, and loads a picture
-  again once when it failed but the server sends it when asked why.
+  meanwhile. A client is a page: its address and a random id it makes
+  when it loads, which it adds to the addresses of the pictures the server
+  converts (only those, as it keeps the browser's cache from sharing them
+  with other pages), so two tabs or browsers on one device are two
+  clients. Of those waiting, the newest a client asked for goes first, and
+  clients take turns; but one passed over twice goes next, so a page that
+  keeps asking for more cannot hold back the one it shows. One with two
+  newer of its client waiting behind it is answered 503 without being
+  decoded: the page wants only the slide on screen and one neighbour still
+  to load, so it has moved on, and browsers give no sign that they dropped
+  a picture. A page never shows that 503: while it still wants the slide
+  (it came back to it), it asks again a second later, as the newest. The
+  four latest conversions (up to 64 MB) are kept, so a page asking again,
+  another page, or the one-byte probe of a page asking why a picture did
+  not load is answered without converting it again; a failure is kept only
+  for that probe. Converted pictures are served with byte ranges too. The
+  page preloads the next slide before the one before it, and loads a
+  picture again once when it failed but the server sends it when asked
+  why.
 
 The page is `assets/web_ui.html`, one self-contained file compiled into the
 binary with `include_str!`; the font comes from `fonts/` the same way, and
@@ -446,8 +458,9 @@ common change has one place to start:
   that change nothing writing nothing, a folder that is not there keeping
   its files, failed undos kept for another try, which rescans are swapped
   in, and a big conversion waiting for its turn without a place, the newest
-  picture of a page going first, and one it moved on from giving up the
-  turn.
+  picture of a page going first, two pages on one address told apart, one
+  passed over twice going next, one it moved on from giving up the turn, and
+  conversions kept for a page asking again.
 
 The window and the web page are checked by driving the real program. See
 BENCHMARKS.md for the scripted runs, which double as end-to-end tests.

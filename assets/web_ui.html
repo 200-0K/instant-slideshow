@@ -704,6 +704,13 @@
 
   const wrap = (i) => ((i % state.total) + state.total) % state.total;
 
+  // This page's own id, which the PC tells it apart by from other tabs and
+  // devices on the same address: the pictures a page has moved on from are
+  // not converted, and the PC learns that from the page's newer ones.  Sent
+  // only for pictures the PC converts, as it makes their addresses this
+  // page's own, which the browser's cache cannot share with another page.
+  const pageId = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER);
+
   // A slide's picture or video, by the playlist build and file id its item
   // names rather than by position: deletes and undos elsewhere renumber
   // positions, and a video playing here must keep its address for the byte
@@ -712,7 +719,8 @@
   function mediaPath(item) {
     return '/api/image?id=' + encodeURIComponent(state.id) +
            '&sort=' + encodeURIComponent(state.sort) +
-           '&g=' + encodeURIComponent(item.g) + '&f=' + item.f;
+           '&g=' + encodeURIComponent(item.g) + '&f=' + item.f +
+           (item.converted ? '&p=' + pageId : '');
   }
   const imageUrl = (item) => withK(mediaPath(item));
 
@@ -964,6 +972,13 @@
     const failed = (e) => {
       // 409 and 410 are answered in getJSON: a reload, or back to the list.
       if (seq !== loadSeq || e.status === 409 || e.status === 410) return;
+      // 503: a big picture the PC gave up converting, as this page asked
+      // for two newer ones before its turn came (it came back to this
+      // slide meanwhile).  Asked for again, it is the newest.
+      if (e.status === 503) {
+        retryTimer = setTimeout(() => { if (seq === loadSeq) loadMedia(i, again); }, 1000);
+        return;
+      }
       if (!e.offline) {
         settle(false, false, e.message);
         return;
@@ -976,8 +991,7 @@
     // The server's reason for a picture or video that did not load, or the
     // browser's lack of support for one it sent.  One the server sends
     // when asked again failed in passing (a dropped connection, or a big
-    // picture the PC gave up converting for newer ones a page asked for):
-    // it loads again, once.
+    // picture the PC gave up converting, see failed): it loads again, once.
     const explain = (item, video) => mediaFailure(item).then((why) => {
       if (seq !== loadSeq) return;
       if (why === null && !again) loadMedia(i, true);
@@ -1001,14 +1015,15 @@
 
   // Why an item's media did not load, or null when the server sends it.
   // One byte is enough to learn whether the server sent the file (its error
-  // answers are JSON); rejects when the PC cannot be reached.  No time
-  // limit: a picture that failed to convert is converted again, which can
-  // be slow.
+  // answers are JSON); rejects when the PC cannot be reached, or with what
+  // loadMedia's failed handles.  The PC keeps its latest conversions, so
+  // this costs none, but a picture it gave up converting is converted now,
+  // which can be slow: no time limit.
   async function mediaFailure(item) {
     try {
       await getJSON(mediaPath(item), { headers: { Range: 'bytes=0-0' }, timeout: 0 });
     } catch (e) {
-      if (e.offline || e.status === 409 || e.status === 410) throw e;
+      if (e.offline || e.status === 409 || e.status === 410 || e.status === 503) throw e;
       return e.message;
     }
     return null;
