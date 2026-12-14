@@ -55,6 +55,8 @@ const MAX_PLAYLISTS: usize = 8;
 const UNDO_DEPTH: usize = 20;
 /// A folder playlist is rescanned when opened again after this long.
 const FOLDER_REFRESH: Duration = Duration::from_secs(300);
+/// How many of the files a playlist took out as gone it looks for again.
+const FORGOTTEN: usize = 32;
 /// How many slides after the one on screen a position save makes sure are
 /// still there: more than a page shows before its next save, which goes out
 /// at least every few seconds while the slides move on (every five slides at
@@ -490,9 +492,12 @@ struct Playlist {
     /// A rescan is under way (see `with_playlist`).
     rebuilding: bool,
     /// A file came back from the trash that this build never listed, or
-    /// one it listed was found gone: scan again at the next open or
-    /// position save, whatever the clock says.
+    /// one it listed was found gone or came back: scan again at the next
+    /// open or position save, whatever the clock says.
     rescan: bool,
+    /// The files taken out as gone, the latest `FORGOTTEN` (see
+    /// `look_for_returns`).
+    forgotten: Vec<PathBuf>,
 }
 
 /// Which playlists a request scans again (see `with_playlist`).
@@ -633,8 +638,20 @@ impl Playlist {
         if out {
             self.changes += 1;
             self.rescan = true;
+            self.gone(self.coll.path(id));
         }
         out
+    }
+
+    /// Remember a file taken out because it was gone, to bring it back
+    /// once it is there again.
+    fn gone(&mut self, path: PathBuf) {
+        if !self.forgotten.contains(&path) {
+            if self.forgotten.len() == FORGOTTEN {
+                self.forgotten.remove(0);
+            }
+            self.forgotten.push(path);
+        }
     }
 
     /// Where the session resumes: its saved file if still there, else its
@@ -714,6 +731,7 @@ fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
         holds: HashMap::new(),
         rebuilding: false,
         rescan: false,
+        forgotten: Vec::new(),
     })
 }
 
@@ -776,8 +794,9 @@ fn with_playlist<T>(
 ///   stays, so clients keep their version and their videos play on.
 /// - Another build took its place (a request panicked): that one is as new.
 ///
-/// A failed scan (the source is gone) drops the playlist, so the next
-/// request builds it again and reports why.
+/// The new playlist looks for the files the old one took out as gone.  A
+/// failed scan (the source is gone) drops the playlist, so the next request
+/// builds it again and reports why.
 fn adopt(slot: &mut Option<Playlist>, fresh: Result<(Playlist, u64), ApiError>, since: (u64, u32, u32)) {
     let Some(old) = slot.as_mut() else {
         *slot = fresh.ok().map(|(p, _)| p);
@@ -798,7 +817,11 @@ fn adopt(slot: &mut Option<Playlist>, fresh: Result<(Playlist, u64), ApiError>, 
             old.stamp = new.stamp;
             old.rescan = false;
         }
-        fresh => *slot = fresh.ok().map(|(p, _)| p),
+        Ok((mut new, _)) => {
+            new.forgotten = std::mem::take(&mut old.forgotten);
+            *slot = Some(new);
+        }
+        Err(_) => *slot = None,
     }
 }
 
@@ -852,6 +875,7 @@ fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // A reload after the mapping changed names the slide on screen, so it
     // stays on that file rather than its position.
     let anchor = if args.0.contains_key("i") { on_screen(&s, args)? } else { s.clone() };
+    look_for_returns(shared, &s, &settings)?;
     let (total, index, version) = with_playlist(shared, &s, &settings, Refresh::Open, |p| Ok((p.total(), p.resume(&anchor), p.version())))?;
     Ok(json_reply(
         200,
@@ -911,6 +935,8 @@ fn item(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
             // Where `media` finds its picture or video.
             "g": format!("{:x}", sl.generation),
             "f": sl.id,
+            // Converted on the PC: the page then names itself (see `Client`).
+            "converted": native_type(&sl.path, sl.format).is_none(),
         }),
     ))
 }
@@ -964,12 +990,18 @@ fn media(shared: &Shared, req: &Request, args: &Args) -> Result<Reply, ApiError>
     }
     let r = match native_type(&path, format) {
         Some(ctype) => ranged(req, file, len, ctype)?,
-        None => match convert(&path, format, req.remote_addr().map(|a| a.ip())) {
-            Ok(Some((body, ctype))) => bytes_reply(200, body, ctype),
-            // Answered here, as nothing failed for `handle` to log.
-            Ok(None) => return Ok(json_reply(503, &json!({ "error": SUPERSEDED }))),
-            Err(e) => return Err(api(500, format!("could not convert {name}: {e}"))),
-        },
+        None => {
+            let client = (req.remote_addr().map(|a| a.ip()), args.number("p"));
+            match converted(&path, format, &etag, client, request_header(req, "Range").is_some()) {
+                Some(Ok((body, ctype))) => {
+                    let len = body.len() as u64;
+                    ranged(req, Cursor::new(body), len, ctype)?
+                }
+                Some(Err(e)) => return Err(api(500, format!("could not convert {name}: {e}"))),
+                // Answered here, as nothing failed for `handle` to log.
+                None => return Ok(json_reply(503, &json!({ "error": SUPERSEDED }))),
+            }
+        }
     };
     Ok(with_headers(r, cache))
 }
@@ -1011,10 +1043,53 @@ fn byte_range(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
     Some(r.map(|(a, b)| (a, b.min(a + MAX_RANGE - 1))).ok_or(()))
 }
 
+/// A conversion's outcome: the picture and its type, or why it failed.
+type Converted = Result<(Arc<[u8]>, &'static str), String>;
+
+/// How many of the latest conversions are kept, in how many bytes at most
+/// (but always the latest).
+const KEPT: usize = 4;
+const KEPT_BYTES: usize = 64 << 20;
+
+/// The latest conversions, newest last, by file and ETag.  A page asks
+/// for a picture again right after asking why it did not load, and other
+/// pages ask under addresses of their own (`p`), which the browser's cache
+/// cannot share: they get it from here rather than decoding it again.
+static KEPT_CONVERSIONS: Mutex<VecDeque<(PathBuf, String, Converted)>> = Mutex::new(VecDeque::new());
+
+/// The picture of `path` as it is now (`etag`), converted (see `convert`)
+/// or kept from a recent conversion; `None` when its page moved on first.
+/// A failure kept answers only a page asking why it failed (`probe`): one
+/// asked for again is tried again, as it may have failed in passing.
+fn converted(path: &Path, format: Format, etag: &str, client: Client, probe: bool) -> Option<Converted> {
+    let find = |failures: bool| {
+        let kept = lock(&KEPT_CONVERSIONS);
+        kept.iter().rev().find(|(p, e, c)| p == path && e == etag && (failures || c.is_ok())).map(|(_, _, c)| c.clone())
+    };
+    if let Some(c) = find(probe) {
+        return Some(c);
+    }
+    let c = match convert(path, format, client, || find(false).is_some()) {
+        Ok(Some((body, ctype))) => Ok((Arc::from(body), ctype)),
+        // Its page moved on, or another page's conversion of it came first.
+        Ok(None) => return find(false),
+        Err(e) => Err(e),
+    };
+    let mut kept = lock(&KEPT_CONVERSIONS);
+    kept.retain(|(p, e, _)| !(p == path && e == etag));
+    kept.push_back((path.to_owned(), etag.to_owned(), c.clone()));
+    let mut bytes: usize = kept.iter().map(|(_, _, c)| c.as_ref().map_or(0, |(b, _)| b.len())).sum();
+    while kept.len() > KEPT || (kept.len() > 1 && bytes > KEPT_BYTES) {
+        bytes -= kept.pop_front().and_then(|(_, _, c)| c.ok()).map_or(0, |(b, _)| b.len());
+    }
+    Some(c)
+}
+
 /// Decode a picture browsers cannot show and encode it as JPEG (or PNG when
 /// it has transparency).  `None` when it was too big to convert beside
-/// another and `client` has moved on meanwhile (see `big_turn`).
-fn convert(path: &Path, format: Format, client: Client) -> Result<Option<(Vec<u8>, &'static str)>, String> {
+/// another and, before its turn came, `client` moved on (see `big_turn`) or
+/// it was `done` for another.
+fn convert(path: &Path, format: Format, client: Client, done: impl Fn() -> bool) -> Result<Option<(Vec<u8>, &'static str)>, String> {
     let mut slot = Some(Turn::take());
     // A decode too big to run beside another waits for its turn without a
     // slot, so smaller pictures convert meanwhile, and then decodes in one.
@@ -1025,7 +1100,7 @@ fn convert(path: &Path, format: Format, client: Client) -> Result<Option<(Vec<u8
             return Go::Now(None);
         }
         drop(slot.take());
-        let Some(turn) = big_turn(client) else { return Go::NotNow };
+        let Some(turn) = big_turn(client).filter(|_| !done()) else { return Go::NotNow };
         slot.get_or_insert_with(Turn::take);
         Go::Now(Some(turn))
     };
@@ -1075,15 +1150,32 @@ impl Drop for Turn {
     }
 }
 
-/// Who asked for a conversion: a phone or browser, by its address.
-type Client = Option<IpAddr>;
+/// Who asked for a conversion: a page, by its device's address and the id
+/// it made itself when it loaded (`p`).  Two tabs on a phone, or phones
+/// behind one router, share an address; a client that sends no id counts
+/// as one with its address.
+type Client = (Option<IpAddr>, Option<u64>);
+
+/// A big conversion waiting for the turn.
+struct Waiting {
+    client: Client,
+    ticket: u64,
+    /// How often a newer one of its client had the turn first.
+    passed: u32,
+}
+
+/// How often a conversion may be passed over by newer ones of its client
+/// before it goes next: a client asking for several pictures at once (a
+/// page without an id, two tabs on one) would otherwise keep one waiting
+/// for as long as it asks for others.
+const PASSED: u32 = 2;
 
 /// The big conversions waiting for the turn (see `big_turn`).
 struct Line {
     /// Tickets given out, in the order the conversions came.
     next: u64,
-    /// The conversions waiting, oldest first, with their clients.
-    waiting: Vec<(Client, u64)>,
+    /// The conversions waiting, oldest first.
+    waiting: Vec<Waiting>,
     /// One of them waits for this process's turn, for whichever goes next.
     fetching: bool,
     /// The turn, fetched for the conversion that goes next.
@@ -1104,21 +1196,27 @@ impl Line {
     /// waiting behind it.  A page asks for the slide on screen and at most
     /// one neighbour still to load, so it has moved on from this one.
     fn superseded(&self, client: Client, ticket: u64) -> bool {
-        self.waiting.iter().filter(|&&(c, t)| c == client && t > ticket).count() >= 2
+        self.waiting.iter().filter(|w| w.client == client && w.ticket > ticket).count() >= 2
     }
 
-    /// The conversion to go next: the newest of the client that had the
-    /// turn longest ago, or never.
+    /// The conversion to go next: of the client that had the turn longest
+    /// ago, or never, the oldest passed over `PASSED` times, or else the
+    /// newest.
     fn next_up(&self) -> Option<u64> {
         let since = |client: &Client| self.served.iter().position(|c| c == client);
-        let (client, _) = self.waiting.iter().min_by_key(|(c, t)| (since(c), *t))?;
-        self.waiting.iter().filter(|(c, _)| c == client).map(|&(_, t)| t).max()
+        let client = self.waiting.iter().min_by_key(|w| (since(&w.client), w.ticket))?.client;
+        let mut mine = self.waiting.iter().filter(|w| w.client == client);
+        mine.clone().find(|w| w.passed >= PASSED).or_else(|| mine.next_back()).map(|w| w.ticket)
     }
 
-    /// The conversion `ticket` leaves the line, with the turn if `went`.
+    /// The conversion `ticket` leaves the line, with the turn if `went`:
+    /// then it passed over the older ones of its client.
     fn leave(&mut self, client: Client, ticket: u64, went: bool) {
-        self.waiting.retain(|&(_, t)| t != ticket);
+        self.waiting.retain(|w| w.ticket != ticket);
         if went {
+            for w in self.waiting.iter_mut().filter(|w| w.client == client && w.ticket < ticket) {
+                w.passed += 1;
+            }
             self.served.retain(|&c| c != client);
             self.served.push_back(client);
             if self.served.len() > SERVED {
@@ -1133,16 +1231,17 @@ impl Line {
 /// sign that they stopped waiting for a picture, so without this quick taps
 /// through big photos would have each decoded, in the order asked, before
 /// the one on screen, and each would cost the window a turn.  The newest a
-/// client asked for goes first, and clients take turns.  One conversion
-/// waits for this process's turn for all, and gives it to the one next up
-/// when it comes, so one superseded meanwhile does not take it.
+/// client asked for goes first, unless an older one has been passed over
+/// too often, and clients take turns.  One conversion waits for this
+/// process's turn for all, and gives it to the one next up when it comes,
+/// so one superseded meanwhile does not take it.
 fn big_turn(client: Client) -> Option<BigTurn> {
     let (line, changed) = &LINE;
     let wait = |l| changed.wait(l).unwrap_or_else(PoisonError::into_inner);
     let mut l = lock(line);
     let ticket = l.next;
     l.next += 1;
-    l.waiting.push((client, ticket));
+    l.waiting.push(Waiting { client, ticket, passed: 0 });
     // Older ones of this client may be superseded now.
     changed.notify_all();
     loop {
@@ -1185,8 +1284,12 @@ fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // A file another program deleted or moved meanwhile leaves the
     // slideshow all the same, with nothing to undo, as in the window.
     let gone = trashed.is_err() && ops::gone(&sl.path);
-    let finished =
-        with_playlist(shared, &s, &settings, Refresh::No, |p| Ok((p.finish_delete(&sl, trashed.is_ok() || gone), p.total(), p.version())));
+    let finished = with_playlist(shared, &s, &settings, Refresh::No, |p| {
+        if gone {
+            p.gone(sl.path.clone());
+        }
+        Ok((p.finish_delete(&sl, trashed.is_ok() || gone), p.total(), p.version()))
+    });
     let undo = match &trashed {
         Ok(()) => {
             log::info!("moved to the trash: {}", sl.path.display());
@@ -1260,11 +1363,13 @@ fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
 /// where it is now, or the position if it is not listed.  The answer's
 /// version tells the page whether its numbering is behind.  A playing page
 /// saves every few seconds, so each save also looks for what changed: a
-/// list file written again, and files another program deleted or moved
-/// among those the page shows next (`Playlist::near`).
+/// list file written again, files another program deleted or moved among
+/// those the page shows next (`Playlist::near`), and files taken out as
+/// gone that are back.
 fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
     let anchor = on_screen(&s, args)?;
+    look_for_returns(shared, &s, &settings)?;
     let near = with_playlist(shared, &s, &settings, Refresh::Changed, |p| Ok(p.near(p.resume(&anchor))))?;
     forget_gone(shared, &s, &settings, near)?;
     let (path, i, total, version) = with_playlist(shared, &s, &settings, Refresh::No, |p| {
@@ -1314,6 +1419,23 @@ fn forget_gone(shared: &Shared, s: &Session, settings: &Settings, near: (u64, Ve
         return Ok(false);
     }
     with_playlist(shared, s, settings, Refresh::No, |p| Ok(gone.into_iter().filter(|&id| p.forget(generation, id)).count() > 0))
+}
+
+/// Look for the files the session's playlist took out as gone (see
+/// `Playlist::gone`), outside its lock, as a drive can be slow.  One that
+/// is there again (put back by the window's Ctrl+Z, from the trash, or
+/// moved back) has the playlist scanned again by the request's next step.
+fn look_for_returns(shared: &Shared, s: &Session, settings: &Settings) -> Result<(), ApiError> {
+    let forgotten = with_playlist(shared, s, settings, Refresh::No, |p| Ok(p.forgotten.clone()))?;
+    let back: Vec<PathBuf> = forgotten.into_iter().filter(|path| path.symlink_metadata().is_ok()).collect();
+    if !back.is_empty() {
+        with_playlist(shared, s, settings, Refresh::No, |p| {
+            p.forgotten.retain(|path| !back.contains(path));
+            p.rescan = true;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// Whether another program deleted or moved `path` out of the session's
@@ -1434,7 +1556,7 @@ mod tests {
         let big: Vec<_> = (0..CONVERSIONS)
             .map(|i| {
                 let path = crate::media::still::tests::big_header(dir.path(), &format!("{i}.jxl"));
-                std::thread::spawn(move || convert(&path, Format::Jxl, None).is_err())
+                std::thread::spawn(move || convert(&path, Format::Jxl, (None, None), || false).is_err())
             })
             .collect();
         std::thread::sleep(Duration::from_millis(300));
@@ -1442,7 +1564,7 @@ mod tests {
         let small = dir.path().join("small.tiff");
         image::RgbImage::new(8, 8).save(&small).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(convert(&small, Format::Tiff, None).map(|c| c.map(|(_, ctype)| ctype))));
+        std::thread::spawn(move || tx.send(convert(&small, Format::Tiff, (None, None), || false).map(|c| c.map(|(_, ctype)| ctype))));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok(Some("image/jpeg"))));
         drop(held);
         for b in big {
@@ -1450,23 +1572,108 @@ mod tests {
         }
     }
 
+    /// A line of big conversions `waiting`: (client, ticket).
+    fn line(waiting: &[(Client, u64)]) -> Line {
+        let waiting = waiting.iter().map(|&(client, ticket)| Waiting { client, ticket, passed: 0 }).collect();
+        Line { next: 0, waiting, fetching: false, given: None, served: VecDeque::new() }
+    }
+
     #[test]
     fn the_newest_picture_goes_first_and_clients_take_turns() {
-        let (a, b) = (Some(IpAddr::from([10, 0, 0, 1])), Some(IpAddr::from([10, 0, 0, 2])));
-        let mut line = Line { next: 0, waiting: vec![(a, 0), (b, 1), (a, 2)], fetching: false, given: None, served: VecDeque::new() };
+        let (a, b) = ((Some(IpAddr::from([10, 0, 0, 1])), None), (Some(IpAddr::from([10, 0, 0, 2])), None));
+        let mut line = line(&[(a, 0), (b, 1), (a, 2)]);
         // Neither had the turn: the one that came first, and of it the
         // picture asked for last.
         assert_eq!(line.next_up(), Some(2));
         line.leave(a, 2, true);
         assert_eq!(line.next_up(), Some(1), "then the other");
         line.leave(b, 1, true);
-        line.waiting.extend([(b, 3), (a, 4), (b, 5)]);
+        line.waiting.extend([(b, 3), (a, 4), (b, 5)].map(|(client, ticket)| Waiting { client, ticket, passed: 0 }));
         assert_eq!(line.next_up(), Some(4), "a had it longer ago");
         // A page wants the slide on screen and one neighbour: an older
         // picture with two newer behind it is one it moved on from.
         assert!(!line.superseded(b, 3));
-        line.waiting.push((b, 6));
+        line.waiting.push(Waiting { client: b, ticket: 6, passed: 0 });
         assert!(line.superseded(b, 3) && !line.superseded(b, 5) && !line.superseded(a, 0));
+    }
+
+    #[test]
+    fn pages_on_one_address_are_told_apart() {
+        // Two tabs on one phone: A waits for the photo on screen, B taps on.
+        let ip = Some(IpAddr::from([192, 168, 1, 40]));
+        let (a, b) = ((ip, Some(7)), (ip, Some(8)));
+        let mut line = line(&[(a, 0), (b, 1), (b, 2), (b, 3)]);
+        assert!(!line.superseded(a, 0), "B's pictures are not newer ones of A");
+        assert!(line.superseded(b, 1));
+        line.leave(b, 1, false);
+        // B had the turn last: A's photo goes next, though B's are newer.
+        line.served.push_back(b);
+        assert_eq!(line.next_up(), Some(0));
+    }
+
+    #[test]
+    fn a_picture_passed_over_twice_goes_next() {
+        // A client asking for several pictures at once, without an id.
+        let phone = (Some(IpAddr::from([192, 168, 1, 41])), None);
+        let mut line = line(&[(phone, 0), (phone, 1)]);
+        assert_eq!(line.next_up(), Some(1));
+        line.leave(phone, 1, true);
+        line.waiting.push(Waiting { client: phone, ticket: 2, passed: 0 });
+        assert_eq!(line.next_up(), Some(2), "passed over once");
+        line.leave(phone, 2, true);
+        line.waiting.push(Waiting { client: phone, ticket: 3, passed: 0 });
+        assert_eq!(line.next_up(), Some(0), "passed over twice: it goes before the newer");
+        line.leave(phone, 0, true);
+        assert_eq!(line.next_up(), Some(3));
+    }
+
+    #[test]
+    fn a_conversion_is_kept_for_the_page_asking_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kept.tiff");
+        let picture = || image::RgbImage::new(8, 8).save_with_format(&path, image::ImageFormat::Tiff).unwrap();
+        let page = (Some(IpAddr::from([192, 168, 1, 42])), Some(1));
+        let kind = |c: Option<Converted>| c.map(|c| c.map(|(_, ctype)| ctype));
+        picture();
+        assert_eq!(kind(converted(&path, Format::Tiff, "\"1\"", page, false)), Some(Ok("image/jpeg")));
+        // Damaged since, under the same ETag: asked again, or asked why it
+        // did not load, it is not decoded again.
+        std::fs::write(&path, b"not a picture").unwrap();
+        assert_eq!(kind(converted(&path, Format::Tiff, "\"1\"", page, true)), Some(Ok("image/jpeg")));
+        assert_eq!(kind(converted(&path, Format::Tiff, "\"1\"", (None, None), false)), Some(Ok("image/jpeg")), "another page");
+        // A failure answers only the page asking why: asked for again, the
+        // picture is tried again.
+        assert!(matches!(converted(&path, Format::Tiff, "\"2\"", page, false), Some(Err(_))));
+        picture();
+        assert!(matches!(converted(&path, Format::Tiff, "\"2\"", page, true), Some(Err(_))));
+        assert_eq!(kind(converted(&path, Format::Tiff, "\"2\"", page, false)), Some(Ok("image/jpeg")));
+    }
+
+    #[test]
+    fn only_converted_pictures_name_the_page() {
+        // The page's id makes a picture's address its own, which the
+        // browser's cache cannot share with another page.
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg", "b.tiff"]);
+        let id = json!({ "id": encode_id(&photos), "sort": "name" });
+        call(playlist_info, &shared, id.clone());
+        let converted = |i: usize| {
+            let mut args = id.clone();
+            args["i"] = json!(i);
+            args["v"] = settled_version(&shared, &id);
+            call(item, &shared, args).1["converted"].clone()
+        };
+        assert_eq!([converted(0), converted(1)], [json!(false), json!(true)]);
+    }
+
+    #[test]
+    fn a_big_picture_converted_meanwhile_is_not_converted_again() {
+        let _serial = crate::media::turn::Serial::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::media::still::tests::big_header(dir.path(), "done.jxl");
+        // Another page's conversion of it came first: no decode, which would
+        // fail (the file is cut short).
+        assert_eq!(convert(&path, Format::Jxl, (None, None), || true).map(|c| c.is_some()), Ok(false));
     }
 
     #[test]
@@ -1476,12 +1683,12 @@ mod tests {
         let held = BigTurn::take();
         // A phone on the first of four big photos taps on to the fourth: it
         // asks for each in turn while the window decodes.
-        let phone = Some(IpAddr::from([192, 168, 1, 30]));
+        let phone = (Some(IpAddr::from([192, 168, 1, 30])), None);
         let (tx, rx) = std::sync::mpsc::channel();
         for k in 0..4 {
             let path = crate::media::still::tests::big_header(dir.path(), &format!("{k}.jxl"));
             let tx = tx.clone();
-            std::thread::spawn(move || tx.send((k, convert(&path, Format::Jxl, phone).map(|c| c.is_some()))));
+            std::thread::spawn(move || tx.send((k, convert(&path, Format::Jxl, phone, || false).map(|c| c.is_some()))));
             std::thread::sleep(Duration::from_millis(100));
         }
         let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1502,7 +1709,7 @@ mod tests {
     fn the_turn_goes_to_the_picture_on_screen_first() {
         let _serial = crate::media::turn::Serial::new();
         let held = BigTurn::take();
-        let phone = Some(IpAddr::from([192, 168, 1, 31]));
+        let phone = (Some(IpAddr::from([192, 168, 1, 31])), None);
         let turns = Arc::new(Mutex::new(Vec::new()));
         let waiting: Vec<_> = (0..4)
             .map(|k| {
@@ -1595,6 +1802,7 @@ mod tests {
             holds: HashMap::new(),
             rebuilding: false,
             rescan: false,
+            forgotten: Vec::new(),
         }
     }
 
@@ -1673,8 +1881,15 @@ mod tests {
         };
         // Nothing new: the old build stays, so clients keep their URLs.
         assert_eq!(rescan(old(), &["/m/a.jpg", "/m/b.jpg"], (1, 0, 0)), Some((1, false)));
-        // Something new, or the same files in another order: swapped in.
+        // Something new, or the same files in another order: swapped in,
+        // still looking for the files the old one took out as gone.
         assert_eq!(rescan(old(), &["/m/a.jpg", "/m/b.jpg", "/m/c.jpg"], (1, 0, 0)), Some((2, false)));
+        let mut slot = Some(old());
+        slot.as_mut().unwrap().gone(PathBuf::from("/m/z.jpg"));
+        let fresh = listed(&["/m/a.jpg"], 2);
+        let listing = fresh.listing();
+        adopt(&mut slot, Ok((fresh, listing)), (1, 0, 0));
+        assert_eq!(slot.map(|p| (p.generation, p.forgotten)), Some((2, vec![PathBuf::from("/m/z.jpg")])));
         assert_eq!(rescan(old(), &["/m/b.jpg", "/m/a.jpg"], (1, 0, 0)), Some((2, false)));
         // A delete landed during the scan: kept, to be scanned again.
         let mut changed = old();
@@ -1921,6 +2136,64 @@ mod tests {
         let (status, empty) = call(save_position, &shared, args);
         assert_eq!((status, &empty["total"]), (200, &json!(0)));
         assert_ne!(empty["version"], before["version"]);
+    }
+
+    #[test]
+    fn the_latest_files_gone_are_looked_for() {
+        let mut p = listed(&["/m/a.jpg"], 1);
+        for k in 0..=FORGOTTEN {
+            p.gone(PathBuf::from(format!("/m/{k}.jpg")));
+        }
+        p.gone(PathBuf::from(format!("/m/{FORGOTTEN}.jpg")));
+        assert_eq!(p.forgotten.len(), FORGOTTEN);
+        assert_eq!(p.forgotten.first(), Some(&PathBuf::from("/m/1.jpg")), "the oldest dropped");
+        assert_eq!(p.forgotten.last(), Some(&PathBuf::from(format!("/m/{FORGOTTEN}.jpg"))), "each once");
+    }
+
+    #[test]
+    fn a_file_gone_elsewhere_comes_back_when_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg"]);
+        let id = json!({ "id": encode_id(&photos), "sort": "name" });
+        let at_b = json!({ "id": encode_id(&photos), "sort": "name", "i": 1, "at": photos.join("b.jpg") });
+        let trash = dir.path().join("trash");
+        std::fs::create_dir(&trash).unwrap();
+        let total = || {
+            let v = settled_version(&shared, &id);
+            let (_, now) = call(playlist_info, &shared, id.clone());
+            assert_eq!(now["version"], v);
+            now["total"].clone()
+        };
+        call(playlist_info, &shared, id.clone());
+        // The window trashes d.jpg while a page shows b.jpg: the page's next
+        // save takes it out, and the one after scans the folder again.
+        std::fs::rename(photos.join("d.jpg"), trash.join("d.jpg")).unwrap();
+        call(save_position, &shared, at_b.clone());
+        call(save_position, &shared, at_b.clone());
+        assert_eq!(total(), json!(5));
+        // Its Ctrl+Z puts it back: the next save brings it back.
+        let before = settled_version(&shared, &id);
+        std::fs::rename(trash.join("d.jpg"), photos.join("d.jpg")).unwrap();
+        call(save_position, &shared, at_b.clone());
+        assert_eq!(total(), json!(6));
+        let (_, saved) = call(save_position, &shared, at_b.clone());
+        assert_ne!(saved["version"], before, "the page reloads");
+        // So does an open, with no page playing.
+        std::fs::rename(photos.join("e.jpg"), trash.join("e.jpg")).unwrap();
+        call(save_position, &shared, at_b.clone());
+        call(save_position, &shared, at_b.clone());
+        assert_eq!(total(), json!(5));
+        std::fs::rename(trash.join("e.jpg"), photos.join("e.jpg")).unwrap();
+        call(playlist_info, &shared, id.clone());
+        assert_eq!(total(), json!(6));
+        // And a file this server found gone when asked to delete it.
+        let (_, before) = call(playlist_info, &shared, id.clone());
+        std::fs::rename(photos.join("c.jpg"), trash.join("c.jpg")).unwrap();
+        let (_, gone) = call(delete, &shared, json!({ "id": encode_id(&photos), "sort": "name", "i": 2, "v": before["version"] }));
+        assert_eq!((&gone["gone"], &gone["total"]), (&json!(true), &json!(5)));
+        std::fs::rename(trash.join("c.jpg"), photos.join("c.jpg")).unwrap();
+        call(save_position, &shared, at_b);
+        assert_eq!(total(), json!(6));
     }
 
     #[test]
