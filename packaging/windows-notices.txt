@@ -19,10 +19,26 @@ that project's build of 10 December 2026:
   release 20261210, file mpv-dev-x86_64-20261210-git-afd386480c.7z
   https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210
 
-FFmpeg is configured with --enable-gpl --enable-version3, so the library
-as a whole is under the GNU General Public License, version 3 or later,
-whose text is in LICENSE. The libraries in it keep their own licences:
-their sections give each one's copyright notices and licence.
+Its parts are under licences that do not all fit together, so no one
+licence covers the library as a whole:
+
+- FFmpeg is configured with --enable-gpl --enable-version3, which puts
+  it under the GNU General Public License, version 3 or later, whose
+  text is in LICENSE. mpv, x264, x265 and the other parts under version
+  2 or later of that licence can be used under version 3.
+- OpenSSL, shaderc, SPIRV-Tools and most of SPIRV-Cross are under the
+  Apache License 2.0, and so are parts of glslang, glad, OpenAL Soft and
+  the LLVM runtimes. Version 3 of the GPL allows such code in one work
+  with it.
+- ZVBI's src/packet-830.c is under the GNU General Public License,
+  version 2 only. It holds two decoders of Teletext packet 8/30, which
+  are linked in but never run: FFmpeg never asks ZVBI for what they
+  decode. Version 2 only cannot be used under version 3, and it does
+  not allow Apache-2.0 code in one work with it. (ZVBI's src/pdc.c, also
+  version 2 only, is not in the library.)
+
+Each library in it keeps its own licence: its section gives its
+copyright notices and licence.
 
 Its corresponding source:
 

@@ -255,8 +255,10 @@ crates and fonts built into the program, which
 [cargo-about](https://github.com/EmbarkStudios/cargo-about) gathers as
 `packaging/about.toml` and `packaging/about.hbs` say. In the Windows zip,
 those of the two libraries next to the exe come first
-(`packaging/windows-notices.txt`): `libmpv-2.dll`, under GPL-3.0-or-later,
-with where its corresponding source is, and `vulkan-1.dll`, the Khronos
+(`packaging/windows-notices.txt`): `libmpv-2.dll`, with where its
+corresponding source is and the licences of its parts, which do not all
+fit together (FFmpeg's GPL-3.0-or-later, OpenSSL's Apache-2.0 and a
+GPL-2.0-only file of ZVBI's among them), and `vulkan-1.dll`, the Khronos
 Vulkan loader, under Apache-2.0. Then come, from
 `packaging/libmpv-licenses/`, a section for each library built into
 `libmpv-2.dll`, with its source, commit, licence and copyright notices,
