@@ -367,11 +367,13 @@ impl Viewer {
     }
 
     /// "1,234 / 56,789", with a note while the scan still runs and how many
-    /// things could not be read.
+    /// things could not be read.  Just the count for a slide with no place
+    /// among them yet: one the filter does not show, or a saved place the
+    /// scan has not counted up to.
     pub fn counter(&self) -> String {
         let coll = &self.src.coll;
         let n = coll.count(self.nav.mask);
-        let mut s = match self.position() {
+        let mut s = match self.position().filter(|&p| p < n) {
             Some(p) => format!("{} / {}", store::group(p + 1), store::group(n)),
             None => store::group(n),
         };

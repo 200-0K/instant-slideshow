@@ -400,7 +400,9 @@ common change has one place to start:
 - the viewer keeping its slide, or its failure, across a rebuild, and the
   picture held before a video that opens, failed sharper decodes, vector
   zoom steps, which files count as failed, a deleted file that was already
-  gone and a held seek bar keeping the slide (`app/viewer.rs`), where a
+  gone, a held seek bar keeping the slide, a filter that shows nothing
+  saying so, and the counter placing no slide beyond its count
+  (`app/viewer.rs`), where a
   seek in a video lands and when one that stopped, at its end or short of
   it or in a slow seek, counts as ended, and the length it then shows
   (`app/video.rs`), and an animation waiting for its decoder

@@ -202,6 +202,8 @@ pub struct Viewer {
     /// The scan sent more than one turn's budget: come back at once for the
     /// rest (no new message may come to wake the loop).
     pub backlog: bool,
+    /// The filter was said to show nothing (see `filter_empty`).
+    told_empty: bool,
 }
 
 impl Viewer {
@@ -253,6 +255,7 @@ impl Viewer {
             seek_drag: None,
             wake: wake.clone(),
             backlog: false,
+            told_empty: false,
             saved: session.clone(),
             session,
             src,
@@ -419,6 +422,13 @@ impl Viewer {
         for done in self.loader.poll().collect::<Vec<_>>() {
             self.on_decoded(done, gfx.as_deref_mut());
         }
+        // A filter that shows nothing says so once the scan is done, as
+        // choosing it does: also when a slideshow is continued with it.
+        let empty = self.filter_empty();
+        if empty && !self.told_empty {
+            self.toast(none_found(self.nav.mask, true));
+        }
+        self.told_empty = empty;
         for reply in self.ops.poll().collect::<Vec<_>>() {
             self.on_reply(reply);
         }
@@ -754,10 +764,19 @@ impl Viewer {
         }
     }
 
-    /// 0-based position of the current slide among the filtered ones.
+    /// 0-based position of the current slide among the filtered ones; none
+    /// for a slide the filter does not show.  A slideshow's saved place has
+    /// its saved number until the scan reaches it.
     pub fn position(&self) -> Option<usize> {
-        let id = self.nav.current?;
+        let id = self.nav.current.filter(|&id| self.src.coll.matches(id, self.nav.mask))?;
         self.src.coll.rank(id, self.nav.mask).or(self.nav.hint)
+    }
+
+    /// Whether the slide on screen stays only because the filter shows
+    /// nothing else: the scan is done and found nothing it shows.
+    fn filter_empty(&self) -> bool {
+        let coll = &self.src.coll;
+        coll.done && coll.count(self.nav.mask) == 0 && self.nav.current.is_some_and(|id| !coll.matches(id, self.nav.mask))
     }
 
     // --- Decoding -------------------------------------------------------
@@ -1090,7 +1109,6 @@ impl Viewer {
         self.nav.mask = mask;
         self.session.filter = mask;
         self.session_dirty = true;
-        let what = filter_label(mask);
         let n = self.src.coll.count(mask);
         if let Some(cur) = self.nav.current
             && !self.src.coll.matches(cur, mask)
@@ -1101,10 +1119,12 @@ impl Viewer {
         }
         self.plan_needed = true;
         if n == 0 {
-            self.toast(format!("{what}: none found{}", if self.src.coll.done { "" } else { " yet" }));
+            self.toast(none_found(mask, self.src.coll.done));
         } else {
-            self.toast(format!("{what} ({})", store::group(n)));
+            self.toast(format!("{} ({})", filter_label(mask), store::group(n)));
         }
+        // Said already: `pump` need not say it again.
+        self.told_empty = self.filter_empty();
     }
 
     fn delete_current(&mut self, now: Instant) {
@@ -1253,6 +1273,13 @@ fn note_failure(failed: &mut HashMap<u32, Instant>, id: u32) -> bool {
 /// The screen as a picture turned `turns` quarter turns sees it.
 fn turned(bound: (u32, u32), turns: u8) -> (u32, u32) {
     if turns % 2 == 1 { (bound.1, bound.0) } else { bound }
+}
+
+/// What a filter that shows nothing says ("Videos: none found yet"); once
+/// the scan is done, how to see everything again.
+fn none_found(mask: u8, done: bool) -> String {
+    let what = filter_label(mask);
+    if done { format!("{what}: none found — 0 to show everything") } else { format!("{what}: none found yet") }
 }
 
 /// The file's name, for messages.
@@ -1568,5 +1595,47 @@ pub mod tests {
         v.video = Some(Err("libmpv was not found".into()));
         assert_eq!(v.video_error(), None);
         assert_eq!(v.slide_due(), v.shown_at.map(|t| t + v.duration()));
+    }
+
+    #[test]
+    fn a_slideshow_continued_with_a_filter_that_shows_nothing_says_so_and_has_no_place() {
+        let dir = folder();
+        let mut s = Session::new(dir.path().to_path_buf(), SourceKind::Folder, Sort::Name, 5.0, false);
+        s.filter = 1 << Category::Video as u8;
+        s.last_path = Some(dir.path().join("b.png"));
+        (s.last_index, s.total) = (Some(1), Some(0));
+        let start = source::start_file(&s);
+        let mut v = Viewer::new(s, start, &Settings::default(), Arc::new(|| {}), (64, 64));
+        scanned(&mut v);
+        assert_eq!(name(&v), "b.png");
+        assert_eq!((v.position(), v.counter().as_str()), (None, "0"));
+        assert_eq!(v.toast.as_ref().map(|(t, _)| t.as_str()), Some("Videos: none found — 0 to show everything"));
+        // Said once.
+        v.toast = None;
+        v.pump(None, Instant::now());
+        assert!(v.toast.is_none());
+        // Its place is not saved as a number it does not have.
+        v.session_dirty = true;
+        let (_, saved) = v.checkpoint().unwrap();
+        assert_eq!((saved.last_index, saved.total), (None, Some(0)));
+        v.apply(Action::Filter(ALL_CATEGORIES));
+        assert_eq!(v.counter(), "2 / 3");
+    }
+
+    #[test]
+    fn the_counter_shows_no_place_beyond_the_count() {
+        let dir = folder();
+        let mut s = Session::new(dir.path().to_path_buf(), SourceKind::Folder, Sort::Name, 5.0, false);
+        // Saved when the folder held more.
+        s.last_path = Some(dir.path().join("b.png"));
+        s.last_index = Some(7);
+        let start = source::start_file(&s);
+        let mut v = Viewer::new(s, start, &Settings::default(), Arc::new(|| {}), (64, 64));
+        // Not reached by the scan yet: its saved number, but no more than
+        // has been counted.
+        v.try_start();
+        assert_eq!((v.position(), v.counter().as_str()), (Some(7), "0 …"));
+        scanned(&mut v);
+        assert_eq!(v.counter(), "2 / 3");
     }
 }
