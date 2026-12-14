@@ -89,7 +89,10 @@ that holds something to play opens, with a note saying so: a list or
 folder with no pictures or videos in it is passed over. Explorer's "Open
 with" (or Enter) on several selected files starts the program once for
 each; the window that opens first takes the others' files and they exit,
-so one slideshow opens, not one per file.
+so one slideshow opens, not one per file. For 3 s after it opens, that
+window also takes what you open next, and comes to the front: a file of
+the slideshow it plays changes nothing, another that plays opens, and one
+it cannot play is named in a note.
 
 ### Keys and mouse
 

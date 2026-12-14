@@ -177,7 +177,7 @@ fn run(started: Instant) {
     // Scanning and decoding start before the window exists.
     app.launch(launch);
     if let Some(arrivals) = arrivals {
-        app.listen(arrivals, cli.paths.clone());
+        app.listen(arrivals, &cli.paths);
     }
     // The terminal may close while the window stays: let go of it, or
     // closing it would end the slideshow unsaved.  Logs and benchmark
@@ -530,31 +530,5 @@ mod tests {
         assert_eq!((none.0, none.2.as_str()), (at("notes.txt"), "Opened notes.txt: drop one folder or file at a time"));
         assert_eq!(first(&["empty"]).unwrap(), (at("empty"), None, String::new()));
         assert!(first(&["gone.jpg", "nope"]).unwrap_err().contains("gone.jpg"));
-    }
-
-    /// Paths another launch hands over move the window on only when what
-    /// it opened for its own could not play.
-    #[test]
-    fn handed_over_paths_open_only_what_the_window_could_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = |name: &str| dir.path().join(name);
-        std::fs::create_dir_all(at("x")).unwrap();
-        for name in ["a.jpg", "b.jpg", "x/c.png"] {
-            std::fs::write(at(name), b"").unwrap();
-        }
-        std::fs::write(at("notes.txt"), "milk\n").unwrap();
-        let rechoose = |names: &[&str], on_screen: Option<PathBuf>| {
-            let paths: Vec<PathBuf> = names.iter().map(|n| at(n)).collect();
-            app::rechoose(&paths, on_screen.as_deref()).map(|(t, note)| (t.map(|t| t.source), note))
-        };
-        let note = |name: &str| format!("Opened {name}: drop one folder or file at a time");
-        // Its own picture plays: what arrives is only noted.
-        assert_eq!(rechoose(&["a.jpg", "b.jpg"], Some(dir.path().into())), Some((None, note("a.jpg"))));
-        assert_eq!(rechoose(&["x", "a.jpg"], Some(at("x"))), Some((None, note("x"))));
-        // Its own did not open, or holds nothing: the first that plays opens.
-        assert_eq!(rechoose(&["gone.jpg", "x/c.png"], None), Some((Some(at("x")), note("c.png"))));
-        assert_eq!(rechoose(&["notes.txt", "b.jpg"], Some(at("notes.txt"))), Some((Some(dir.path().to_path_buf()), note("b.jpg"))));
-        // Nothing opens at all: nothing changes.
-        assert_eq!(rechoose(&["gone.jpg", "nope"], None), None);
     }
 }

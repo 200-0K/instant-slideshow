@@ -302,13 +302,11 @@ enum Pressed {
     Other,
 }
 
-/// The paths this window was launched with, and those other launches of
-/// the same gesture handed over so far (see `handoff`), while more may
-/// come; and the folder or list it opened for them (None: none).
+/// Other launches' paths, while more may come (see `handoff`), and the
+/// latest burst of them.
 struct Batch {
     arrivals: handoff::Arrivals,
-    paths: Vec<PathBuf>,
-    on_screen: Option<PathBuf>,
+    burst: Burst,
 }
 
 /// A finger on the picture: where and when it touched down, where it is
@@ -389,11 +387,11 @@ impl App {
         }
     }
 
-    /// Take the paths that other launches of the same gesture hand over
-    /// (see `handoff`); `paths` are this window's own.
-    pub fn listen(&mut self, arrivals: handoff::Arrivals, paths: Vec<PathBuf>) {
+    /// Take the paths that other launches hand over (see `handoff`);
+    /// `paths` are this window's own.
+    pub fn listen(&mut self, arrivals: handoff::Arrivals, paths: &[PathBuf]) {
         arrivals.wake_with(self.wake.clone());
-        self.batch = Some(Batch { arrivals, paths, on_screen: self.showing() });
+        self.batch = Some(Batch { arrivals, burst: Burst::new(self.started, paths) });
     }
 
     /// Why the window could not be made, if it could not.
@@ -481,24 +479,30 @@ impl App {
         }
     }
 
-    /// Paths that other launches handed over: the slideshow is what all of
-    /// them together open, unless the user has moved on.
-    fn arrived(&mut self, b: &mut Batch, paths: Vec<PathBuf>) {
-        b.paths.extend(paths);
-        if self.showing() != b.on_screen {
-            return;
-        }
-        match rechoose(&b.paths, b.on_screen.as_deref()) {
-            Some((Some(t), note)) => {
-                b.on_screen = Some(t.source.clone());
-                self.open(&t, Some(note));
-            }
-            Some((None, note)) => {
-                if let Screen::Viewer(v) = &mut self.screen {
-                    v.toast(note);
+    /// A launch's paths, handed over at `at` (see `handoff`): what they
+    /// open plays (see `Burst::arrive`), and as the user opened them, the
+    /// window comes to the front even when nothing changes.
+    fn arrived(&mut self, burst: &mut Burst, at: Instant, paths: Vec<PathBuf>) {
+        let n = paths.len();
+        let Arrived { open, note } = burst.arrive(at, paths, self.showing().as_deref());
+        let opens = open.as_ref().map_or("nothing new".into(), |t| t.source.display().to_string());
+        log::info!("paths handed over: {n}, opening {opens}{}", note.as_ref().map(|n| format!(", noting {n:?}")).unwrap_or_default());
+        match (open, note) {
+            (Some(t), note) => self.open(&t, note),
+            (None, Some(note)) => {
+                match &mut self.screen {
+                    Screen::Viewer(v) => v.toast(note),
+                    Screen::Picker => self.picker.error = Some(note),
                 }
+                self.redraw();
             }
-            None => {}
+            (None, None) => {}
+        }
+        if let Some(g) = &self.gfx {
+            if g.window.is_minimized() == Some(true) {
+                g.window.set_minimized(false);
+            }
+            g.window.focus_window();
         }
     }
 
@@ -1581,9 +1585,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.open_paths(dropped);
         }
         if let Some(mut b) = self.batch.take() {
-            let (paths, more) = b.arrivals.take();
-            if !paths.is_empty() {
-                self.arrived(&mut b, paths);
+            let (launches, more) = b.arrivals.take();
+            for (at, paths) in launches {
+                self.arrived(&mut b.burst, at, paths);
             }
             self.batch = more.then_some(b);
         }
@@ -1733,14 +1737,125 @@ pub fn first_playable(paths: &[PathBuf]) -> Result<(source::Target, Option<Strin
     }
 }
 
-/// What paths that other launches handed over change (see `handoff`):
-/// `paths` are the window's own and every one that arrived, `on_screen`
-/// the folder or list it shows.  The slideshow to open instead, if any,
-/// and the note naming what plays.
-pub fn rechoose(paths: &[PathBuf], on_screen: Option<&Path>) -> Option<(Option<source::Target>, String)> {
-    let (t, note) = first_playable(paths).ok()?;
-    let other = Some(t.source.as_path()) != on_screen;
-    Some((other.then_some(t), note?))
+/// Launches this close together are one gesture: Explorer starts one for
+/// each of several selected files at once, while a user opening something
+/// else takes longer.
+const BURST: Duration = Duration::from_millis(500);
+
+/// Opens that came within BURST of each other (see `handoff`): the
+/// window's own launch and the launches Explorer started with it, or
+/// launches handed over later.  Between them they play one slideshow, of
+/// the first of their paths that plays.
+struct Burst {
+    /// When its latest launch came.
+    last: Instant,
+    /// Its paths so far, made absolute.
+    paths: Vec<PathBuf>,
+    /// Whether one of them plays, and so opened or was on screen already;
+    /// None until the window's own are looked at.
+    plays: Option<bool>,
+    /// The names of those that cannot play, and of those that play but did
+    /// not open, as another one had.
+    cannot: Vec<String>,
+    others: Vec<String>,
+    /// How paths are matched: as sessions are (`path_key`), so letter case
+    /// does not count on Windows.
+    key: fn(&str) -> String,
+}
+
+/// What a launch's paths handed over do (see `Burst::arrive`).
+struct Arrived {
+    /// The slideshow to play instead of the one on screen.
+    open: Option<source::Target>,
+    /// What to say about those that did not open.
+    note: Option<String>,
+}
+
+impl Burst {
+    /// The window's own launch: `paths`, at `started`.
+    fn new(started: Instant, paths: &[PathBuf]) -> Burst {
+        let paths = paths.iter().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())).collect();
+        Burst { last: started, paths, plays: None, cannot: Vec::new(), others: Vec::new(), key: crate::collection::path_key }
+    }
+
+    fn key(&self, path: &Path) -> String {
+        (self.key)(&path.to_string_lossy())
+    }
+
+    /// A launch's `paths`, handed over at `at`, while `on_screen` is the
+    /// folder or list on screen (None: the start screen).  After a pause, it
+    /// is the user opening something again: as a launch of its own would,
+    /// the first of its paths that plays opens, unless it is on screen
+    /// already.  Within a burst, only the first that plays opens, so the
+    /// window changes once at most: Explorer's several selected files make
+    /// one slideshow.  A path again, or of the slideshow on screen, changes
+    /// nothing; the note names those that cannot play, and those that play
+    /// but did not open.
+    fn arrive(&mut self, at: Instant, paths: Vec<PathBuf>, on_screen: Option<&Path>) -> Arrived {
+        if at.saturating_duration_since(self.last) > BURST {
+            *self = Burst { last: at, paths: Vec::new(), plays: Some(false), cannot: Vec::new(), others: Vec::new(), key: self.key };
+        }
+        self.last = self.last.max(at);
+        // Looking inside lists and folders takes no longer than this in all.
+        let deadline = Instant::now() + source::AVAILABLE_WAIT;
+        let playable = |path: &Path| source::classify(path).ok().filter(|t| source::plays(t, deadline));
+        let mut plays = self.plays.unwrap_or_else(|| self.paths.iter().any(|p| playable(p).is_some()));
+        let mut screen = on_screen.map(|s| self.key(s));
+        let (mut open, noted) = (None, self.cannot.len() + self.others.len());
+        for path in paths {
+            let key = self.key(&path);
+            if self.paths.iter().any(|p| self.key(p) == key) {
+                continue;
+            }
+            match playable(&path) {
+                None => self.cannot.push(named(&path)),
+                Some(t) => {
+                    let source = self.key(&t.source);
+                    if screen.as_ref() == Some(&source) {
+                        plays = true;
+                    } else if !plays {
+                        plays = true;
+                        screen = Some(source);
+                        open = Some(t);
+                    } else {
+                        self.others.push(named(&path));
+                    }
+                }
+            }
+            self.paths.push(path);
+        }
+        self.plays = Some(plays);
+        let note = (self.cannot.len() + self.others.len() > noted).then(|| self.note());
+        Arrived { open, note }
+    }
+
+    /// What the window says about the paths of the burst that did not open.
+    fn note(&self) -> String {
+        let mut said = Vec::new();
+        if !self.cannot.is_empty() {
+            said.push(format!("Can't play {}", listed(&self.cannot)));
+        }
+        if !self.others.is_empty() {
+            said.push(format!("Not opened: {} (one slideshow at a time)", listed(&self.others)));
+        }
+        said.join(". ")
+    }
+}
+
+/// What a note calls `path`: its name, or all of it for a drive.
+fn named(path: &Path) -> String {
+    let name = viewer::file_name(path);
+    if name.is_empty() { path.display().to_string() } else { name }
+}
+
+/// Names for a note: the first three, and how many more.
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] if names.len() <= 3 => format!("{} and {last}", first.join(", ")),
+        _ => format!("{} and {} more", names[..3].join(", "), names.len() - 3),
+    }
 }
 
 /// Parse a sort order name from the command line.
@@ -1750,12 +1865,13 @@ pub fn parse_sort(s: &str) -> Result<Sort, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     use egui::pos2;
     use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
-    use super::{Cmd, Hit, Pressed, answered, closed_menu, lands_away, left_press, takes_away, tap_action, took_away, touch_down};
+    use super::{Burst, Cmd, Hit, Pressed, answered, closed_menu, lands_away, left_press, takes_away, tap_action, took_away, touch_down};
     use crate::app::viewer::Action;
     use crate::app::viewer::tests::{folder, name, scanned, shown, viewer};
     use crate::collection::Sort;
@@ -2068,5 +2184,139 @@ mod tests {
     fn dialog_globs_take_both_cases() {
         assert_eq!(super::any_case("jpg"), "[jJ][pP][gG]");
         assert_eq!(super::any_case("m3u8"), "[mM]3[uU]8");
+    }
+
+    /// A folder to hand paths over from: a.jpg and b.jpg, x/c.png and
+    /// y/d.png, a list that plays and one that names nothing there, an empty
+    /// folder and a document.
+    struct Handing {
+        dir: tempfile::TempDir,
+        start: Instant,
+    }
+
+    impl Handing {
+        fn new() -> Handing {
+            let dir = tempfile::tempdir().unwrap();
+            for sub in ["x", "y", "empty"] {
+                std::fs::create_dir(dir.path().join(sub)).unwrap();
+            }
+            for name in ["a.jpg", "b.jpg", "x/c.png", "y/d.png", "notes.docx"] {
+                std::fs::write(dir.path().join(name), b"").unwrap();
+            }
+            std::fs::write(dir.path().join("photos.txt"), "b.jpg\n").unwrap();
+            std::fs::write(dir.path().join("nothing.txt"), "milk\neggs\n").unwrap();
+            Handing { dir, start: Instant::now() }
+        }
+
+        /// The path of `name`; "" is the folder itself.
+        fn at(&self, name: &str) -> PathBuf {
+            if name.is_empty() { self.dir.path().to_path_buf() } else { self.dir.path().join(name) }
+        }
+
+        /// The window's own launch, with `names`.
+        fn burst(&self, names: &[&str]) -> Burst {
+            Burst::new(self.start, &names.iter().map(|n| self.at(n)).collect::<Vec<_>>())
+        }
+
+        /// `names` handed over `ms` after the window started, while
+        /// `on_screen` plays (None: the start screen): the folder or list
+        /// that opens, and the note.
+        fn arrive(&self, b: &mut Burst, ms: u64, names: &[&str], on_screen: Option<&str>) -> (Option<PathBuf>, Option<String>) {
+            let paths = names.iter().map(|n| self.at(n)).collect();
+            let a = b.arrive(self.start + Duration::from_millis(ms), paths, on_screen.map(|n| self.at(n)).as_deref());
+            (a.open.map(|t| t.source), a.note)
+        }
+    }
+
+    fn not_opened(names: &str) -> Option<String> {
+        Some(format!("Not opened: {names} (one slideshow at a time)"))
+    }
+
+    /// Explorer's several selected files of one folder are all in the
+    /// slideshow its first opened; so is a file opened twice.
+    #[test]
+    fn handed_over_paths_on_screen_change_nothing() {
+        let h = Handing::new();
+        let mut b = h.burst(&["a.jpg"]);
+        assert_eq!(h.arrive(&mut b, 50, &["b.jpg"], Some("")), (None, None));
+        assert_eq!(h.arrive(&mut b, 80, &["a.jpg", "b.jpg", "a.jpg"], Some("")), (None, None));
+        // Opened again a moment later, as an impatient double click does.
+        assert_eq!(h.arrive(&mut b, 1500, &["a.jpg"], Some("")), (None, None));
+        assert_eq!(h.arrive(&mut b, 2500, &["b.jpg"], Some("")), (None, None));
+        // A list on screen, opened again.
+        let mut b = h.burst(&["photos.txt"]);
+        assert_eq!(h.arrive(&mut b, 100, &["photos.txt"], Some("photos.txt")), (None, None));
+        assert_eq!(h.arrive(&mut b, 1000, &["photos.txt"], Some("photos.txt")), (None, None));
+    }
+
+    /// After a pause the user is opening something else: as a launch of its
+    /// own would, it plays, even when the user has moved on since.
+    #[test]
+    fn a_later_open_plays_as_a_launch_of_its_own() {
+        let h = Handing::new();
+        let mut b = h.burst(&["a.jpg"]);
+        assert_eq!(h.arrive(&mut b, 1500, &["x/c.png"], Some("")), (Some(h.at("x")), None));
+        // The start screen, or another slideshow, is on screen.
+        assert_eq!(h.arrive(&mut b, 2200, &["a.jpg"], None), (Some(h.at("")), None));
+        assert_eq!(h.arrive(&mut b, 2900, &["y/d.png"], Some("photos.txt")), (Some(h.at("y")), None));
+        // Of several in one launch, the first that plays.
+        let note = "Can't play gone.jpg. Not opened: b.jpg (one slideshow at a time)";
+        assert_eq!(h.arrive(&mut b, 3600, &["gone.jpg", "x/c.png", "b.jpg"], Some("y")), (Some(h.at("x")), Some(note.into())));
+    }
+
+    /// Launches close together are one gesture, Explorer's several selected
+    /// files: they play one slideshow, the window's own if it plays, and the
+    /// window changes once at most.
+    #[test]
+    fn a_burst_of_launches_plays_one_slideshow() {
+        let h = Handing::new();
+        let mut b = h.burst(&["a.jpg"]);
+        assert_eq!(h.arrive(&mut b, 100, &["x/c.png"], Some("")), (None, not_opened("c.png")));
+        assert_eq!(h.arrive(&mut b, 300, &["b.jpg"], Some("")), (None, None));
+        // Each within BURST of the one before, however long they go on.
+        assert_eq!(h.arrive(&mut b, 700, &["y/d.png"], Some("")), (None, not_opened("c.png and d.png")));
+        assert_eq!(h.arrive(&mut b, 1100, &["x/c.png"], Some("")), (None, None));
+        assert_eq!(h.arrive(&mut b, 1700, &["x/c.png"], Some("")), (Some(h.at("x")), None));
+        // The window's own has nothing to play (it did not open, or holds
+        // nothing): the first of them that plays opens.
+        for (own, on_screen) in [("gone.jpg", None), ("notes.docx", None), ("empty", Some("empty")), ("nothing.txt", Some("nothing.txt"))] {
+            let mut b = h.burst(&[own]);
+            assert_eq!(h.arrive(&mut b, 100, &["x/c.png"], on_screen), (Some(h.at("x")), None), "{own}");
+            assert_eq!(h.arrive(&mut b, 200, &["y/d.png", "x/c.png"], Some("x")), (None, not_opened("d.png")), "{own}");
+            assert_eq!(h.arrive(&mut b, 1000, &["x/c.png"], Some("x")), (None, None), "{own}");
+        }
+    }
+
+    /// What cannot play is named, never told to be dropped one at a time.
+    #[test]
+    fn handed_over_paths_that_cannot_play_are_named() {
+        let h = Handing::new();
+        let mut b = h.burst(&["a.jpg"]);
+        assert_eq!(h.arrive(&mut b, 1000, &["notes.docx"], Some("")), (None, Some("Can't play notes.docx".into())));
+        let note = "Can't play notes.docx, gone.jpg, empty and 1 more";
+        assert_eq!(h.arrive(&mut b, 1100, &["gone.jpg", "empty", "nothing.txt"], Some("")), (None, Some(note.into())));
+        assert_eq!(h.arrive(&mut b, 1200, &["notes.docx"], Some("")), (None, None));
+        assert_eq!(h.arrive(&mut b, 3000, &["empty"], None), (None, Some("Can't play empty".into())));
+        assert_eq!(h.arrive(&mut b, 3100, &["notes.docx"], None), (None, Some("Can't play empty and notes.docx".into())));
+        assert_eq!(super::named(Path::new("/")), "/");
+    }
+
+    /// Paths match as sessions do: on Windows letter case does not count,
+    /// and the slideshow on screen keeps the spelling it was first played
+    /// with (see `source::session_for`).
+    #[test]
+    fn handed_over_paths_match_as_sessions_do() {
+        let h = Handing::new();
+        let mut b = h.burst(&["x/c.png"]);
+        b.key = |p| crate::collection::path_key(p).to_lowercase();
+        assert_eq!(h.arrive(&mut b, 100, &["X/C.PNG"], Some("X")), (None, None));
+        assert_eq!(h.arrive(&mut b, 1000, &["x/c.png"], Some("X")), (None, None));
+        // Where case counts, they are another folder and file.
+        #[cfg(not(windows))]
+        {
+            let mut b = h.burst(&["x/c.png"]);
+            assert_eq!(h.arrive(&mut b, 100, &["X/C.PNG"], Some("x")), (None, Some("Can't play C.PNG".into())));
+            assert_eq!(h.arrive(&mut b, 1000, &["x/c.png"], Some("X")), (Some(h.at("x")), None));
+        }
     }
 }

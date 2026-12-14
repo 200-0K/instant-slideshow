@@ -2,10 +2,11 @@
 //! starts the program once for each file, all at the same moment.  Those
 //! launches make one window: the first takes the paths of the others for
 //! a moment after it started (`WINDOW`), over a named pipe of the user's
-//! own on this desktop, and they end.  A launch after that opens a window
-//! of its own, as before, so that several slideshows can still play at
-//! once; so does one that cannot hand over for any reason.  Windows only:
-//! elsewhere every launch opens its own window.
+//! own on this desktop, and they end.  What the window does with them is
+//! `app::Burst`'s to say.  A launch after that opens a window of its own,
+//! as before, so that several slideshows can still play at once; so does
+//! one that cannot hand over for any reason.  Windows only: elsewhere
+//! every launch opens its own window.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -32,9 +33,13 @@ pub enum Begin {
 
 /// Paths that other launches handed to this window.
 pub struct Arrivals {
-    rx: Receiver<Vec<PathBuf>>,
+    rx: Receiver<Handed>,
     wake: Arc<OnceLock<Wake>>,
 }
+
+/// One launch's paths, and when they came: launches close together are
+/// one gesture.
+pub type Handed = (Instant, Vec<PathBuf>);
 
 impl Arrivals {
     /// Wake the event loop with `wake` when paths arrive.
@@ -42,14 +47,15 @@ impl Arrivals {
         let _ = self.wake.set(wake);
     }
 
-    /// The paths that arrived since last asked, and whether more may come.
-    pub fn take(&self) -> (Vec<PathBuf>, bool) {
-        let mut paths = Vec::new();
+    /// The launches that handed over since last asked, in turn, and
+    /// whether more may come.
+    pub fn take(&self) -> (Vec<Handed>, bool) {
+        let mut launches = Vec::new();
         loop {
             match self.rx.try_recv() {
-                Ok(p) => paths.extend(p),
-                Err(TryRecvError::Empty) => return (paths, true),
-                Err(TryRecvError::Disconnected) => return (paths, false),
+                Ok(l) => launches.push(l),
+                Err(TryRecvError::Empty) => return (launches, true),
+                Err(TryRecvError::Disconnected) => return (launches, false),
             }
         }
     }
@@ -58,7 +64,7 @@ impl Arrivals {
 /// The listener's end of `Arrivals`.
 #[cfg(any(windows, test))]
 struct Inbound {
-    tx: std::sync::mpsc::Sender<Vec<PathBuf>>,
+    tx: std::sync::mpsc::Sender<Handed>,
     wake: Arc<OnceLock<Wake>>,
 }
 
@@ -67,7 +73,7 @@ impl Inbound {
     /// Pass paths on to the window: whether it is still there to take
     /// them.
     fn deliver(&self, paths: Vec<PathBuf>) -> bool {
-        let taken = self.tx.send(paths).is_ok();
+        let taken = self.tx.send((Instant::now(), paths)).is_ok();
         if taken && let Some(wake) = self.wake.get() {
             wake();
         }
@@ -94,14 +100,31 @@ fn decode(message: &[u8]) -> Vec<Vec<u16>> {
     units.split(|&u| u == 0).filter(|p| !p.is_empty()).map(<[u16]>::to_vec).collect()
 }
 
+/// What a launch hands over: its paths, made absolute here, as the window
+/// would read a relative one in its own current folder.  No disk is asked.
+#[cfg(any(windows, test))]
+fn message(paths: &[PathBuf]) -> Vec<u8> {
+    let wide: Vec<Vec<u16>> = paths.iter().map(|p| wide(&std::path::absolute(p).unwrap_or_else(|_| p.clone()))).collect();
+    encode(wide.iter().map(Vec::as_slice))
+}
+
+#[cfg(windows)]
+fn wide(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().collect()
+}
+
+#[cfg(all(test, not(windows)))]
+fn wide(path: &std::path::Path) -> Vec<u16> {
+    path.to_string_lossy().encode_utf16().collect()
+}
+
 /// Hand `paths` to a window that started a moment ago, or become that
 /// window.  `started` is when this launch started.
 #[cfg(windows)]
 pub fn begin(paths: &[PathBuf], started: Instant) -> Begin {
-    use std::os::windows::ffi::OsStrExt;
     let Some(name) = pipe::name() else { return Begin::Alone };
-    let wide: Vec<Vec<u16>> = paths.iter().map(|p| p.as_os_str().encode_wide().collect()).collect();
-    let message = encode(wide.iter().map(Vec::as_slice));
+    let message = message(paths);
     // Launches that start together may all find no window yet: the one
     // that makes the pipe first is it, and the others hand over to it.
     for _ in 0..2 {
@@ -159,6 +182,7 @@ mod pipe {
         CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
         WaitForSingleObject,
     };
+    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
     use windows::core::{PCWSTR, PWSTR};
 
     use super::decode;
@@ -203,20 +227,18 @@ mod pipe {
         }
     }
 
-    /// Whether the window at the other end of `pipe` runs as this user:
-    /// any program may make a pipe of any name first.
-    fn ours(pipe: &std::fs::File) -> bool {
+    /// The process of the window at the other end of `pipe`, if it runs as
+    /// this user: any program may make a pipe of any name first.
+    fn ours(pipe: &std::fs::File) -> Option<u32> {
         let mut pid = 0u32;
         // SAFETY: `pipe` is an open pipe; the process handle is closed once
         // read.
         unsafe {
-            if GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid).is_err() {
-                return false;
-            }
-            let Ok(server) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+            GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid).ok()?;
+            let server = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
             let theirs = user(server);
             let _ = CloseHandle(server);
-            theirs.is_some() && theirs == user(GetCurrentProcess())
+            (theirs.is_some() && theirs == user(GetCurrentProcess())).then_some(pid)
         }
     }
 
@@ -241,7 +263,14 @@ mod pipe {
                 Err(_) => return Some(false),
             }
         };
-        Some(ours(&pipe) && pipe.write_all(message).is_ok() && pipe.read(&mut [0]).is_ok_and(|n| n == 1))
+        let Some(window) = ours(&pipe) else { return Some(false) };
+        // The user opened something: the window may come to the front.
+        // Windows lets it only if this launch, which the user started,
+        // passes that on, and before the window tries.  It fails harmlessly
+        // when this launch may not either.
+        // SAFETY: a plain call.
+        let _ = unsafe { AllowSetForegroundWindow(window) };
+        Some(pipe.write_all(message).is_ok() && pipe.read(&mut [0]).is_ok_and(|n| n == 1))
     }
 
     /// The pipe's one instance, overlapped so that every wait on it ends
@@ -385,8 +414,20 @@ mod tests {
         assert_eq!(decode(&[message.as_slice(), &[0, 0, 0, 0, 7]].concat()), paths);
     }
 
+    /// The window resolves a relative path in its own current folder, which
+    /// is not the launch's.
+    #[test]
+    fn a_launch_hands_over_its_paths_absolute() {
+        let here = std::env::current_dir().unwrap();
+        let elsewhere = here.join("x").join("a b.jpg");
+        let sent: Vec<PathBuf> =
+            decode(&message(&["b.jpg".into(), elsewhere.clone()])).iter().map(|p| String::from_utf16(p).unwrap().into()).collect();
+        assert_eq!(sent, [here.join("b.jpg"), elsewhere]);
+    }
+
     #[test]
     fn arrivals_reach_the_window_and_wake_it() {
+        let start = Instant::now();
         let (inbound, arrivals) = channel();
         // Before the window is there to wake, they wait.
         assert!(inbound.deliver(vec!["a.jpg".into()]));
@@ -397,8 +438,15 @@ mod tests {
         }));
         assert!(inbound.deliver(vec!["b.jpg".into(), "c".into()]));
         assert_eq!(woken.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(arrivals.take(), (vec![PathBuf::from("a.jpg"), "b.jpg".into(), "c".into()], true));
-        assert_eq!(arrivals.take(), (vec![], true));
+        // Each launch's paths, in turn, with when they came.
+        let (launches, more) = arrivals.take();
+        assert!(more);
+        assert_eq!(
+            launches.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(),
+            [vec![PathBuf::from("a.jpg")], vec!["b.jpg".into(), "c".into()]]
+        );
+        assert!(start <= launches[0].0 && launches[0].0 <= launches[1].0 && launches[1].0 <= Instant::now());
+        assert!(arrivals.take().0.is_empty());
         // The window's moment is over.
         drop(inbound);
         assert_eq!(arrivals.take(), (vec![], false));
