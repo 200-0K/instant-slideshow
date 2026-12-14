@@ -48,12 +48,17 @@ jobs:
       - run: cargo fetch --locked
       # A clarification in about.toml whose file changed is only a warning,
       # and the crate's licences are then guessed from its files: stop.
+      # cargo-about knows neither the standard library nor the notices in
+      # rav1d's files, which packaging/program-notices.txt quotes from the
+      # rav1d commit that Cargo.lock pins.
       - name: THIRD-PARTY-NOTICES.txt
         shell: bash
         run: |
+          rav1d=$(sed -n 's|^source = "git+https://github.com/memorysafety/rav1d?rev=[0-9a-f]*#\([0-9a-f]*\)"$|\1|p' Cargo.lock)
+          if [ -z "$rav1d" ] || ! grep -qF "Commit:  $rav1d" packaging/program-notices.txt; then echo "::error::packaging/program-notices.txt is not written for the rav1d in Cargo.lock (README.md says how)"; exit 1; fi
           cargo about generate --frozen --fail -c packaging/about.toml -o THIRD-PARTY-NOTICES.txt packaging/about.hbs 2>&1 | tee about.log
           if grep -q WARN about.log; then echo "::error::cargo-about warned: see above"; exit 1; fi
-          cat fonts/Noto_Sans/OFL.txt >> THIRD-PARTY-NOTICES.txt
+          cat fonts/Noto_Sans/OFL.txt packaging/program-notices.txt >> THIRD-PARTY-NOTICES.txt
       - uses: actions/upload-artifact@v4
         with:
           name: third-party-notices

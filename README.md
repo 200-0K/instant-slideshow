@@ -253,7 +253,10 @@ GPL-3.0-or-later. See [LICENSE](LICENSE).
 Both packages hold `THIRD-PARTY-NOTICES.txt`: the licences of the Rust
 crates and fonts built into the program, which
 [cargo-about](https://github.com/EmbarkStudios/cargo-about) gathers as
-`packaging/about.toml` and `packaging/about.hbs` say. In the Windows zip,
+`packaging/about.toml` and `packaging/about.hbs` say, then those that
+cargo-about does not see (`packaging/program-notices.txt`): the Rust
+standard library's, and the notices in rav1d's files, such as its
+`x86inc.asm`'s. In the Windows zip,
 those of the two libraries next to the exe come first
 (`packaging/windows-notices.txt`): `libmpv-2.dll`, with where its
 corresponding source is and the licences of its parts, which do not all
@@ -291,6 +294,14 @@ build fails if `packaging/windows-notices.txt` does not name the pin, or
   DLL's `/rustc/…` paths.
 - **Vulkan loader:** set `VULKAN_LOADER_TAG` and `VULKAN_LOADER_COMMIT`
   (the tag's commit), and change both in the notices.
+- **rav1d:** its notices in `packaging/program-notices.txt` are for the
+  commit that `Cargo.toml` pins, and the notices job fails if they name
+  another. Redo them from the new commit's `src/ext/x86/x86inc.asm`,
+  `src/rust_api.rs` and the `src/x86/*.asm` its `build.rs` assembles.
+- **Rust:** CI builds with the stable Rust of the day, whose standard
+  library texts change little. Those in `packaging/program-notices.txt`
+  are from the release they name: compare its files and its
+  `library/Cargo.lock` with a newer release's now and then.
 - **Crates:** a crate under a licence that `packaging/about.toml` does not
   accept stops the build until it is looked at, and so does one whose
   licence file there no longer has the checksum given.
