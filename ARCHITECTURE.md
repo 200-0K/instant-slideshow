@@ -217,7 +217,8 @@ folder of the picture opened, where a planted `mpv-2.dll` or
 
 "Open with" on several selected files, and Enter on them, start the
 program once for each file, all within a moment. A launch given paths and
-no options first offers them over a named pipe of the user's own
+no options first offers them, made absolute (the window's current folder
+is not the launch's), over a named pipe of the user's own
 (`\\.\pipe\InstantSlideshow-<session>-<SID>`; under its default access
 rights other users' programs cannot write to it, and a launch hands over
 only to a window that runs as the same user, since any program may make a
@@ -430,8 +431,9 @@ common change has one place to start:
 - several paths on the command line, of which the first known to hold
   something to play opens, paths another launch handed over, only
   launches with nothing but paths handing them over, and `--last` and
-  `--serve` refusing them (`main.rs`), the hand-over's message
-  (`app/handoff.rs`), and why libmpv did not load (`media/mpv.rs`);
+  `--serve` refusing them (`main.rs`), the hand-over's message, its paths
+  made absolute (`app/handoff.rs`), and why libmpv did not load
+  (`media/mpv.rs`);
 - where the window opens (`app/place.rs`) and which character a key
   stands for in shortcuts;
 - restoring from a trash on another filesystem or mount, with the file's

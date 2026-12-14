@@ -94,14 +94,31 @@ fn decode(message: &[u8]) -> Vec<Vec<u16>> {
     units.split(|&u| u == 0).filter(|p| !p.is_empty()).map(<[u16]>::to_vec).collect()
 }
 
+/// What a launch hands over: its paths, made absolute here, as the window
+/// would read a relative one in its own current folder.  No disk is asked.
+#[cfg(any(windows, test))]
+fn message(paths: &[PathBuf]) -> Vec<u8> {
+    let wide: Vec<Vec<u16>> = paths.iter().map(|p| wide(&std::path::absolute(p).unwrap_or_else(|_| p.clone()))).collect();
+    encode(wide.iter().map(Vec::as_slice))
+}
+
+#[cfg(windows)]
+fn wide(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().collect()
+}
+
+#[cfg(all(test, not(windows)))]
+fn wide(path: &std::path::Path) -> Vec<u16> {
+    path.to_string_lossy().encode_utf16().collect()
+}
+
 /// Hand `paths` to a window that started a moment ago, or become that
 /// window.  `started` is when this launch started.
 #[cfg(windows)]
 pub fn begin(paths: &[PathBuf], started: Instant) -> Begin {
-    use std::os::windows::ffi::OsStrExt;
     let Some(name) = pipe::name() else { return Begin::Alone };
-    let wide: Vec<Vec<u16>> = paths.iter().map(|p| p.as_os_str().encode_wide().collect()).collect();
-    let message = encode(wide.iter().map(Vec::as_slice));
+    let message = message(paths);
     // Launches that start together may all find no window yet: the one
     // that makes the pipe first is it, and the others hand over to it.
     for _ in 0..2 {
@@ -383,6 +400,17 @@ mod tests {
         // Cut short or padded, it still yields whole paths only.
         assert_eq!(decode(&message[..message.len() - 1]), paths);
         assert_eq!(decode(&[message.as_slice(), &[0, 0, 0, 0, 7]].concat()), paths);
+    }
+
+    /// The window resolves a relative path in its own current folder, which
+    /// is not the launch's.
+    #[test]
+    fn a_launch_hands_over_its_paths_absolute() {
+        let here = std::env::current_dir().unwrap();
+        let elsewhere = here.join("x").join("a b.jpg");
+        let sent: Vec<PathBuf> =
+            decode(&message(&["b.jpg".into(), elsewhere.clone()])).iter().map(|p| String::from_utf16(p).unwrap().into()).collect();
+        assert_eq!(sent, [here.join("b.jpg"), elsewhere]);
     }
 
     #[test]
