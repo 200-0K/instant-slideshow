@@ -288,7 +288,12 @@ so positions mean the same file in both.
   that is there: a file that is there but cannot be opened stays, so the
   next scan cannot list it again and again, and so do the files of a folder
   whose drive was unplugged. A list keeps its missing files in their
-  places, as the window does; it changes when the list file does.
+  places, as the window does; it changes when the list file does. The
+  playlist remembers the 32 latest files it took out as gone, and position
+  saves and opens look for them, outside the lock: one that is back (the
+  window's Ctrl+Z, a restore from the trash, a move back) has the folder
+  scanned again, so it plays again within a few seconds. Only a file
+  there again counts, so a drive that cannot be reached starts no scan.
 - **Undo.** The server remembers its 20 latest deletes. Undo names one of
   them, so a client cannot restore anything else from the trash. The page
   keeps them too, and after an undo offers the one before. An undo that
@@ -315,13 +320,13 @@ so positions mean the same file in both.
 - **Rescans.** A folder opened again after five minutes, or a list file that
   changed, is read again in the background; the old playlist serves until
   the new one is swapped in. A playing page's position saves look for a
-  changed list file too, and rescan a folder where a file was found gone,
-  but leave rescans by age to opens: a big folder is not read every five
-  minutes while a phone plays it. A rescan that finds the same files in the
-  same order keeps the old playlist, so clients keep their version. One
-  during which a delete or undo began or finished is dropped, as its scan
-  may have read the folder before the file left or came back; the next open
-  scans again.
+  changed list file too, and rescan a folder where a file was found gone
+  or came back, but leave rescans by age to opens: a big folder is not
+  read every five minutes while a phone plays it. A rescan that finds the
+  same files in the same order keeps the old playlist, so clients keep
+  their version. One during which a delete or undo began or finished is
+  dropped, as its scan may have read the folder before the file left or
+  came back; the next open scans again.
 - **Access.** Every API call needs the token, given as `?k=`, the
   `X-Auth-Token` header or the cookie the page sets. Tokens are compared in
   constant time. Changes (POST) must carry a JSON body and must not come
@@ -457,10 +462,11 @@ common change has one place to start:
   them, a list keeping its missing files and read again when written, saves
   that change nothing writing nothing, a folder that is not there keeping
   its files, failed undos kept for another try, which rescans are swapped
-  in, and a big conversion waiting for its turn without a place, the newest
-  picture of a page going first, two pages on one address told apart, one
-  passed over twice going next, one it moved on from giving up the turn, and
-  conversions kept for a page asking again.
+  in, files found gone coming back once put back, and a big conversion
+  waiting for its turn without a place, the newest picture of a page going
+  first, two pages on one address told apart, one passed over twice going
+  next, one it moved on from giving up the turn, and conversions kept for a
+  page asking again.
 
 The window and the web page are checked by driving the real program. See
 BENCHMARKS.md for the scripted runs, which double as end-to-end tests.
