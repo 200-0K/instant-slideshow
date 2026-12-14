@@ -222,14 +222,25 @@ is not the launch's), over a named pipe of the user's own
 (`\\.\pipe\InstantSlideshow-<session>-<SID>`; under its default access
 rights other users' programs cannot write to it, and a launch hands over
 only to a window that runs as the same user, since any program may make a
-pipe of any name first); when a window takes them, the launch exits.
+pipe of any name first); when a window takes them, the launch exits,
+having let that window come to the front (`AllowSetForegroundWindow`).
 Otherwise it makes the pipe (the first to do so wins) and, for 3 s after
-it started, takes other launches' paths (`app/handoff.rs`): the window
-then opens what all of them together would, if its own path holds nothing
-to play, and otherwise notes the others as a drop of several does. Later
-launches open windows of their own, as before, and anything that fails
-leaves each launch to open its own. CI starts two launches of the zip's
-program to see the second hand over to the first.
+it started, takes other launches' paths (`app/handoff.rs`), each with when
+it came. Each is the user opening something: the window comes to the
+front, restored if minimised, and `Burst` (`app/mod.rs`) decides the rest.
+Launches within 0.5 s of each other, the window's own first among them,
+are one gesture and play one slideshow, the first of their paths that
+plays, so Explorer's several files change the window once at most. A path
+already on screen (the same file again, a file of the folder on screen, or
+the list on screen), matched as sessions are, so letter case aside on
+Windows, changes nothing. After a pause, a path that plays elsewhere
+opens, as a launch of its own would: the latest open wins, even after the
+user moved on. What cannot play, or plays elsewhere but did not open, is
+named in a note. Later launches open windows of their own, as before, and
+anything that fails leaves each launch to open its own. CI starts two
+launches of the zip's program, with two files of one folder and then with
+one file twice, to see the second hand over to the first, and the window
+take it in with nothing to open or say.
 
 **One settings file, many writers.** The window and the web server may run
 at the same time. Every change goes through `Store::edit`, a locked
@@ -429,10 +440,12 @@ common change has one place to start:
   folder checked within a time limit, and on Windows following a shortcut
   (`app/source.rs`);
 - several paths on the command line, of which the first known to hold
-  something to play opens, paths another launch handed over, only
-  launches with nothing but paths handing them over, and `--last` and
-  `--serve` refusing them (`main.rs`), the hand-over's message, its paths
-  made absolute (`app/handoff.rs`), and why libmpv did not load
+  something to play opens, only launches with nothing but paths handing
+  them over, and `--last` and `--serve` refusing them (`main.rs`), what
+  paths other launches handed over open and say: in bursts, again, on
+  screen, elsewhere, after the user moved on, unplayable, and in another
+  letter case on Windows (`app/mod.rs`), the hand-over's message, its
+  paths made absolute (`app/handoff.rs`), and why libmpv did not load
   (`media/mpv.rs`);
 - where the window opens (`app/place.rs`) and which character a key
   stands for in shortcuts;

@@ -196,7 +196,10 @@ jobs:
       #    sizes and codecs, whose memory must level off;
       #  - two launches with a file each, a moment apart, as Explorer's
       #    "Open with" on two files makes: the second must hand its file to
-      #    the first one's window and end.
+      #    the first one's window and end, and the window take it in with
+      #    nothing to open or say, as the file is of the slideshow it plays;
+      #    then the same with one file twice, as an impatient double click
+      #    makes.
       - name: Run the zip's program
         if: runner.os == 'Windows'
         shell: bash
@@ -245,20 +248,29 @@ jobs:
           try "a slide every 250 ms" --bench soak -s name "$run/media"
           check 'r.get("slides_shown", 0) >= 60' "too few slides shown"
           check 'r["rss_mb_end"] <= r["rss_mb_every_10s"][1] + 100' "memory grew by more than 100 MB after the first 10 s"
-          what="hand over"
-          echo "::group::$what"
-          "$run/instant-slideshow.exe" "$run/media/e_still.png" 2> "$run/first.txt" &
-          first=$!
-          for _ in $(seq 50); do grep -q 'taking the paths' "$run/first.txt" && break; sleep 0.1; done
-          status=0
-          timeout 20 "$run/instant-slideshow.exe" "$run/media/b_1280x720.mp4" 2> "$run/second.txt" || status=$?
-          taskkill //F //PID "$(cat "/proc/$first/winpid")" || true
-          wait "$first" || true
-          cat "$run/first.txt" "$run/second.txt"
-          echo "::endgroup::"
-          [ $status = 0 ] || fail "the second launch ended with status $status"
-          grep -q 'handed over to the window' "$run/second.txt" || fail "the second launch did not hand over"
-          grep -q 'paths from another launch: 1' "$run/first.txt" || fail "the first window took no paths"
+          # A launch of the file $1, then one of $2 once the first takes
+          # paths; the first's window is ended once it took them in.
+          hand_over() {
+            what="hand over $2 to $1"
+            echo "::group::$what"
+            "$run/instant-slideshow.exe" "$run/media/$1" 2> "$run/first.txt" &
+            first=$!
+            for _ in $(seq 50); do grep -q 'taking the paths' "$run/first.txt" && break; sleep 0.1; done
+            local status=0
+            timeout 20 "$run/instant-slideshow.exe" "$run/media/$2" 2> "$run/second.txt" || status=$?
+            for _ in $(seq 100); do grep -q 'paths handed over' "$run/first.txt" && break; sleep 0.1; done
+            taskkill //F //PID "$(cat "/proc/$first/winpid")" || true
+            wait "$first" || true
+            cat "$run/first.txt" "$run/second.txt"
+            echo "::endgroup::"
+            [ $status = 0 ] || fail "the second launch ended with status $status"
+            grep -q 'handed over to the window' "$run/second.txt" || fail "the second launch did not hand over"
+            grep -q 'paths from another launch: 1' "$run/first.txt" || fail "the first window took no paths"
+            grep -q 'paths handed over: 1, opening nothing new' "$run/first.txt" || fail "the window did not take the path in, or opened another slideshow"
+            if grep 'noting' "$run/first.txt"; then fail "the window noted something about a file it plays"; fi
+          }
+          hand_over e_still.png b_1280x720.mp4
+          hand_over e_still.png e_still.png
           exit $bad
 
   release:
