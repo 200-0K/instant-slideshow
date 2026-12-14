@@ -367,7 +367,8 @@ so positions mean the same file in both.
   four latest conversions (up to 64 MB) are kept, so a page asking again,
   another page, or the one-byte probe of a page asking why a picture did
   not load is answered without converting it again; a failure is kept only
-  for that probe. Converted pictures are served with byte ranges too. The
+  for that probe. One asked for while its conversion is under way waits
+  for that conversion rather than starting its own. Converted pictures are served with byte ranges too. The
   page preloads the next slide before the one before it, and loads a
   picture again once when it failed but the server sends it when asked
   why.

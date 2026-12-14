@@ -1069,10 +1069,16 @@ fn converted(path: &Path, format: Format, etag: &str, client: Client, probe: boo
     if let Some(c) = find(probe) {
         return Some(c);
     }
-    let c = match convert(path, format, client, || find(false).is_some()) {
+    // Kept (below) before it ends, so the conversion it may have waited
+    // for is found here.
+    let _converting = Converting::start(path, etag);
+    if let Some(c) = find(probe) {
+        return Some(c);
+    }
+    let c = match convert(path, format, client) {
         Ok(Some((body, ctype))) => Ok((Arc::from(body), ctype)),
-        // Its page moved on, or another page's conversion of it came first.
-        Ok(None) => return find(false),
+        // Its page moved on.
+        Ok(None) => return None,
         Err(e) => Err(e),
     };
     let mut kept = lock(&KEPT_CONVERSIONS);
@@ -1085,11 +1091,39 @@ fn converted(path: &Path, format: Format, etag: &str, client: Client, probe: boo
     Some(c)
 }
 
+/// The conversions under way, by file and ETag.  Two pages asking for one
+/// picture at once (two tabs, or a page and its probe) would otherwise
+/// both decode it: the turn of a big one passes on when its decode ends,
+/// before the picture is encoded and kept.
+static CONVERTING: (Mutex<Vec<(PathBuf, String)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+
+/// A conversion under way (see `CONVERTING`), until dropped.
+struct Converting(PathBuf, String);
+
+impl Converting {
+    /// Waits until no conversion of `path` as it is now (`etag`) is under
+    /// way, then marks this one as under way.
+    fn start(path: &Path, etag: &str) -> Converting {
+        let (under_way, ended) = &CONVERTING;
+        let same = |(p, e): &(PathBuf, String)| p == path && e == etag;
+        let mut list = ended.wait_while(lock(under_way), |l| l.iter().any(same)).unwrap_or_else(PoisonError::into_inner);
+        list.push((path.to_owned(), etag.to_owned()));
+        Converting(path.to_owned(), etag.to_owned())
+    }
+}
+
+impl Drop for Converting {
+    fn drop(&mut self) {
+        let (under_way, ended) = &CONVERTING;
+        lock(under_way).retain(|(p, e)| !(*p == self.0 && *e == self.1));
+        ended.notify_all();
+    }
+}
+
 /// Decode a picture browsers cannot show and encode it as JPEG (or PNG when
 /// it has transparency).  `None` when it was too big to convert beside
-/// another and, before its turn came, `client` moved on (see `big_turn`) or
-/// it was `done` for another.
-fn convert(path: &Path, format: Format, client: Client, done: impl Fn() -> bool) -> Result<Option<(Vec<u8>, &'static str)>, String> {
+/// another and, before its turn came, `client` moved on (see `big_turn`).
+fn convert(path: &Path, format: Format, client: Client) -> Result<Option<(Vec<u8>, &'static str)>, String> {
     let mut slot = Some(Turn::take());
     // A decode too big to run beside another waits for its turn without a
     // slot, so smaller pictures convert meanwhile, and then decodes in one.
@@ -1100,7 +1134,7 @@ fn convert(path: &Path, format: Format, client: Client, done: impl Fn() -> bool)
             return Go::Now(None);
         }
         drop(slot.take());
-        let Some(turn) = big_turn(client).filter(|_| !done()) else { return Go::NotNow };
+        let Some(turn) = big_turn(client) else { return Go::NotNow };
         slot.get_or_insert_with(Turn::take);
         Go::Now(Some(turn))
     };
@@ -1556,7 +1590,7 @@ mod tests {
         let big: Vec<_> = (0..CONVERSIONS)
             .map(|i| {
                 let path = crate::media::still::tests::big_header(dir.path(), &format!("{i}.jxl"));
-                std::thread::spawn(move || convert(&path, Format::Jxl, (None, None), || false).is_err())
+                std::thread::spawn(move || convert(&path, Format::Jxl, (None, None)).is_err())
             })
             .collect();
         std::thread::sleep(Duration::from_millis(300));
@@ -1564,7 +1598,7 @@ mod tests {
         let small = dir.path().join("small.tiff");
         image::RgbImage::new(8, 8).save(&small).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(convert(&small, Format::Tiff, (None, None), || false).map(|c| c.map(|(_, ctype)| ctype))));
+        std::thread::spawn(move || tx.send(convert(&small, Format::Tiff, (None, None)).map(|c| c.map(|(_, ctype)| ctype))));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok(Some("image/jpeg"))));
         drop(held);
         for b in big {
@@ -1667,13 +1701,29 @@ mod tests {
     }
 
     #[test]
-    fn a_big_picture_converted_meanwhile_is_not_converted_again() {
-        let _serial = crate::media::turn::Serial::new();
+    fn a_picture_another_page_is_converting_is_not_converted_again() {
         let dir = tempfile::tempdir().unwrap();
-        let path = crate::media::still::tests::big_header(dir.path(), "done.jxl");
-        // Another page's conversion of it came first: no decode, which would
-        // fail (the file is cut short).
-        assert_eq!(convert(&path, Format::Jxl, (None, None), || true).map(|c| c.is_some()), Ok(false));
+        let path = dir.path().join("twice.tiff");
+        std::fs::write(&path, b"not a picture").unwrap();
+        // Another page's conversion of it is under way.
+        let other = Converting::start(&path, "\"1\"");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let asked = path.clone();
+        let page = (Some(IpAddr::from([192, 168, 1, 43])), Some(2));
+        std::thread::spawn(move || tx.send(converted(&asked, Format::Tiff, "\"1\"", page, false).map(|c| c.map(|(_, ctype)| ctype))));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "it waits for that conversion");
+        // That one is kept as it ends: this page gets it, without a decode,
+        // which would fail.
+        lock(&KEPT_CONVERSIONS).push_back((path.clone(), "\"1\"".to_owned(), Ok((Arc::from(&b"jpeg"[..]), "image/jpeg"))));
+        drop(other);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Some(Ok("image/jpeg"))));
+        // A conversion of the file as it was, or of another file, does not
+        // hold one up.
+        let _other = Converting::start(&path, "\"1\"");
+        let elsewhere = dir.path().join("other.tiff");
+        image::RgbImage::new(8, 8).save(&elsewhere).unwrap();
+        assert_eq!(converted(&elsewhere, Format::Tiff, "\"1\"", page, false).map(|c| c.map(|(_, ctype)| ctype)), Some(Ok("image/jpeg")));
+        assert!(matches!(converted(&path, Format::Tiff, "\"2\"", page, false), Some(Err(_))));
     }
 
     #[test]
@@ -1688,7 +1738,7 @@ mod tests {
         for k in 0..4 {
             let path = crate::media::still::tests::big_header(dir.path(), &format!("{k}.jxl"));
             let tx = tx.clone();
-            std::thread::spawn(move || tx.send((k, convert(&path, Format::Jxl, phone, || false).map(|c| c.is_some()))));
+            std::thread::spawn(move || tx.send((k, convert(&path, Format::Jxl, phone).map(|c| c.is_some()))));
             std::thread::sleep(Duration::from_millis(100));
         }
         let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
