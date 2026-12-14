@@ -870,13 +870,15 @@ pub struct Navigator {
     /// Stepping past the last item goes to the first, and back.  Off while
     /// the scan may still find what comes next.
     pub wrap: bool,
+    /// The last step went back (see `onward`).
+    backward: bool,
 }
 
 const HISTORY_MAX: usize = 10_000;
 
 impl Navigator {
     pub fn new(mask: Mask) -> Navigator {
-        Navigator { current: None, back: Vec::new(), forward: Vec::new(), mask, hint: None, wrap: true }
+        Navigator { current: None, back: Vec::new(), forward: Vec::new(), mask, hint: None, wrap: true, backward: false }
     }
 
     fn usable(&self, c: &Collection, id: u32) -> bool {
@@ -899,10 +901,12 @@ impl Navigator {
         self.forward.clear();
         self.current = Some(id);
         self.hint = None;
+        self.backward = false;
     }
 
     /// Step forward; returns the new current item if it changed.
     pub fn next(&mut self, c: &Collection) -> Option<u32> {
+        self.backward = false;
         while let Some(id) = self.forward.pop() {
             if self.usable(c, id) {
                 if let Some(cur) = self.current {
@@ -929,6 +933,7 @@ impl Navigator {
 
     /// Step back; returns the new current item if it changed.
     pub fn prev(&mut self, c: &Collection) -> Option<u32> {
+        self.backward = true;
         while let Some(id) = self.back.pop() {
             if self.usable(c, id) {
                 if let Some(cur) = self.current {
@@ -947,6 +952,14 @@ impl Navigator {
         self.hint = self.hint.and_then(|h| h.checked_sub(1));
         self.current = Some(prev);
         Some(prev)
+    }
+
+    /// Step on from a slide that turned out not to be in the filter (a
+    /// still WebP under Animations): the way the last step went, forward
+    /// after a jump, or else the other way.  Returns the new current item,
+    /// None if nothing in the filter is found.
+    pub fn onward(&mut self, c: &Collection) -> Option<u32> {
+        if self.backward { self.prev(c).or_else(|| self.next(c)) } else { self.next(c).or_else(|| self.prev(c)) }
     }
 
     /// What `next` would show, without moving (for prefetching).
@@ -1255,6 +1268,32 @@ mod tests {
             .count();
         // Every time when both had the same key; now about one seed in four.
         assert!(adjacent < 10, "{adjacent} of 20");
+    }
+
+    #[test]
+    fn a_slide_that_turns_out_not_to_be_in_the_filter_is_stepped_past() {
+        let mut c = Collection::for_list(Sort::Native, 0);
+        c.apply(lines(&["/p/a.gif", "/p/b.webp", "/p/c.gif", "/p/d.jpg"]));
+        c.apply(Msg::Done);
+        let anim = 1 << Category::Animation as u8;
+        let [a, b, gif] = [0, 1, 2].map(|k| c.at_rank(k, 0xff).unwrap());
+        let mut nav = Navigator::new(anim);
+        // Stepped back onto a still WebP: on back, past it, and passed by
+        // forward again.
+        nav.jump(gif);
+        assert_eq!(nav.prev(&c), Some(b));
+        c.set_category(b, Category::Image);
+        assert_eq!(nav.onward(&c), Some(a));
+        assert_eq!(nav.next(&c), Some(gif));
+        // After a jump, forward; with nothing that way while the scan may
+        // find more, back.
+        nav.wrap = false;
+        nav.jump(gif);
+        c.set_category(gif, Category::Image);
+        assert_eq!(nav.onward(&c), Some(a));
+        // Nothing left in the filter: it stays.
+        c.set_category(a, Category::Image);
+        assert_eq!((nav.onward(&c), nav.current), (None, Some(a)));
     }
 
     #[test]

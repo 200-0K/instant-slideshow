@@ -398,6 +398,8 @@ impl Viewer {
     /// window exists.
     pub fn pump(&mut self, mut gfx: Option<&mut Gfx>, now: Instant) {
         let before = (self.src.coll.len(), self.src.coll.done);
+        // The slide on screen, while the filter shows it.
+        let inside = self.nav.current.filter(|&id| self.src.coll.matches(id, self.nav.mask));
         {
             let coll = &mut self.src.coll;
             self.backlog = self.src.inbox.drain(DRAIN_BUDGET, |m| coll.apply(m));
@@ -421,6 +423,15 @@ impl Viewer {
 
         for done in self.loader.poll().collect::<Vec<_>>() {
             self.on_decoded(done, gfx.as_deref_mut());
+        }
+        // A GIF, WebP or PNG on screen that turned out, read or decoded, not
+        // to be what the filter shows gives way to one that is.
+        if let Some(id) = inside
+            && self.nav.current == Some(id)
+            && !self.src.coll.matches(id, self.nav.mask)
+            && self.nav.onward(&self.src.coll).is_some()
+        {
+            self.went_to(now);
         }
         // A filter that shows nothing says so once the scan is done, as
         // choosing it does: also when a slideshow is continued with it.
@@ -1595,6 +1606,73 @@ pub mod tests {
         v.video = Some(Err("libmpv was not found".into()));
         assert_eq!(v.video_error(), None);
         assert_eq!(v.slide_due(), v.shown_at.map(|t| t + v.duration()));
+    }
+
+    /// Run the viewer's turns until `done` holds; false if it never does.
+    fn until(v: &mut Viewer, done: impl Fn(&Viewer) -> bool) -> bool {
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while !done(v) && Instant::now() < give_up {
+            v.pump(None, Instant::now());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        done(v)
+    }
+
+    const ANIMATIONS: u8 = 1 << Category::Animation as u8;
+
+    /// WebPs b (still) and c (animated), which both animate by their
+    /// names, among PNGs a and d to g.  Shown from e, they are not decoded
+    /// ahead.
+    fn animations() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.png", "d.png", "e.png", "f.png", "g.png"] {
+            image::GrayImage::new(8, 8).save(dir.path().join(name)).unwrap();
+        }
+        image::RgbaImage::new(4, 4).save(dir.path().join("b.webp")).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        std::fs::copy(fixtures.join("anim3.webp"), dir.path().join("c.webp")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_slide_the_filter_turns_out_not_to_show_gives_way_to_one_it_does() {
+        let dir = animations();
+        let mut v = viewer(dir.path(), Sort::Name, "e.png");
+        // Paused: the slide timer moves on from nothing.
+        v.paused = true;
+        shown(&mut v);
+        scanned(&mut v);
+        // Animations: the still WebP first, by its name, until it is read.
+        v.apply(Action::Filter(ANIMATIONS));
+        assert_eq!(name(&v), "b.webp");
+        assert!(until(&mut v, |v| name(v) == "c.webp"), "on {}", name(&v));
+        assert_eq!((v.position(), v.counter().as_str()), (Some(0), "1 / 1"));
+        // An animation the user is on stays.
+        for _ in 0..100 {
+            v.pump(None, Instant::now());
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(name(&v), "c.webp");
+
+        // Started over with that filter: the same.
+        let mut s = Session::new(dir.path().to_path_buf(), SourceKind::Folder, Sort::Name, 5.0, false);
+        s.filter = ANIMATIONS;
+        let mut v = Viewer::new(s, None, &Settings::default(), Arc::new(|| {}), (64, 64));
+        v.paused = true;
+        assert!(until(&mut v, |v| name(v) == "c.webp" && v.position() == Some(0)), "on {}", name(&v));
+
+        // Nothing else the filter shows: the slide stays, with no place, and
+        // says why.
+        std::fs::remove_file(dir.path().join("c.webp")).unwrap();
+        let mut v = viewer(dir.path(), Sort::Name, "e.png");
+        v.paused = true;
+        shown(&mut v);
+        scanned(&mut v);
+        v.apply(Action::Filter(ANIMATIONS));
+        assert_eq!(name(&v), "b.webp");
+        let told = |v: &Viewer| v.toast.as_ref().is_some_and(|(t, _)| t == "Animations: none found — 0 to show everything");
+        assert!(until(&mut v, told));
+        assert_eq!((name(&v), v.position(), v.counter().as_str()), ("b.webp".into(), None, "0"));
     }
 
     #[test]

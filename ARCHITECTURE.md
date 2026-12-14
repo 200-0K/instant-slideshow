@@ -75,7 +75,9 @@ browser. The one exception is the media filter: whether a GIF, WebP or
 PNG animates is in its headers, so while a filter shows images or animations
 but not both, `collection/probe.rs` reads them on a thread of its own and
 refiles what the extension guessed wrong (the web view, which needs the
-whole playlist at once, reads them eight at a time). For the same reason
+whole playlist at once, reads them eight at a time). A slide on screen that
+turns out, read or decoded, not to be what the filter shows gives way to the
+next one that is, the way the user was stepping. For the same reason
 camcorder `.mod` and `.ts` files are left out: Go modules, tracker music and
 TypeScript share those names, and only opening a file tells them apart (a
 cold scan of 48,000 TypeScript files took 70 ms, and 1 s when it looked
@@ -400,9 +402,9 @@ common change has one place to start:
 - the viewer keeping its slide, or its failure, across a rebuild, and the
   picture held before a video that opens, failed sharper decodes, vector
   zoom steps, which files count as failed, a deleted file that was already
-  gone, a held seek bar keeping the slide, a filter that shows nothing
-  saying so, and the counter placing no slide beyond its count
-  (`app/viewer.rs`), where a
+  gone, a held seek bar keeping the slide, a slide the filter turns out not
+  to show giving way, a filter that shows nothing saying so, and the
+  counter placing no slide beyond its count (`app/viewer.rs`), where a
   seek in a video lands and when one that stopped, at its end or short of
   it or in a slow seek, counts as ended, and the length it then shows
   (`app/video.rs`), and an animation waiting for its decoder
