@@ -123,3 +123,32 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
 THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+-- its other files, their copyright lines --------------------------------
+
+Files under the licence above that name other holders carry these
+lines (one for each holder):
+
+Copyright (c) 2009 Andreas Henriksson <andreas@fatal.se>
+Copyright (c) 2011 Andres Mejia
+Copyright (c) 2008 Anselm Strauss
+Copyright © 2025 ARJANEN Loïc Jean David
+Copyright (c) 2018 Grzegorz Antoniak (http://antoniak.org)
+Copyright (c) 2003-2007 Kees Zeelenberg
+Copyright (c) 2023-2024 Klara, Inc.
+Copyright (c) 2013 Konrad Kleine
+Copyright (c) 2011-2026 libarchive Project
+Copyright (c) 2013 Marek Kubica
+Copyright (c) 2016 Martin Matuska
+Copyright (c) 2011-2012,2014 Michihiro NAKAJIMA
+Copyright (c) 2010 Nokia Corporation and/or its subsidiary(-ies).
+Copyright (c) 2015 Okhotnikov Kirill
+Copyright (c) 2012 Ondrej Holy
+Copyright (c) 2006 Rudolf Marek SYSGO s.r.o.
+Copyright (c) 2009-2011 Sean Purcell
+Copyright (c) 2014 Sebastian Freundt
+Copyright (c) 1998, 2001 The NetBSD Foundation, Inc.
+Copyright (c) 2002 Thomas Moestl <tmm@FreeBSD.org>
+Copyright (c) 2003-2008 Tim Kientzle and Miklos Vajna
+Copyright (c) 2026 Tobias Stoeckmann
+Copyright (C) 2012-2014, Yann Collet.

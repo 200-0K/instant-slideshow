@@ -4,7 +4,7 @@ c-ares, in libmpv-2.dll
 
 Source:  https://github.com/c-ares/c-ares.git
 Commit:  49f14a21b73316c99f9eafdfd7d81290a9e51706, 7 December 2026
-Licence: MIT; one file BSD-3-Clause
+Licence: MIT; parts BSD-3-Clause, ISC-style and Unicode-3.0, as below
 
 -- LICENSE.md ------------------------------------------------------------
 
@@ -65,3 +65,66 @@ OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
 
 SPDX-License-Identifier: BSD-3-Clause
+
+-- src/lib/inet_net_pton.c, its notice -----------------------------------
+
+Copyright (c) 2012 by Gilles Chehade <gilles@openbsd.org>
+Copyright (c) 1996,1999 by Internet Software Consortium.
+
+Permission to use, copy, modify, and distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND INTERNET SOFTWARE CONSORTIUM DISCLAIMS
+ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL INTERNET SOFTWARE
+CONSORTIUM BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR
+PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS
+ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS
+SOFTWARE.
+
+SPDX-License-Identifier: MIT
+
+-- src/lib/inet_ntop.c, its notice ---------------------------------------
+
+Copyright (c) 2004 by Internet Systems Consortium, Inc. ("ISC")
+Copyright (c) 1996-1999 by Internet Software Consortium.
+
+Permission to use, copy, modify, and distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND ISC DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS.  IN NO EVENT SHALL ISC BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
+OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+SPDX-License-Identifier: MIT
+
+-- src/lib/str/ares_idnamap.c, its notice --------------------------------
+
+SPDX-FileCopyrightText: (C) The c-ares project and its contributors
+SPDX-FileCopyrightText: (C) Unicode, Inc.
+SPDX-License-Identifier: MIT AND Unicode-3.0
+
+Table data derived from the Unicode(R) Character Database,
+(C) Unicode, Inc., licensed under the UNICODE LICENSE V3
+(https://www.unicode.org/license.txt).
+
+The HarfBuzz section quotes that licence in full (its COPYING.unicode).
+
+-- its other files, their copyright lines --------------------------------
+
+Files under the licence above that name other holders carry these
+lines (one for each holder):
+
+Copyright (c) 2005, 2013 Dominick Meglio
+Copyright (C) 2011 by Ben Noordhuis <info@bnoordhuis.nl>
+Copyright (c) 2017 Christian Ammer
+Copyright (c) 2018 John Schember
+Copyright (c) 2023 Brad House
+Copyright (c) 2024 The c-ares project and its contributors

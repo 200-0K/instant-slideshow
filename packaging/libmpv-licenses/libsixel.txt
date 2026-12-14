@@ -122,3 +122,11 @@ License:
    This software is in the public domain. Where that dedication is not
    recognized, you are granted a perpetual, irrevocable license to copy
    and modify this file however you want.
+
+-- its other files, their copyright lines --------------------------------
+
+Files under the licence above that name other holders carry these
+lines (one for each holder):
+
+Copyright (c) 2014 kmiya@culti
+Copyright (c) 2021-2025 libsixel developers. See `AUTHORS`.

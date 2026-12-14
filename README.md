@@ -265,8 +265,8 @@ GPL-2.0-only file of ZVBI's among them), and `vulkan-1.dll`, the Khronos
 Vulkan loader, under Apache-2.0. Then come, from
 `packaging/libmpv-licenses/`, a section for each library built into
 `libmpv-2.dll`, with its source, commit, licence and copyright notices,
-and the long licence texts (GPL-2.0, LGPL, Apache-2.0, MPL-2.0) that the
-sections refer to.
+those of its files with other holders or terms, and the long licence
+texts (GPL-2.0, LGPL, Apache-2.0, MPL-2.0) that the sections refer to.
 
 Both libraries are pinned in `.github/workflows/ci.yml`, and the Windows
 build fails if `packaging/windows-notices.txt` does not name the pin, or
@@ -289,9 +289,11 @@ build fails if `packaging/windows-notices.txt` does not name the pin, or
   library, take the newest commit before the release's date (and check it
   against the library's version in `strings libmpv-2.dll`, where it has
   one), run `git diff OLD NEW -- FILES` on the files its section quotes,
-  and carry over what changed and the new commit. subrandr's crates come
-  from its `Cargo.lock`, and the Rust standard library's commit is in the
-  DLL's `/rustc/…` paths.
+  and carry over what changed and the new commit. Then look through the
+  headers of the files the new build compiles that the section does not
+  quote yet (`licensecheck -r --copyright`), for notices of other holders
+  or under other licences. subrandr's crates come from its `Cargo.lock`,
+  and the Rust standard library's commit is in the DLL's `/rustc/…` paths.
 - **Vulkan loader:** set `VULKAN_LOADER_TAG` and `VULKAN_LOADER_COMMIT`
   (the tag's commit), and change both in the notices.
 - **rav1d:** its notices in `packaging/program-notices.txt` are for the
