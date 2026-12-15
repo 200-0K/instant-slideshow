@@ -410,8 +410,11 @@ impl Viewer {
     /// the scan has found them all.
     fn through(&self) -> Option<f32> {
         let coll = &self.src.coll;
+        if !coll.done {
+            return None;
+        }
         let n = coll.count(self.nav.mask);
-        let p = self.position().filter(|&p| p < n && coll.done)?;
+        let p = self.position().filter(|&p| p < n)?;
         Some((p + 1) as f32 / n as f32)
     }
 
@@ -673,7 +676,7 @@ fn icon_button_sensing(ui: &mut egui::Ui, icon: Icon, tip: &str, sense: Sense) -
 /// An icon button that is greyed out and takes no click unless `enabled`.
 /// Returns whether it was clicked.
 fn icon_button_enabled(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool) -> bool {
-    ui.add_enabled_ui(enabled, |ui| icon_button(ui, icon, tip)).inner.clicked()
+    ui.add_enabled_ui(enabled, |ui| icon_button(ui, icon, tip).on_disabled_hover_text(tip)).inner.clicked()
 }
 
 /// An icon to go before a button's or a label's text.

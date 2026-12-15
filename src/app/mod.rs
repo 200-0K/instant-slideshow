@@ -294,10 +294,12 @@ enum Hit {
 /// What a left press turned out to be.
 #[derive(PartialEq, Debug)]
 enum Pressed {
-    /// A press on the picture: it steps back at once, or pans when zoomed.
-    /// Quick presses each step: a double click is no fullscreen, which a
-    /// user going back fast would get by mistake.
-    Picture,
+    /// A press on the picture steps back at once.  Quick presses each step:
+    /// a double click is no fullscreen, which a user going back fast would
+    /// get by mistake.
+    Back,
+    /// A press on the zoomed-in picture starts panning it.
+    Pan,
     /// Anything else, which the slideshow leaves alone.
     Other,
 }
@@ -1099,9 +1101,9 @@ impl App {
             Screen::Picker => None,
         };
         if button == MouseButton::Left {
-            match left_press(&mut self.last_click, zoomed.is_some(), Instant::now(), pos, hit, self.double_click) {
-                Pressed::Picture if zoomed == Some(true) => self.panning = self.cursor,
-                Pressed::Picture => self.run(Cmd::View(Action::Prev), event_loop),
+            match left_press(&mut self.last_click, zoomed, Instant::now(), pos, hit, self.double_click) {
+                Pressed::Pan => self.panning = self.cursor,
+                Pressed::Back => self.run(Cmd::View(Action::Prev), event_loop),
                 Pressed::Other => {}
             }
             return;
@@ -1243,20 +1245,25 @@ impl App {
 }
 
 /// A left press at `pos` (points) that hit `hit`, in the slideshow
-/// (`viewer`) or on the start screen.  Within the double-click time
+/// (`zoomed` says whether its picture is zoomed in) or on the start screen
+/// (None).  Within the double-click time
 /// `within` of the last press and close to it, it is the next of that
 /// press's burst: a burst that began on a control (or with a tap) does
 /// nothing here, however long it goes on, as what it was aimed at went
 /// away under it.  Otherwise a press on the picture steps back at once (or
 /// pans when zoomed in), however quick the one before.
-fn left_press(last: &mut Option<Click>, viewer: bool, at: Instant, pos: Option<egui::Pos2>, hit: Hit, within: Duration) -> Pressed {
+fn left_press(last: &mut Option<Click>, zoomed: Option<bool>, at: Instant, pos: Option<egui::Pos2>, hit: Hit, within: Duration) -> Pressed {
     let first = last.take().filter(|c| c.followed_by(at, pos, within));
     if first.is_some_and(|c| c.hit == Hit::Control) {
         *last = pos.map(|pos| Click { at, pos: Some(pos), hit: Hit::Control, away: false });
         return Pressed::Other;
     }
     *last = pos.map(|pos| Click { at, pos: Some(pos), hit, away: false });
-    if hit == Hit::Picture && viewer { Pressed::Picture } else { Pressed::Other }
+    match (zoomed, hit) {
+        (Some(true), Hit::Picture) => Pressed::Pan,
+        (Some(false), Hit::Picture) => Pressed::Back,
+        _ => Pressed::Other,
+    }
 }
 
 /// What a tap at `x` across a picture `width` wide asks for: back or on at
@@ -1976,8 +1983,7 @@ mod tests {
                         v.pump(None, at(ms));
                         let pos = Some(pos2(x, 200.0));
                         if !lands_away(&mut last, at(ms), pos, DOUBLE_CLICK)
-                            && left_press(&mut last, true, at(ms), pos, hit, DOUBLE_CLICK) == Pressed::Picture
-                            && v.view.zoom <= 1.0
+                            && left_press(&mut last, Some(v.view.zoom > 1.0), at(ms), pos, hit, DOUBLE_CLICK) == Pressed::Back
                         {
                             v.apply(Action::Prev);
                         }
@@ -1989,12 +1995,12 @@ mod tests {
                         let nowhere = lands_away(&mut last, at(ms), pos, DOUBLE_CLICK);
                         assert_eq!(!nowhere, reaches, "row {row} at {ms} ms");
                         if !nowhere {
-                            left_press(&mut last, true, at(ms), pos, Control, DOUBLE_CLICK);
+                            left_press(&mut last, Some(false), at(ms), pos, Control, DOUBLE_CLICK);
                         }
                         end = at(ms);
                     }
                     StartScreen(ms, x) => {
-                        assert_eq!(left_press(&mut last, false, at(ms), Some(pos2(x, 200.0)), Control, DOUBLE_CLICK), Pressed::Other);
+                        assert_eq!(left_press(&mut last, None, at(ms), Some(pos2(x, 200.0)), Control, DOUBLE_CLICK), Pressed::Other);
                         end = at(ms);
                     }
                     Clicked(cmd) => {

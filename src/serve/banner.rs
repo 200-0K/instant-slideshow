@@ -55,10 +55,11 @@ struct Found {
     left_out: Vec<Network>,
 }
 
-/// Guesses the reach from the adapter's name, as nothing else tells a VPN
-/// or a virtual switch from a Wi-Fi card.  A Hyper-V external switch keeps
-/// the real network's address and counts as the network.
-fn reach(ip: Ipv4Addr, name: &str) -> Reach {
+/// Guesses the reach from the address, whether the link is point-to-point
+/// (a tunnel, on Linux and macOS), and the adapter's name, as nothing else
+/// tells a VPN or a virtual switch from a Wi-Fi card.  A Hyper-V external
+/// switch keeps the real network's address and counts as the network.
+fn reach(ip: Ipv4Addr, name: &str, p2p: bool) -> Reach {
     let name = name.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
     let starts = |words: &[&str]| words.iter().any(|w| name.starts_with(w));
@@ -70,7 +71,8 @@ fn reach(ip: Ipv4Addr, name: &str) -> Reach {
         Reach::Virtual
     } else if (a == 100 && (64..128).contains(&b)) || has(&["tailscale", "zerotier"]) || name.starts_with("zt") {
         Reach::Mesh
-    } else if has(&["vpn", "wireguard", "nordlynx", "mullvad", "proton", "fortinet", "globalprotect", "pangp", "anyconnect"])
+    } else if p2p
+        || has(&["vpn", "wireguard", "nordlynx", "mullvad", "proton", "fortinet", "globalprotect", "pangp", "anyconnect"])
         || starts(&["wg", "tun", "tap", "utun", "ppp", "ipsec"])
     {
         Reach::Tunnel
@@ -82,8 +84,8 @@ fn reach(ip: Ipv4Addr, name: &str) -> Reach {
 /// Nearest reach first, then the default route's network, then private
 /// addresses.  Lists the networks a phone may come in from (the nearest
 /// kind found, and meshes) and leaves out VPN tunnels and virtual adapters.
-fn sort(found: Vec<(Ipv4Addr, String)>, default: Option<Ipv4Addr>) -> Found {
-    let mut all: Vec<_> = found.into_iter().map(|(ip, name)| (reach(ip, &name), ip, name)).collect();
+fn sort(found: Vec<(Ipv4Addr, String, bool)>, default: Option<Ipv4Addr>) -> Found {
+    let mut all: Vec<_> = found.into_iter().map(|(ip, name, p2p)| (reach(ip, &name, p2p), ip, name)).collect();
     all.sort_by_key(|&(reach, ip, _)| (reach, Some(ip) != default, !ip.is_private()));
     let limit = all.first().map_or(Reach::Lan, |n| n.0).max(Reach::Mesh);
     let mut all: Vec<_> = all.into_iter().map(|(reach, ip, name)| Network { address: ip.to_string(), name, reach }).collect();
@@ -92,15 +94,16 @@ fn sort(found: Vec<(Ipv4Addr, String)>, default: Option<Ipv4Addr>) -> Found {
 }
 
 /// This computer's IPv4 addresses on networks that are up, with the names
-/// of their adapters.
-fn lan_hosts() -> Vec<(Ipv4Addr, String)> {
+/// of their adapters and whether they are point-to-point links.
+fn lan_hosts() -> Vec<(Ipv4Addr, String, bool)> {
     let all = if_addrs::get_if_addrs().unwrap_or_default();
     all.into_iter()
-        .filter_map(|i| match i.addr {
-            // Point-to-point links are VPN tunnels and the like, which a
-            // phone on the same Wi-Fi cannot reach.
-            IfAddr::V4(ref a) if i.is_oper_up() && !i.is_p2p() && !a.ip.is_loopback() && !a.ip.is_link_local() => Some((a.ip, i.name)),
-            _ => None,
+        .filter_map(|i| {
+            let p2p = i.is_p2p();
+            match i.addr {
+                IfAddr::V4(ref a) if i.is_oper_up() && !a.ip.is_loopback() && !a.ip.is_link_local() => Some((a.ip, i.name, p2p)),
+                _ => None,
+            }
         })
         .collect()
 }
@@ -255,7 +258,10 @@ mod tests {
     use super::*;
 
     fn found(hosts: &[(&str, &str)], default: &str) -> Found {
-        let hosts = hosts.iter().map(|(ip, name)| (ip.parse().unwrap(), (*name).to_owned())).collect();
+        // Linux's and macOS's tunnels (a "tun" or "wg" in the tests) say
+        // they are point-to-point.
+        let p2p = |name: &str| ["tailscale0", "wg0", "tun0"].contains(&name);
+        let hosts = hosts.iter().map(|(ip, name)| (ip.parse().unwrap(), (*name).to_owned(), p2p(name))).collect();
         sort(hosts, default.parse().ok())
     }
 
@@ -285,12 +291,13 @@ mod tests {
                 ("192.168.122.1", "virbr0"),
                 ("100.64.1.2", "tailscale0"),
                 ("10.0.0.5", "eth0"),
+                ("10.8.0.6", "tun0"),
                 ("192.168.1.20", "wlan0"),
             ],
             "192.168.1.20",
         );
         assert_eq!(names(&linux.shown), ["wlan0", "eth0", "tailscale0"]);
-        assert_eq!(names(&linux.left_out), ["docker0", "virbr0"]);
+        assert_eq!(names(&linux.left_out), ["tun0", "docker0", "virbr0"]);
 
         // A Hyper-V external switch is the real network.
         let bridged = found(&[("192.168.1.50", "vEthernet (External)"), ("8.8.4.4", "public")], "");
