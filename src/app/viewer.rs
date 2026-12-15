@@ -982,13 +982,12 @@ impl Viewer {
             self.activity = now;
         }
         match a {
-            Action::Next => {
-                if !self.step(true, now) && !self.src.coll.done {
+            // While the scan runs, there may be no neighbour yet: a resumed
+            // slide it has not reached has none either way.
+            Action::Next | Action::Prev => {
+                if !self.step(a == Action::Next, now) && !self.src.coll.done {
                     self.toast("Still looking for more…");
                 }
-            }
-            Action::Prev => {
-                self.step(false, now);
             }
             Action::First => self.jump_rank(0),
             Action::Last => self.jump_rank(coll.count(mask).saturating_sub(1)),

@@ -47,10 +47,13 @@ impl Viewer {
         } else {
             // Only a picture that is on screen may be held for the next.
             self.last_drawn = None;
-            // A message is no picture either: once "Loading…" shows, the
-            // next slides of a held arrow key show it at once too.
-            self.blank_since.get_or_insert(now);
-            self.draw_message(ui, rect, now);
+            // Still loading: once "Loading…" shows, the next slides of a
+            // held arrow key show it at once too.
+            if self.draw_message(ui, rect, now) {
+                self.blank_since.get_or_insert(now);
+            } else {
+                self.blank_since = None;
+            }
         }
         let alpha = self.chrome_alpha(now);
         if alpha > 0.0 {
@@ -166,9 +169,10 @@ impl Viewer {
 
     /// Text in place of a picture: loading, failed, empty, no video support.
     /// The screen is left blank for a moment rather than flash "Loading…"
-    /// before a quick decode.
-    fn draw_message(&self, ui: &egui::Ui, rect: Rect, now: Instant) {
+    /// before a quick decode.  Returns whether the slide is still loading.
+    fn draw_message(&self, ui: &egui::Ui, rect: Rect, now: Instant) -> bool {
         let coll = &self.src.coll;
+        let mut loading = false;
         let (title, detail) = match self.nav.current {
             Some(id) => {
                 let name = coll.name(id).to_owned();
@@ -179,9 +183,10 @@ impl Viewer {
                 } else if self.current_video().is_some_and(|v| v.no_video) {
                     (name, "Sound only".to_owned())
                 } else if now >= self.blank_until() {
+                    loading = true;
                     (name, "Loading…".to_owned())
                 } else {
-                    return;
+                    return true;
                 }
             }
             None if coll.done && coll.count(self.nav.mask) == 0 && !coll.is_empty() => {
@@ -197,6 +202,7 @@ impl Viewer {
         for (at, galley) in message_layout(p, rect, title, detail) {
             p.galley(at, galley, Color32::PLACEHOLDER);
         }
+        loading
     }
 
     fn top_bar(&mut self, ctx: &egui::Context, rect: Rect, alpha: f32, out: &mut Vec<Cmd>, win: WinState) {
