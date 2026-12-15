@@ -260,8 +260,8 @@ struct Click {
 
 impl Click {
     /// A burst whose rest goes nowhere, wherever the pointer is: at `at`
-    /// what lay under the pointer went away, as the window moved or a
-    /// dialog over it closed (see `away`).
+    /// what lay under the pointer went away, as a dialog over it closed
+    /// (see `away`).
     fn nowhere(at: Instant) -> Click {
         Click { at, pos: None, hit: Hit::Control, away: true }
     }
@@ -1307,7 +1307,7 @@ fn took_away(last: &mut Option<Click>, moved: bool) {
 /// The click `last` remembers closed the menu or list it was in, as a
 /// choice in one does: the choice is gone from under the pointer.  A press
 /// beside the menu that only closed it (`Hit::Window`) leaves the picture
-/// there, and may begin a double click.
+/// there, for the next press to step back as usual.
 fn closed_menu(last: &mut Option<Click>) {
     if last.as_ref().is_some_and(|c| c.hit == Hit::Control) {
         took_away(last, false);

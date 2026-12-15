@@ -47,11 +47,10 @@ impl Viewer {
         } else {
             // Only a picture that is on screen may be held for the next.
             self.last_drawn = None;
-            if self.draw_message(ui, rect, now) {
-                self.blank_since = None;
-            } else {
-                self.blank_since.get_or_insert(now);
-            }
+            // A message is no picture either: once "Loading…" shows, the
+            // next slides of a held arrow key show it at once too.
+            self.blank_since.get_or_insert(now);
+            self.draw_message(ui, rect, now);
         }
         let alpha = self.chrome_alpha(now);
         if alpha > 0.0 {
@@ -166,9 +165,9 @@ impl Viewer {
     }
 
     /// Text in place of a picture: loading, failed, empty, no video support.
-    /// Returns false when it drew nothing: the screen is left blank for a
-    /// moment rather than flash "Loading…" before a quick decode.
-    fn draw_message(&self, ui: &egui::Ui, rect: Rect, now: Instant) -> bool {
+    /// The screen is left blank for a moment rather than flash "Loading…"
+    /// before a quick decode.
+    fn draw_message(&self, ui: &egui::Ui, rect: Rect, now: Instant) {
         let coll = &self.src.coll;
         let (title, detail) = match self.nav.current {
             Some(id) => {
@@ -182,7 +181,7 @@ impl Viewer {
                 } else if now >= self.blank_until() {
                     (name, "Loading…".to_owned())
                 } else {
-                    return false;
+                    return;
                 }
             }
             None if coll.done && coll.count(self.nav.mask) == 0 && !coll.is_empty() => {
@@ -198,7 +197,6 @@ impl Viewer {
         for (at, galley) in message_layout(p, rect, title, detail) {
             p.galley(at, galley, Color32::PLACEHOLDER);
         }
-        true
     }
 
     fn top_bar(&mut self, ctx: &egui::Context, rect: Rect, alpha: f32, out: &mut Vec<Cmd>, win: WinState) {
@@ -252,29 +250,28 @@ impl Viewer {
                     self.duration_control(ui, out);
                     // Buttons for what the keys do, where there is room.
                     let buttons = inner.width() >= BUTTONS_BAR;
+                    let mut act = |ui: &mut egui::Ui, icon, tip, enabled, action| {
+                        if icon_button_enabled(ui, icon, tip, enabled) {
+                            out.push(Cmd::View(action));
+                        }
+                    };
                     if buttons {
                         ui.add_space(6.0);
                         // Always in its place, lit only with something to
                         // undo, so a quick second click on Delete never lands
                         // on it.
-                        if super::ops::CAN_RESTORE && icon_button_enabled(ui, Icon::Undo, "Undo delete (Ctrl+Z)", !self.undo.is_empty()) {
-                            out.push(Cmd::View(Action::Undo));
+                        if super::ops::CAN_RESTORE {
+                            act(ui, Icon::Undo, "Undo delete (Ctrl+Z)", !self.undo.is_empty(), Action::Undo);
                         }
                         let tip = if cfg!(windows) { "Move to the Recycle Bin (Del)" } else { "Move to the Trash (Del)" };
-                        if icon_button_enabled(ui, Icon::Delete, tip, self.nav.current.is_some()) {
-                            out.push(Cmd::View(Action::Delete));
-                        }
+                        act(ui, Icon::Delete, tip, self.nav.current.is_some(), Action::Delete);
                         ui.add_space(6.0);
-                        if icon_button(ui, Icon::Next, "Next (Right arrow)").clicked() {
-                            out.push(Cmd::View(Action::Next));
-                        }
+                        act(ui, Icon::Next, "Next (Right arrow)", true, Action::Next);
                     }
                     let (play, tip) = if self.paused { (Icon::Play, "Play (Space)") } else { (Icon::Pause, "Pause (Space)") };
-                    if icon_button(ui, play, tip).clicked() {
-                        out.push(Cmd::View(Action::TogglePause));
-                    }
-                    if buttons && icon_button(ui, Icon::Prev, "Previous (Left arrow)").clicked() {
-                        out.push(Cmd::View(Action::Prev));
+                    act(ui, play, tip, true, Action::TogglePause);
+                    if buttons {
+                        act(ui, Icon::Prev, "Previous (Left arrow)", true, Action::Prev);
                     }
                     ui.add_space(12.0);
                     self.title(ui);
@@ -761,10 +758,12 @@ pub fn paint_icon(p: &egui::Painter, icon: Icon, m: Pos2, c: Color32) {
         Icon::Prev | Icon::Next => {
             // A triangle against a bar, pointing the way it goes.
             let d = if matches!(icon, Icon::Next) { 1.0 } else { -1.0 };
-            let tip = vec2(d * 3.5, 0.0);
-            p.add(egui::Shape::convex_polygon(vec![m + vec2(-d * 5.0, -6.0), m + tip, m + vec2(-d * 5.0, 6.0)], c, Stroke::NONE));
-            let x = d * 5.0;
-            p.rect_filled(Rect::from_min_max(m + vec2(x.min(x + d * 2.0), -6.0), m + vec2(x.max(x + d * 2.0), 6.0)), CornerRadius::ZERO, c);
+            p.add(egui::Shape::convex_polygon(
+                vec![m + vec2(-d * 5.0, -6.0), m + vec2(d * 3.5, 0.0), m + vec2(-d * 5.0, 6.0)],
+                c,
+                Stroke::NONE,
+            ));
+            p.rect_filled(Rect::from_center_size(m + vec2(d * 6.0, 0.0), vec2(2.0, 12.0)), CornerRadius::ZERO, c);
         }
         Icon::Delete => {
             // A bin: lid, handle, and a body with two ribs.

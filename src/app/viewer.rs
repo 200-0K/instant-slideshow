@@ -812,9 +812,7 @@ impl Viewer {
         // or frames until this one has a picture (from wherever it was, see
         // `adopt`): stepping fast must not evict it and leave the screen
         // black.
-        if let Some(held) = self.last_drawn.filter(|&l| !self.has_picture(cur) && !keep.contains(&l)) {
-            keep.push(held);
-        }
+        keep.extend(self.last_drawn.filter(|_| !self.has_picture(cur)));
         let stale: Vec<u32> = self.players.keys().copied().filter(|&id| !keep.contains(&id)).collect();
         for id in stale {
             if let Some(p) = self.players.remove(&id) {
@@ -995,8 +993,7 @@ impl Viewer {
             Action::First => self.jump_rank(0),
             Action::Last => self.jump_rank(coll.count(mask).saturating_sub(1)),
             Action::Skip(n) => {
-                let from = self.position();
-                let at = from.unwrap_or(0) as i64 + n;
+                let at = self.position().unwrap_or(0) as i64 + n;
                 let last = coll.count(mask).saturating_sub(1) as i64;
                 self.jump_rank(at.clamp(0, last.max(0)) as usize);
             }

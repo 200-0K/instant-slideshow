@@ -7,7 +7,8 @@ use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::Path;
 
 use if_addrs::IfAddr;
-use qrcode::{Color, EcLevel, QrCode};
+use qrcode::render::{Renderer, unicode::Dense1x2};
+use qrcode::{EcLevel, QrCode};
 
 pub(super) struct Facts<'a> {
     pub host: &'a str,
@@ -25,7 +26,7 @@ pub(super) fn print(facts: &Facts) {
         sort(lan_hosts(), default_route())
     } else {
         let address = if facts.host.contains(':') { format!("[{}]", facts.host) } else { facts.host.to_owned() };
-        Found { shown: vec![Network { address, name: String::new(), reach: Reach::Lan }], left_out: Vec::new() }
+        Found { shown: vec![Network { address, name: String::new() }], left_out: Vec::new() }
     };
     print!("{}", text(facts, &out, &found));
 }
@@ -46,13 +47,13 @@ enum Reach {
 struct Network {
     address: String,
     name: String,
-    reach: Reach,
 }
 
 /// The addresses to list, likeliest first, and those left out.
 struct Found {
     shown: Vec<Network>,
-    left_out: Vec<Network>,
+    /// Their adapters' names.
+    left_out: Vec<String>,
 }
 
 /// Guesses the reach from the address, whether the link is point-to-point
@@ -69,7 +70,7 @@ fn reach(ip: Ipv4Addr, name: &str, p2p: bool) -> Reach {
         || (name.starts_with("veth") && !name.starts_with("vethernet"))
     {
         Reach::Virtual
-    } else if (a == 100 && (64..128).contains(&b)) || has(&["tailscale", "zerotier"]) || name.starts_with("zt") {
+    } else if (a == 100 && (64..128).contains(&b)) || has(&["tailscale", "zerotier"]) || starts(&["zt"]) {
         Reach::Mesh
     } else if p2p
         || has(&["vpn", "wireguard", "nordlynx", "mullvad", "proton", "fortinet", "globalprotect", "pangp", "anyconnect"])
@@ -88,9 +89,11 @@ fn sort(found: Vec<(Ipv4Addr, String, bool)>, default: Option<Ipv4Addr>) -> Foun
     let mut all: Vec<_> = found.into_iter().map(|(ip, name, p2p)| (reach(ip, &name, p2p), ip, name)).collect();
     all.sort_by_key(|&(reach, ip, _)| (reach, Some(ip) != default, !ip.is_private()));
     let limit = all.first().map_or(Reach::Lan, |n| n.0).max(Reach::Mesh);
-    let mut all: Vec<_> = all.into_iter().map(|(reach, ip, name)| Network { address: ip.to_string(), name, reach }).collect();
-    let left_out = all.split_off(all.partition_point(|n| n.reach <= limit));
-    Found { shown: all, left_out }
+    let left_out = all.split_off(all.partition_point(|n| n.0 <= limit));
+    Found {
+        shown: all.into_iter().map(|(_, ip, name)| Network { address: ip.to_string(), name }).collect(),
+        left_out: left_out.into_iter().map(|n| n.2).collect(),
+    }
 }
 
 /// This computer's IPv4 addresses on networks that are up, with the names
@@ -202,7 +205,7 @@ fn text(f: &Facts, out: &Out, found: &Found) -> String {
         }
     }
     if !found.left_out.is_empty() {
-        let names = found.left_out.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(", ");
+        let names = found.left_out.join(", ");
         let _ = writeln!(s, "  {}", out.paint(GREY, &format!("Left out (VPN and virtual adapters): {names}")));
     }
     let key = f.token_file.map_or_else(|| "set by --token".to_owned(), |p| p.display().to_string());
@@ -232,25 +235,10 @@ fn qr(link: &str, colour: bool) -> Option<Vec<String>> {
     if width > MAX_QR {
         return None;
     }
-    let colors = code.to_colors();
-    let on = if colour { Color::Dark } else { Color::Light };
-    let inside = QUIET..QUIET + width;
-    let drawn = |x: usize, y: usize| {
-        let c = if inside.contains(&x) && inside.contains(&y) { colors[(y - QUIET) * width + x - QUIET] } else { Color::Light };
-        c == on
-    };
-    let size = width + 2 * QUIET;
-    let rows = (0..size).step_by(2).map(|y| {
-        (0..size)
-            .map(|x| match (drawn(x, y), drawn(x, y + 1)) {
-                (true, true) => '█',
-                (true, false) => '▀',
-                (false, true) => '▄',
-                (false, false) => ' ',
-            })
-            .collect()
-    });
-    Some(rows.collect())
+    // The renderer draws its "dark" pixels with blocks.
+    let (dark, light) = if colour { (Dense1x2::Dark, Dense1x2::Light) } else { (Dense1x2::Light, Dense1x2::Dark) };
+    let text = Renderer::<Dense1x2>::new(&code.to_colors(), width, QUIET as u32).dark_color(dark).light_color(light).build();
+    Some(text.lines().map(str::to_owned).collect())
 }
 
 #[cfg(test)]
@@ -283,7 +271,7 @@ mod tests {
             "10.185.7.57",
         );
         assert_eq!(names(&windows.shown), ["Ethernet", "Tailscale"]);
-        assert_eq!(names(&windows.left_out), ["wgpia0", "vEthernet (Default Switch)", "vEthernet (WSL (Hyper-V firewall))"]);
+        assert_eq!(windows.left_out, ["wgpia0", "vEthernet (Default Switch)", "vEthernet (WSL (Hyper-V firewall))"]);
 
         let linux = found(
             &[
@@ -297,7 +285,7 @@ mod tests {
             "192.168.1.20",
         );
         assert_eq!(names(&linux.shown), ["wlan0", "eth0", "tailscale0"]);
-        assert_eq!(names(&linux.left_out), ["tun0", "docker0", "virbr0"]);
+        assert_eq!(linux.left_out, ["tun0", "docker0", "virbr0"]);
 
         // A Hyper-V external switch is the real network.
         let bridged = found(&[("192.168.1.50", "vEthernet (External)"), ("8.8.4.4", "public")], "");
@@ -308,7 +296,7 @@ mod tests {
     fn with_only_a_vpn_or_virtual_adapters_lists_the_nearest() {
         let vpn = found(&[("172.29.160.1", "vEthernet (WSL)"), ("10.8.0.2", "wg0")], "");
         assert_eq!(names(&vpn.shown), ["wg0"]);
-        assert_eq!(names(&vpn.left_out), ["vEthernet (WSL)"]);
+        assert_eq!(vpn.left_out, ["vEthernet (WSL)"]);
         let virtual_only = found(&[("172.17.0.1", "docker0")], "");
         assert_eq!(names(&virtual_only.shown), ["docker0"]);
         assert!(found(&[], "").shown.is_empty());
@@ -326,7 +314,10 @@ mod tests {
             // The margin is light: blank with colours, solid without.
             let margin = if colour { ' ' } else { '█' };
             assert!(rows[0].chars().all(|c| c == margin));
+            let (last, rows) = rows.split_last().unwrap();
             assert!(rows.iter().all(|r| r.starts_with(margin) && r.ends_with(margin)));
+            // The last line's lower half is past the code.
+            assert!(last.chars().all(|c| c == if colour { ' ' } else { '▀' }));
         }
         assert!(qr(&"x".repeat(400), true).is_none());
     }
