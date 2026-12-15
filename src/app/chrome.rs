@@ -24,6 +24,9 @@ const SCRUBBER_HEIGHT: f32 = 64.0;
 const ACCENT: Color32 = Color32::from_rgb(90, 160, 255);
 /// A top bar narrower than this leaves the order and filter to the menu.
 const COMPACT_BAR: f32 = 640.0;
+/// Below this width (points) the top bar has no Previous, Next, Delete and
+/// Undo buttons: the keys and the menu still do all four.
+const BUTTONS_BAR: f32 = 480.0;
 /// Room kept between a message and the window's sides and foot.
 const MESSAGE_MARGIN: f32 = 12.0;
 
@@ -247,9 +250,31 @@ impl Viewer {
                             .on_hover_text("Order: a change keeps the picture on screen");
                     }
                     self.duration_control(ui, out);
+                    // Buttons for what the keys do, where there is room.
+                    let buttons = inner.width() >= BUTTONS_BAR;
+                    if buttons {
+                        ui.add_space(6.0);
+                        // Always in its place, lit only with something to
+                        // undo, so a quick second click on Delete never lands
+                        // on it.
+                        if super::ops::CAN_RESTORE && icon_button_enabled(ui, Icon::Undo, "Undo delete (Ctrl+Z)", !self.undo.is_empty()) {
+                            out.push(Cmd::View(Action::Undo));
+                        }
+                        let tip = if cfg!(windows) { "Move to the Recycle Bin (Del)" } else { "Move to the Trash (Del)" };
+                        if icon_button_enabled(ui, Icon::Delete, tip, self.nav.current.is_some()) {
+                            out.push(Cmd::View(Action::Delete));
+                        }
+                        ui.add_space(6.0);
+                        if icon_button(ui, Icon::Next, "Next (Right arrow)").clicked() {
+                            out.push(Cmd::View(Action::Next));
+                        }
+                    }
                     let (play, tip) = if self.paused { (Icon::Play, "Play (Space)") } else { (Icon::Pause, "Pause (Space)") };
                     if icon_button(ui, play, tip).clicked() {
                         out.push(Cmd::View(Action::TogglePause));
+                    }
+                    if buttons && icon_button(ui, Icon::Prev, "Previous (Left arrow)").clicked() {
+                        out.push(Cmd::View(Action::Prev));
                     }
                     ui.add_space(12.0);
                     self.title(ui);
@@ -618,6 +643,10 @@ pub enum Icon {
     Folder,
     List,
     Picture,
+    Prev,
+    Next,
+    Delete,
+    Undo,
 }
 
 /// A flat button with a drawn icon (crisp at any scale, no font needed).
@@ -639,6 +668,17 @@ fn icon_button_sensing(ui: &mut egui::Ui, icon: Icon, tip: &str, sense: Sense) -
     }
     paint_icon(ui.painter(), icon, rect.center(), if lit { Color32::WHITE } else { Color32::from_gray(215) });
     resp
+}
+
+/// An icon button that is greyed out and takes no click unless `enabled`.
+/// Returns whether it was clicked.
+fn icon_button_enabled(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool) -> bool {
+    if enabled {
+        return icon_button(ui, icon, tip).clicked();
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(32.0, 28.0), Sense::hover());
+    paint_icon(ui.painter(), icon, rect.center(), Color32::from_gray(90));
+    false
 }
 
 /// An icon to go before a button's or a label's text.
@@ -719,6 +759,34 @@ pub fn paint_icon(p: &egui::Painter, icon: Icon, m: Pos2, c: Color32) {
             );
             p.line(vec![m + vec2(-5.0, 3.5), m + vec2(-1.5, -0.5), m + vec2(1.5, 2.5), m + vec2(3.0, 1.0), m + vec2(5.0, 3.5)], st);
             p.circle_filled(m + vec2(3.0, -2.5), 1.3, c);
+        }
+        Icon::Prev | Icon::Next => {
+            // A triangle against a bar, pointing the way it goes.
+            let d = if matches!(icon, Icon::Next) { 1.0 } else { -1.0 };
+            let tip = vec2(d * 3.5, 0.0);
+            p.add(egui::Shape::convex_polygon(vec![m + vec2(-d * 5.0, -6.0), m + tip, m + vec2(-d * 5.0, 6.0)], c, Stroke::NONE));
+            let x = d * 5.0;
+            p.rect_filled(Rect::from_min_max(m + vec2(x.min(x + d * 2.0), -6.0), m + vec2(x.max(x + d * 2.0), 6.0)), CornerRadius::ZERO, c);
+        }
+        Icon::Delete => {
+            // A bin: lid, handle, and a body with two ribs.
+            p.line_segment([m + vec2(-6.5, -4.5), m + vec2(6.5, -4.5)], st);
+            p.line(vec![m + vec2(-2.0, -4.5), m + vec2(-2.0, -6.5), m + vec2(2.0, -6.5), m + vec2(2.0, -4.5)], st);
+            p.line(vec![m + vec2(-5.0, -4.5), m + vec2(-4.0, 7.0), m + vec2(4.0, 7.0), m + vec2(5.0, -4.5)], st);
+            for x in [-1.5, 1.5] {
+                p.line_segment([m + vec2(x, -2.0), m + vec2(x, 4.5)], st);
+            }
+        }
+        Icon::Undo => {
+            // An arrow back to the left that comes round from below.
+            p.line(vec![m + vec2(-3.0, -5.5), m + vec2(-6.5, -2.0), m + vec2(-3.0, 1.5)], st);
+            let mut arc = vec![m + vec2(-6.5, -2.0)];
+            arc.extend((0..=12).map(|k| {
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * k as f32 / 12.0;
+                m + vec2(1.5 + 4.0 * a.cos(), 2.0 + 4.0 * a.sin())
+            }));
+            arc.push(m + vec2(-3.5, 6.0));
+            p.line(arc, st);
         }
     }
 }

@@ -130,7 +130,10 @@ Moving the mouse, or stepping through the slides yourself (arrow keys,
 clicks, the wheel), shows the controls; they stay while the pointer is on
 them. The counter in the top bar says where you are and how many there
 are, and a line along the bar's bottom edge shows how far through you are.
-The controls include a button back to the start screen, the seek bar for
+The controls include a button back to the start screen, buttons for
+Previous, Play or Pause and Next, Delete (to the Recycle Bin or Trash) and
+Undo (lit while there is a delete to undo; in a window too narrow for
+them, the menu has Delete and Undo), the seek bar for
 videos (the slide stays while its handle is held, and a video plays to its
 end from where it is put), the slide time (click it for a choice, or scroll
 over it), the order and what to show, and a menu with the actions above and
