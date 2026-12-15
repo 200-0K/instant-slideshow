@@ -40,6 +40,7 @@ src/
     texture.rs       GPU textures, freed only between frames
     bench.rs         scripted runs for BENCHMARKS.md (hidden --bench)
   serve.rs           --serve: tiny_http server for assets/web_ui.html
+  serve/banner.rs    what --serve prints: links by reach, QR code
 build.rs             the Windows exe's icon and name (assets/icon.ico)
 packaging/           the packages' third-party notices (see README.md)
 ```

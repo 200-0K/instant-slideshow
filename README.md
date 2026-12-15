@@ -153,12 +153,14 @@ go back or on. Tap the middle to show the controls, and again to pause.
 instant-slideshow --serve [--port 8765] [--host 0.0.0.0] [--token SECRET]
 ```
 
-The server prints a link such as `http://192.168.1.20:8765/?k=…`; a computer
-on several networks (a VPN, say) gets one per network, named after its
-adapter. On Windows, started from a shortcut, it opens a console window for
-it; closing that window stops the server. Open the link on your phone's
-network, then pick a slideshow (of two with the same name, each shows the
-folder it is in):
+The server prints a link such as `http://192.168.1.20:8765/?k=…`, and in a
+terminal also a QR code of it to scan with the phone's camera. The home
+network (Wi-Fi or Ethernet) comes first, even when a VPN holds the default
+route; Tailscale and ZeroTier addresses follow, and VPN tunnels and virtual
+adapters (WSL, Hyper-V, Docker) are only named. On Windows, started from a
+shortcut, it opens a console window for it; closing that window stops the
+server. Open the link on a phone on the same network, then pick a slideshow
+(of two with the same name, each shows the folder it is in):
 
 - Tap the left or right third of the screen, or swipe, to go back or
   forward; tap the middle to pause. On a computer, the arrow keys, Space
