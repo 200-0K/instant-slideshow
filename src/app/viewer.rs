@@ -167,9 +167,6 @@ pub struct Viewer {
     pub blank_since: Option<Instant>,
     pub paused: bool,
     paused_elapsed: Duration,
-    /// When a click on the picture steps back, once no second click has
-    /// made it a double click (see `step_back_at`).
-    pub back_at: Option<Instant>,
     pub view: View,
     /// Centre of the area the slide is laid out in, from the last frame
     /// (zooming about the pointer needs it).
@@ -238,7 +235,6 @@ impl Viewer {
             blank_since: None,
             paused: false,
             paused_elapsed: Duration::ZERO,
-            back_at: None,
             view: View { zoom: 1.0, ..View::default() },
             stage_center: None,
             activity: now,
@@ -474,10 +470,6 @@ impl Viewer {
             self.dirty = true;
         }
 
-        if self.back_at.is_some_and(|t| now >= t) {
-            self.back_at = None;
-            self.step(false, now);
-        }
         if let Some(due) = self.slide_due()
             && now >= due
         {
@@ -501,9 +493,6 @@ impl Viewer {
         let mut d: Option<Instant> = None;
         let mut at = |t: Instant| d = Some(d.map_or(t, |x| x.min(t)));
         if let Some(t) = self.slide_due() {
-            at(t);
-        }
-        if let Some(t) = self.back_at {
             at(t);
         }
         if let Some(p) = self.nav.current.and_then(|id| self.players.get(&id))
@@ -577,8 +566,6 @@ impl Viewer {
     /// Bookkeeping after the current slide changed.
     fn went_to(&mut self, now: Instant) {
         self.shown_at = None;
-        // A click's step back was meant for the slide it was made on.
-        self.back_at = None;
         self.seek_drag = None;
         self.nav_at = now;
         self.view = View { zoom: 1.0, ..View::default() };
@@ -708,11 +695,10 @@ impl Viewer {
         }
     }
 
-    /// When the slide timer moves on.  Not while a click's step back waits
-    /// (the click was made on this slide), nor while the scrubber or the
-    /// seek bar's handle is held.
+    /// When the slide timer moves on.  Not while the scrubber or the seek
+    /// bar's handle is held.
     fn slide_due(&self) -> Option<Instant> {
-        if self.paused || self.scrub.is_some() || self.seek_drag.is_some() || self.back_at.is_some() {
+        if self.paused || self.scrub.is_some() || self.seek_drag.is_some() {
             return None;
         }
         let id = self.nav.current?;
@@ -748,34 +734,8 @@ impl Viewer {
         moved.is_some()
     }
 
-    /// Step back at `at`, for a click on the picture that may yet turn out
-    /// to be the first of a double click: then the app calls it off
-    /// (`back_at`), and the slide, its video and its clock stay as they
-    /// were.  One still waiting is taken now: the click after it was no
-    /// double click.
-    pub fn step_back_at(&mut self, at: Instant) {
-        self.take_back(Instant::now());
-        self.back_at = Some(at);
-    }
-
-    /// Take a click's step back still waiting, now: another step comes
-    /// after it, and the user asked for both.
-    fn take_back(&mut self, now: Instant) {
-        if self.back_at.take().is_some() {
-            self.step(false, now);
-        }
-    }
-
-    /// Where a click's step back still waiting goes, if it moves.
-    fn back_to(&self) -> Option<u32> {
-        self.back_at?;
-        self.nav.peek_prev(&self.src.coll)
-    }
-
-    /// Go to the slide at `rank`, a place of its own: a click's step back
-    /// still waiting is called off.  The slide on screen stays as it is.
+    /// Go to the slide at `rank`.  The slide on screen stays as it is.
     fn jump_rank(&mut self, rank: usize) {
-        self.back_at = None;
         let mask = self.nav.mask;
         let n = self.src.coll.count(mask);
         if n == 0 {
@@ -1018,26 +978,24 @@ impl Viewer {
         self.dirty = true;
         let coll = &self.src.coll;
         let mask = self.nav.mask;
-        // A click on the picture whose step back still waits, in case it
-        // is the first of a double click, asked for that step: a move goes
-        // as if it had been taken.
+        // A move the user makes shows the controls for a moment, with the
+        // counter: where they are, and how many are left.
+        if matches!(a, Action::Next | Action::Prev | Action::First | Action::Last | Action::Skip(_) | Action::JumpRank(_)) {
+            self.activity = now;
+        }
         match a {
             Action::Next => {
-                // Back and on again: the slide stays as it is.
-                if self.back_to().is_some() {
-                    self.back_at = None;
-                } else if !self.step(true, now) && !self.src.coll.done {
+                if !self.step(true, now) && !self.src.coll.done {
                     self.toast("Still looking for more…");
                 }
             }
             Action::Prev => {
-                self.take_back(now);
                 self.step(false, now);
             }
             Action::First => self.jump_rank(0),
             Action::Last => self.jump_rank(coll.count(mask).saturating_sub(1)),
             Action::Skip(n) => {
-                let from = self.back_to().and_then(|id| coll.rank(id, mask)).or_else(|| self.position());
+                let from = self.position();
                 let at = from.unwrap_or(0) as i64 + n;
                 let last = coll.count(mask).saturating_sub(1) as i64;
                 self.jump_rank(at.clamp(0, last.max(0)) as usize);
@@ -1474,38 +1432,6 @@ pub mod tests {
         assert!(most > 4.0 && most * most * 1920.0 * 1080.0 <= VECTOR_PIXELS * 1.001);
         // A 4K screen gets fewer doublings.
         assert!(vector_scale(4.0, (3840, 2160)) < 3.0);
-    }
-
-    #[test]
-    fn a_click_waiting_to_step_back_holds_the_slide_timer_and_goes_with_its_slide() {
-        let dir = folder();
-        let mut v = viewer(dir.path(), Sort::Name, "b.png");
-        shown(&mut v);
-        // The slide's time runs out while the click waits: the click wins.
-        let due = v.slide_due().expect("a slide timer");
-        v.step_back_at(due + Duration::from_millis(100));
-        v.pump(None, due);
-        assert_eq!(name(&v), "b.png");
-        v.pump(None, due + Duration::from_millis(100));
-        assert_eq!(name(&v), "a.png");
-        // Another step meanwhile goes after it: back again is two back,
-        // and on again leaves the slide as it was, clock and all.
-        scanned(&mut v);
-        let t = Instant::now();
-        v.step_back_at(t + Duration::from_millis(400));
-        v.apply(Action::Prev);
-        assert_eq!(name(&v), "b.png");
-        shown(&mut v);
-        let clock = v.shown_at;
-        v.step_back_at(t + Duration::from_millis(400));
-        v.apply(Action::Next);
-        v.pump(None, t + Duration::from_secs(1));
-        assert_eq!((name(&v).as_str(), v.shown_at), ("b.png", clock));
-        // A jump to a place of its own calls it off.
-        v.step_back_at(t + Duration::from_millis(400));
-        v.apply(Action::JumpRank(2));
-        v.pump(None, t + Duration::from_secs(1));
-        assert_eq!(name(&v), "c.png");
     }
 
     #[test]

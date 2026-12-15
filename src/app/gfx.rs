@@ -85,6 +85,16 @@ impl Gfx {
             .map_err(|e| format!("OpenGL {version} on {renderer} cannot draw it ({e}). A graphics driver update may help."))?;
 
         let egui = egui::Context::default();
+        // Inter for the controls and messages, before egui's own fonts and
+        // the system's (for names in other scripts), which fill its gaps.
+        egui.add_font(egui::epaint::text::FontInsert::new(
+            "Inter",
+            egui::FontData::from_static(include_bytes!("../../fonts/Inter/Inter-Regular.ttf")),
+            vec![egui::epaint::text::InsertFontFamily {
+                family: egui::FontFamily::Proportional,
+                priority: egui::epaint::text::FontPriority::Highest,
+            }],
+        ));
         let input = egui_winit::State::new(
             egui.clone(),
             egui::ViewportId::ROOT,

@@ -94,8 +94,7 @@ again as the scan finds them.
 **The event loop sleeps.** `App::about_to_wait` gathers the next moment
 anything changes on its own and sleeps until then, or until input or a
 worker result arrives through the event proxy. The candidates are the slide
-timer, an animation frame, the controls fading, a click on the picture
-waiting to be sure it is no double-click, and egui's own requests. A
+timer, an animation frame, the controls fading, and egui's own requests. A
 paused or idle slideshow draws nothing. Nothing waits inside the loop
 either: file dialogs run on a thread of their own, owned by the window so
 they stay in front of it, and their answer comes back as a command
@@ -381,7 +380,9 @@ so positions mean the same file in both.
   why.
 
 The page is `assets/web_ui.html`, one self-contained file compiled into the
-binary with `include_str!`; the font comes from `fonts/` the same way, and
+binary with `include_str!`; its font (Noto Sans) comes from `fonts/` the
+same way, as does the window's (Inter, ahead of egui's fonts and the
+system's, which fill in other scripts), and
 so does `assets/keepawake.mp4` (and `.webm`), a tiny silent video the page
 plays to keep a phone's screen on where the Wake Lock API is missing (it
 needs https).
@@ -446,15 +447,15 @@ common change has one place to start:
   it or in a slow seek, counts as ended, and the length it then shows
   (`app/video.rs`), and an animation waiting for its decoder
   (`app/slides.rs`);
-- presses and what follows them, as a table: a double-click leaving the
-  slide, its clock and its pause as they were, also after a press that
-  only brought the window to the front or closed a menu; a single click
-  stepping back once, after the double-click time, or at once when
-  another move comes first; a burst of presses or taps that began on
+- presses and what follows them, as a table: each click on the picture
+  stepping back at once, quick ones too (a double click is no fullscreen,
+  which a user going back fast would get by mistake), but not after a
+  press that only brought the window to the front or closed a menu; a
+  burst of presses or taps that began on
   a control (Continue, a menu item, the fullscreen button, the bar) doing
   nothing however long, also when the window moved under it; and the rest
   of a burst going nowhere once its click took away what it hit: the
-  window moved (also by a double-click on the picture), another screen, a
+  window moved, another screen, a
   recent row removed, a menu, list or the scrubber closed, or a dialog
   closed over the window (`app/mod.rs`);
 - the controls taking the pointer only where they are drawn, a tap

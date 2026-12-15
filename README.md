@@ -99,7 +99,7 @@ it cannot play is named in a note.
 | Input | Action |
 | --- | --- |
 | Right arrow, right click, wheel down | Next slide |
-| Left arrow, left click, wheel up | Previous slide (a click waits a moment, in case it is a double-click; on Windows, the double-click speed set for the mouse) |
+| Left arrow, left click, wheel up | Previous slide (each click at once, however quick) |
 | Space, middle click | Pause or resume |
 | Home / End | First / last slide |
 | Page Up / Page Down | 100 slides back / forward |
@@ -111,7 +111,7 @@ it cannot play is named in a note.
 | `M` | Mute video |
 | Delete, Ctrl+Z | Move to the Recycle Bin or Trash; undo |
 | Ctrl+C | Copy the picture (a video's path) |
-| `F`, F11, double-click | Fullscreen, and leave it; the slide stays as it was, a video included |
+| `F`, F11, double-click on the top bar | Fullscreen, and leave it; the slide stays as it was, a video included |
 | Esc | Close the scrubber or a menu, leave fullscreen, or go back to the start screen |
 | Ctrl+O | Start screen |
 | Ctrl+Q, Ctrl+W | Quit |
@@ -126,8 +126,11 @@ USB sticks, memory cards and network drives have no Recycle Bin on Windows:
 there, Delete asks before it deletes the file for good, which cannot be
 undone.
 
-Moving the mouse shows the controls; they stay while the pointer is on
-them. They include a button back to the start screen, the seek bar for
+Moving the mouse, or stepping through the slides yourself (arrow keys,
+clicks, the wheel), shows the controls; they stay while the pointer is on
+them. The counter in the top bar says where you are and how many there
+are, and a line along the bar's bottom edge shows how far through you are.
+The controls include a button back to the start screen, the seek bar for
 videos (the slide stays while its handle is held, and a video plays to its
 end from where it is put), the slide time (click it for a choice, or scroll
 over it), the order and what to show, and a menu with the actions above and
@@ -239,8 +242,10 @@ program on a Windows machine, with Mesa's software OpenGL standing in for
 a graphics card: a picture and a video must each reach their first frame,
 a short video must keep playing round, and 30 s of fast stepping through
 videos of several sizes must leave memory level. To try a commit, open its
-run on the Actions tab and download the zip from the **Artifacts** section
-at the bottom of the run's page. To publish a release, push a tag such as
+run on the Actions tab and download `instant-slideshow-windows-x86_64` from
+the **Artifacts** section at the bottom of the run's page: a zip of the
+program's folder (the Linux one holds the tarball, which keeps the program
+executable). To publish a release, push a tag such as
 `v2.0.0`: once the tests pass, both packages are attached to a GitHub
 release. See `.github/workflows/ci.yml`.
 

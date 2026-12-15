@@ -203,6 +203,12 @@ impl Viewer {
         strip(ctx, Id::unique("top-bar"), bar, |ui| {
             ui.set_opacity(alpha);
             ui.painter().rect_filled(bar, CornerRadius::ZERO, Color32::from_black_alpha(170));
+            // How far through the slideshow, at a glance, beside the counter.
+            if let Some(f) = self.through() {
+                let y = bar.bottom() - 1.0;
+                let line = [pos2(bar.left(), y), pos2(bar.left() + bar.width() * f, y)];
+                ui.painter().line_segment(line, Stroke::new(2.0, ACCENT.gamma_multiply(0.9)));
+            }
             // The bar's empty space moves the window, like a title bar, but
             // not a fullscreen one: Windows would slide it off its monitor.
             // It is no place for Tab to stop.
@@ -379,6 +385,15 @@ impl Viewer {
     /// things could not be read.  Just the count for a slide with no place
     /// among them yet: one the filter does not show, or a saved place the
     /// scan has not counted up to.
+    /// How far through the slideshow the slide on screen is (0 to 1), once
+    /// the scan has found them all.
+    fn through(&self) -> Option<f32> {
+        let coll = &self.src.coll;
+        let n = coll.count(self.nav.mask);
+        let p = self.position().filter(|&p| p < n && coll.done)?;
+        Some((p + 1) as f32 / n as f32)
+    }
+
     pub fn counter(&self) -> String {
         let coll = &self.src.coll;
         let n = coll.count(self.nav.mask);

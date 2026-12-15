@@ -58,7 +58,7 @@ jobs:
           if [ -z "$rav1d" ] || ! grep -qF "Commit:  $rav1d" packaging/program-notices.txt; then echo "::error::packaging/program-notices.txt is not written for the rav1d in Cargo.lock (README.md says how)"; exit 1; fi
           cargo about generate --frozen --fail -c packaging/about.toml -o THIRD-PARTY-NOTICES.txt packaging/about.hbs 2>&1 | tee about.log
           if grep -q WARN about.log; then echo "::error::cargo-about warned: see above"; exit 1; fi
-          cat fonts/Noto_Sans/OFL.txt packaging/program-notices.txt >> THIRD-PARTY-NOTICES.txt
+          cat fonts/Noto_Sans/OFL.txt fonts/Inter/OFL.txt packaging/program-notices.txt >> THIRD-PARTY-NOTICES.txt
       - uses: actions/upload-artifact@v4
         with:
           name: third-party-notices
@@ -183,9 +183,18 @@ jobs:
           done
           exit $bad
 
+      # What to download from the run's page.  GitHub zips every artifact,
+      # so on Windows it is the program's folder itself: one zip with the
+      # program in it, not a zip in a zip.  On Linux it is the tarball, as
+      # GitHub's zip would lose the program's executable bit.
       - uses: actions/upload-artifact@v4
         with:
           name: instant-slideshow-${{ matrix.name }}
+          path: ${{ runner.os == 'Windows' && format('instant-slideshow-{0}/', matrix.name) || format('instant-slideshow-{0}.tar.gz', matrix.name) }}
+      # The archive for a release.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
           path: |
             instant-slideshow-*.tar.gz
             instant-slideshow-*.zip
@@ -288,6 +297,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:

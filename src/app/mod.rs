@@ -294,9 +294,9 @@ enum Hit {
 /// What a left press turned out to be.
 #[derive(PartialEq, Debug)]
 enum Pressed {
-    /// The second press of a double click on the picture: fullscreen.
-    Double,
-    /// A first press on the picture: it steps back, or pans when zoomed.
+    /// A press on the picture: it steps back at once, or pans when zoomed.
+    /// Quick presses each step: a double click is no fullscreen, which a
+    /// user going back fast would get by mistake.
     Picture,
     /// Anything else, which the slideshow leaves alone.
     Other,
@@ -1094,32 +1094,24 @@ impl App {
     /// A press of `button` that hit `hit`.
     fn on_press(&mut self, button: MouseButton, hit: Hit, event_loop: &ActiveEventLoop) {
         let pos = self.cursor.map(|c| self.points(c));
-        let v = match &mut self.screen {
-            Screen::Viewer(v) => Some(&mut **v),
+        let zoomed = match &self.screen {
+            Screen::Viewer(v) => Some(v.view.zoom > 1.0),
             Screen::Picker => None,
         };
         if button == MouseButton::Left {
-            let zoomed = v.as_ref().is_some_and(|v| v.view.zoom > 1.0);
-            match left_press(&mut self.last_click, v, Instant::now(), pos, hit, self.double_click) {
-                Pressed::Double => self.run(Cmd::Fullscreen, event_loop),
-                Pressed::Picture if zoomed => self.panning = self.cursor,
-                _ => {}
+            match left_press(&mut self.last_click, zoomed.is_some(), Instant::now(), pos, hit, self.double_click) {
+                Pressed::Picture if zoomed == Some(true) => self.panning = self.cursor,
+                Pressed::Picture => self.run(Cmd::View(Action::Prev), event_loop),
+                Pressed::Other => {}
             }
             return;
         }
-        // Another button between two left presses makes them no double
-        // click.
+        // Another button between two left presses makes them no burst.
         self.last_click = None;
-        // As with the left button, a press on a control calls off a step
-        // still waiting, and one that only brought the window to the
-        // front or closed a menu does nothing more.
-        match (hit, v) {
-            (Hit::Picture, Some(_)) => {}
-            (Hit::Control, Some(v)) => {
-                v.back_at = None;
-                return;
-            }
-            _ => return,
+        // As with the left button, a press that only brought the window to
+        // the front or closed a menu does nothing more.
+        if hit != Hit::Picture || zoomed.is_none() {
+            return;
         }
         let action = match button {
             MouseButton::Back => Some(Action::Prev),
@@ -1250,58 +1242,21 @@ impl App {
     }
 }
 
-/// A left press at `pos` (points) that hit `hit`, on the slideshow `v` or
-/// on the start screen, as the slideshow takes it.  Within the double-click
-/// time `within` of the last press and close to it, it is the second of a
-/// double click.  On the picture, that toggles fullscreen and leaves the
-/// slide as it is, video and clock included, whether the first press hit
-/// the picture or only brought the window to the front or closed a menu;
-/// the rest of the burst goes nowhere, as the window moved under it.  A
-/// burst that began on a control (or with a tap) does nothing here, however
-/// long it goes on.
-///
-/// A single press on the picture steps back, but only once `within` has
-/// passed, so that a double click never shows the slide before for a
-/// moment and then starts this one over.  Zoomed in, it pans instead.  A
-/// press on a control calls off a step still waiting: the user has moved
-/// on.
-fn left_press(
-    last: &mut Option<Click>,
-    v: Option<&mut Viewer>,
-    at: Instant,
-    pos: Option<egui::Pos2>,
-    hit: Hit,
-    within: Duration,
-) -> Pressed {
+/// A left press at `pos` (points) that hit `hit`, in the slideshow
+/// (`viewer`) or on the start screen.  Within the double-click time
+/// `within` of the last press and close to it, it is the next of that
+/// press's burst: a burst that began on a control (or with a tap) does
+/// nothing here, however long it goes on, as what it was aimed at went
+/// away under it.  Otherwise a press on the picture steps back at once (or
+/// pans when zoomed in), however quick the one before.
+fn left_press(last: &mut Option<Click>, viewer: bool, at: Instant, pos: Option<egui::Pos2>, hit: Hit, within: Duration) -> Pressed {
     let first = last.take().filter(|c| c.followed_by(at, pos, within));
-    match (first.map(|c| c.hit), v) {
-        (Some(Hit::Control), _) => {
-            *last = pos.map(|pos| Click { at, pos: Some(pos), hit: Hit::Control, away: false });
-            Pressed::Other
-        }
-        (Some(_), Some(v)) if hit != Hit::Control => {
-            v.back_at = None;
-            // Fullscreen moves the window under the pointer.
-            *last = Some(Click::nowhere(at));
-            Pressed::Double
-        }
-        (_, v) => {
-            *last = pos.map(|pos| Click { at, pos: Some(pos), hit, away: false });
-            match (hit, v) {
-                (Hit::Picture, Some(v)) => {
-                    if v.view.zoom <= 1.0 {
-                        v.step_back_at(at + within);
-                    }
-                    Pressed::Picture
-                }
-                (Hit::Control, Some(v)) => {
-                    v.back_at = None;
-                    Pressed::Other
-                }
-                _ => Pressed::Other,
-            }
-        }
+    if first.is_some_and(|c| c.hit == Hit::Control) {
+        *last = pos.map(|pos| Click { at, pos: Some(pos), hit: Hit::Control, away: false });
+        return Pressed::Other;
     }
+    *last = pos.map(|pos| Click { at, pos: Some(pos), hit, away: false });
+    if hit == Hit::Picture && viewer { Pressed::Picture } else { Pressed::Other }
 }
 
 /// What a tap at `x` across a picture `width` wide asks for: back or on at
@@ -1880,29 +1835,6 @@ mod tests {
     /// system's.
     const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
-    #[test]
-    fn a_double_click_leaves_the_slide_its_clock_and_its_pause() {
-        let dir = folder();
-        let mut v = viewer(dir.path(), Sort::Name, "b.png");
-        shown(&mut v);
-        for paused in [false, true] {
-            if paused {
-                v.apply(Action::TogglePause);
-            }
-            let mut last = None;
-            let (clock, elapsed) = (v.shown_at, v.paused_elapsed());
-            let t = Instant::now();
-            assert_eq!(left_press(&mut last, Some(&mut v), t, Some(pos2(300.0, 200.0)), Hit::Picture, DOUBLE_CLICK), Pressed::Picture);
-            // Nothing moves while a second click may still come.
-            v.pump(None, t + DOUBLE_CLICK / 2);
-            assert_eq!(name(&v), "b.png");
-            let second = left_press(&mut last, Some(&mut v), t + DOUBLE_CLICK / 2, Some(pos2(302.0, 201.0)), Hit::Picture, DOUBLE_CLICK);
-            assert_eq!(second, Pressed::Double);
-            v.pump(None, t + DOUBLE_CLICK * 3);
-            assert_eq!((name(&v).as_str(), v.shown_at, v.paused_elapsed(), v.paused), ("b.png", clock, elapsed, paused));
-        }
-    }
-
     /// Something the user does, at a time (ms) after the first.
     enum Input {
         /// A left press at x (y is 200) that hit this, in the slideshow.
@@ -1929,126 +1861,112 @@ mod tests {
     }
 
     #[test]
-    fn presses_step_back_or_go_fullscreen_as_the_user_meant() {
+    fn presses_step_back_as_the_user_meant() {
         use Hit::{Control, Picture, Window};
         use Input::{Aimed, Answer, Clicked, ClosedMenu, Do, Press, StartScreen, Tap, TapControl};
         let dir = folder();
         for (name, grey) in [("d.png", 60), ("e.png", 180)] {
             image::GrayImage::from_pixel(256, 256, image::Luma([grey])).save(dir.path().join(name)).unwrap();
         }
-        // From the slide shown, what the inputs leave on screen, and
-        // whether they toggled fullscreen.
+        // From the slide shown, what the inputs leave on screen.
         #[rustfmt::skip]
-        let table: Vec<(&str, Vec<Input>, &str, bool)> = vec![
-            ("d.png", vec![Press(Picture, 0, 300.0)], "c.png", false),
-            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 302.0)], "d.png", true),
-            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 500.0)], "b.png", false),
-            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 500, 300.0)], "b.png", false),
-            // Another move while the click waits: as if it had stepped at once.
-            ("d.png", vec![Press(Picture, 0, 300.0), Do(Action::Prev, 150)], "b.png", false),
-            ("d.png", vec![Press(Picture, 0, 300.0), Do(Action::Prev, 150), Do(Action::Prev, 160)], "a.png", false),
-            ("d.png", vec![Press(Picture, 0, 300.0), Do(Action::Next, 120)], "d.png", false),
-            ("d.png", vec![Press(Picture, 0, 300.0), Do(Action::Next, 120), Do(Action::Next, 130)], "e.png", false),
-            ("d.png", vec![Press(Picture, 0, 300.0), Do(Action::Skip(-100), 100)], "a.png", false),
-            ("e.png", vec![Press(Picture, 0, 300.0), Do(Action::Skip(100), 100)], "e.png", false),
-            ("d.png", vec![Press(Picture, 0, 300.0), Do(Action::First, 100)], "a.png", false),
-            ("a.png", vec![Press(Picture, 0, 300.0), Do(Action::First, 100)], "a.png", false),
-            ("e.png", vec![Press(Picture, 0, 300.0), Do(Action::Last, 100)], "e.png", false),
-            ("d.png", vec![Press(Picture, 0, 300.0), Do(Action::TogglePause, 100), Do(Action::TogglePause, 200)], "c.png", false),
-            // A press on a control calls the step off.
-            ("d.png", vec![Press(Picture, 0, 300.0), Press(Control, 100, 600.0)], "d.png", false),
+        let table: Vec<(&str, Vec<Input>, &str)> = vec![
+            ("d.png", vec![Press(Picture, 0, 300.0)], "c.png"),
+            // Quick presses each step back at once: a double click is no
+            // fullscreen.
+            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 302.0)], "b.png"),
+            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 300.0), Press(Picture, 240, 300.0)], "a.png"),
+            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 500.0)], "b.png"),
+            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 500, 300.0)], "b.png"),
+            // Other moves go on from where the press went.
+            ("d.png", vec![Press(Picture, 0, 300.0), Do(Action::Prev, 150)], "b.png"),
+            ("d.png", vec![Press(Picture, 0, 300.0), Do(Action::Next, 120), Do(Action::Next, 130)], "e.png"),
+            ("d.png", vec![Press(Picture, 0, 300.0), Do(Action::Skip(-100), 100)], "a.png"),
+            ("d.png", vec![Press(Picture, 0, 300.0), Do(Action::Skip(100), 100)], "e.png"),
+            ("d.png", vec![Press(Picture, 0, 300.0), Do(Action::TogglePause, 100), Do(Action::TogglePause, 200)], "c.png"),
             // The second press of a double click on Continue or Start over
             // lands on the slideshow they opened.
-            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 120, 301.0)], "d.png", false),
-            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 120, 301.0), Press(Picture, 600, 301.0)], "c.png", false),
-            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Restart(0)), Press(Picture, 120, 500.0)], "c.png", false),
-            ("d.png", vec![Press(Control, 0, 300.0), Press(Control, 120, 300.0)], "d.png", false),
+            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 120, 301.0)], "d.png"),
+            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 120, 301.0), Press(Picture, 600, 301.0)], "c.png"),
+            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Restart(0)), Press(Picture, 120, 500.0)], "c.png"),
+            ("d.png", vec![Press(Control, 0, 300.0), Press(Control, 120, 300.0)], "d.png"),
             // A burst that began there does nothing, however long.
-            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0)], "d.png", false),
-            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0), Press(Picture, 450, 300.0)], "d.png", false),
-            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 300, 301.0), Press(Picture, 600, 301.0), Press(Picture, 900, 301.0)], "d.png", false),
+            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0)], "d.png"),
+            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0), Press(Picture, 450, 300.0)], "d.png"),
+            ("d.png", vec![StartScreen(0, 300.0), Clicked(Cmd::Resume(0)), Press(Picture, 300, 301.0), Press(Picture, 600, 301.0), Press(Picture, 900, 301.0)], "d.png"),
             // Nor does one that began on a control which then went away by
             // itself (the video bar, as the video's slide ends).
-            ("d.png", vec![Press(Control, 0, 300.0), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0)], "d.png", false),
-            ("d.png", vec![Press(Control, 0, 300.0), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0), Press(Picture, 450, 300.0)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 300.0), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0)], "d.png"),
+            ("d.png", vec![Press(Control, 0, 300.0), Press(Picture, 150, 301.0), Press(Picture, 300, 301.0), Press(Picture, 450, 300.0)], "d.png"),
             // The top bar's fullscreen button moves the window under the
             // pointer: the rest of the burst lands elsewhere in it.
-            ("d.png", vec![Press(Control, 0, 1218.0), Clicked(Cmd::Fullscreen), Press(Picture, 120, 1378.0)], "d.png", false),
-            ("d.png", vec![Press(Control, 0, 1218.0), Clicked(Cmd::Fullscreen), Press(Picture, 120, 1378.0), Press(Picture, 240, 1379.0)], "d.png", false),
-            ("d.png", vec![Press(Control, 0, 1218.0), Clicked(Cmd::Fullscreen), Press(Control, 120, 1378.0), Press(Picture, 240, 1378.0)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 1218.0), Clicked(Cmd::Fullscreen), Press(Picture, 120, 1378.0)], "d.png"),
+            ("d.png", vec![Press(Control, 0, 1218.0), Clicked(Cmd::Fullscreen), Press(Picture, 120, 1378.0), Press(Picture, 240, 1379.0)], "d.png"),
+            ("d.png", vec![Press(Control, 0, 1218.0), Clicked(Cmd::Fullscreen), Press(Control, 120, 1378.0), Press(Picture, 240, 1378.0)], "d.png"),
             // So does a double click on the bar, for a triple click.
-            ("d.png", vec![Press(Control, 0, 300.0), Press(Control, 120, 300.0), Clicked(Cmd::Fullscreen), Press(Picture, 240, 460.0)], "d.png", false),
-            ("d.png", vec![Press(Control, 0, 1218.0), Clicked(Cmd::Fullscreen), Press(Picture, 600, 1378.0)], "c.png", false),
+            ("d.png", vec![Press(Control, 0, 300.0), Press(Control, 120, 300.0), Clicked(Cmd::Fullscreen), Press(Picture, 240, 460.0)], "d.png"),
+            ("d.png", vec![Press(Control, 0, 1218.0), Clicked(Cmd::Fullscreen), Press(Picture, 600, 1378.0)], "c.png"),
             // A press that brought the window to the front or closed a menu
-            // does only that, but can begin a double click.
-            ("d.png", vec![Press(Window, 0, 300.0)], "d.png", false),
-            ("d.png", vec![Press(Window, 0, 300.0), Press(Picture, 120, 302.0)], "d.png", true),
-            ("d.png", vec![Press(Window, 0, 300.0), ClosedMenu, Press(Picture, 120, 302.0)], "d.png", true),
-            ("d.png", vec![Press(Window, 0, 300.0), Press(Window, 120, 302.0)], "d.png", true),
-            ("d.png", vec![Press(Window, 0, 300.0), Press(Picture, 120, 500.0)], "c.png", false),
-            ("d.png", vec![Press(Window, 0, 300.0), Press(Picture, 500, 300.0)], "c.png", false),
-            // Zoomed in, a press pans; two still go fullscreen.
-            ("d.png", vec![Do(Action::Zoom(2.0, None), 0), Press(Picture, 10, 300.0)], "d.png", false),
-            ("d.png", vec![Do(Action::Zoom(2.0, None), 0), Press(Picture, 10, 300.0), Press(Picture, 130, 300.0)], "d.png", true),
-            // A double click on the picture moves the window under the
-            // pointer too: the rest of the burst goes nowhere, not even to
-            // the Close button now where the picture was in fullscreen.
-            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 300.0), Press(Picture, 240, 300.0)], "d.png", true),
-            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 300.0), Press(Picture, 240, 300.0), Press(Picture, 360, 300.0)], "d.png", true),
-            ("d.png", vec![Press(Picture, 0, 1414.0), Press(Picture, 300, 1414.0), Aimed(600, 1254.0, false)], "d.png", true),
-            ("d.png", vec![Press(Picture, 0, 1414.0), Press(Picture, 300, 1414.0), Aimed(600, 1255.0, false), Aimed(900, 1255.0, false)], "d.png", true),
-            ("d.png", vec![Press(Picture, 0, 300.0), Press(Picture, 120, 300.0), Press(Picture, 600, 300.0)], "c.png", true),
+            // does only that.
+            ("d.png", vec![Press(Window, 0, 300.0)], "d.png"),
+            ("d.png", vec![Press(Window, 0, 300.0), Press(Window, 120, 302.0)], "d.png"),
+            ("d.png", vec![Press(Window, 0, 300.0), Press(Picture, 120, 302.0)], "c.png"),
+            ("d.png", vec![Press(Window, 0, 300.0), ClosedMenu, Press(Picture, 120, 302.0)], "c.png"),
+            ("d.png", vec![Press(Window, 0, 300.0), Press(Picture, 500, 300.0)], "c.png"),
+            // Zoomed in, presses pan.
+            ("d.png", vec![Do(Action::Zoom(2.0, None), 0), Press(Picture, 10, 300.0)], "d.png"),
+            ("d.png", vec![Do(Action::Zoom(2.0, None), 0), Press(Picture, 10, 300.0), Press(Picture, 130, 300.0)], "d.png"),
             // A dialog closes over the window with the click that answered
             // it: the rest of a double click on its Open or Cancel goes
             // nowhere, on the slideshow opened or the start screen.
-            ("d.png", vec![Answer(0), Press(Picture, 300, 640.0)], "d.png", false),
-            ("d.png", vec![Answer(0), Press(Picture, 200, 640.0), Press(Picture, 500, 641.0)], "d.png", false),
-            ("d.png", vec![Answer(0), Press(Picture, 300, 640.0), Press(Picture, 900, 640.0)], "c.png", false),
-            ("d.png", vec![Answer(0), Press(Picture, 450, 640.0)], "c.png", false),
-            ("d.png", vec![Answer(0), Aimed(250, 1000.0, false)], "d.png", false),
+            ("d.png", vec![Answer(0), Press(Picture, 300, 640.0)], "d.png"),
+            ("d.png", vec![Answer(0), Press(Picture, 200, 640.0), Press(Picture, 500, 641.0)], "d.png"),
+            ("d.png", vec![Answer(0), Press(Picture, 300, 640.0), Press(Picture, 900, 640.0)], "c.png"),
+            ("d.png", vec![Answer(0), Press(Picture, 450, 640.0)], "c.png"),
+            ("d.png", vec![Answer(0), Aimed(250, 1000.0, false)], "d.png"),
             // A recent slideshow's X takes its row off the list, and the next
             // moves up under the pointer: slow double and triple clicks
             // remove one row.
-            ("d.png", vec![StartScreen(0, 1250.0), Clicked(Cmd::Forget(1)), Aimed(350, 1250.0, false)], "d.png", false),
-            ("d.png", vec![StartScreen(0, 1250.0), Clicked(Cmd::Forget(1)), Aimed(150, 1250.0, false), Aimed(300, 1250.0, false)], "d.png", false),
-            ("d.png", vec![StartScreen(0, 1250.0), Clicked(Cmd::Forget(1)), Aimed(300, 1250.0, false), Aimed(600, 1250.0, false)], "d.png", false),
-            ("d.png", vec![StartScreen(0, 1250.0), Clicked(Cmd::Forget(1)), Aimed(150, 1250.0, false), Aimed(600, 1250.0, true)], "d.png", false),
+            ("d.png", vec![StartScreen(0, 1250.0), Clicked(Cmd::Forget(1)), Aimed(350, 1250.0, false)], "d.png"),
+            ("d.png", vec![StartScreen(0, 1250.0), Clicked(Cmd::Forget(1)), Aimed(150, 1250.0, false), Aimed(300, 1250.0, false)], "d.png"),
+            ("d.png", vec![StartScreen(0, 1250.0), Clicked(Cmd::Forget(1)), Aimed(300, 1250.0, false), Aimed(600, 1250.0, false)], "d.png"),
+            ("d.png", vec![StartScreen(0, 1250.0), Clicked(Cmd::Forget(1)), Aimed(150, 1250.0, false), Aimed(600, 1250.0, true)], "d.png"),
             // A choice in a menu or list closes it: the rest of a double
             // click on one (Delete, say) goes nowhere, not to the seek bar,
             // the volume or the scrubber under it, nor to Continue under the
             // start screen's Order list.
-            ("d.png", vec![Press(Control, 0, 640.0), ClosedMenu, Aimed(300, 640.0, false)], "d.png", false),
-            ("d.png", vec![Press(Control, 0, 1190.0), ClosedMenu, Aimed(300, 1190.0, false)], "d.png", false),
-            ("d.png", vec![Press(Control, 0, 400.0), ClosedMenu, Aimed(150, 400.0, false), Aimed(300, 400.0, false)], "d.png", false),
-            ("d.png", vec![StartScreen(0, 150.0), ClosedMenu, Aimed(250, 150.0, false)], "d.png", false),
-            ("d.png", vec![Press(Control, 0, 300.0), ClosedMenu, Press(Picture, 150, 301.0), Press(Picture, 600, 301.0)], "c.png", false),
+            ("d.png", vec![Press(Control, 0, 640.0), ClosedMenu, Aimed(300, 640.0, false)], "d.png"),
+            ("d.png", vec![Press(Control, 0, 1190.0), ClosedMenu, Aimed(300, 1190.0, false)], "d.png"),
+            ("d.png", vec![Press(Control, 0, 400.0), ClosedMenu, Aimed(150, 400.0, false), Aimed(300, 400.0, false)], "d.png"),
+            ("d.png", vec![StartScreen(0, 150.0), ClosedMenu, Aimed(250, 150.0, false)], "d.png"),
+            ("d.png", vec![Press(Control, 0, 300.0), ClosedMenu, Press(Picture, 150, 301.0), Press(Picture, 600, 301.0)], "c.png"),
             // The scrubber shown or closed takes the burst too; a button that
             // stays (Pause) keeps it.
-            ("d.png", vec![Press(Control, 0, 640.0), Clicked(Cmd::View(Action::ToggleScrubber)), Aimed(150, 640.0, false)], "d.png", false),
-            ("d.png", vec![Press(Control, 0, 1100.0), Clicked(Cmd::View(Action::TogglePause)), Aimed(150, 1100.0, true)], "d.png", false),
+            ("d.png", vec![Press(Control, 0, 640.0), Clicked(Cmd::View(Action::ToggleScrubber)), Aimed(150, 640.0, false)], "d.png"),
+            ("d.png", vec![Press(Control, 0, 1100.0), Clicked(Cmd::View(Action::TogglePause)), Aimed(150, 1100.0, true)], "d.png"),
             // Taps follow the same rule.  The second tap of a double tap on
             // Start over (69% across) or Continue (63%), on the fullscreen
             // button, on an X or on a menu's choice neither steps nor pauses.
-            ("d.png", vec![TapControl(0, 889.0), Clicked(Cmd::Restart(0)), Tap(120, 889.0)], "d.png", false),
-            ("d.png", vec![TapControl(0, 803.0), Clicked(Cmd::Resume(0)), Tap(120, 803.0)], "d.png", false),
-            ("d.png", vec![TapControl(0, 803.0), Clicked(Cmd::Resume(0)), Tap(120, 803.0), Tap(240, 804.0)], "d.png", false),
-            ("d.png", vec![TapControl(0, 1218.0), Clicked(Cmd::Fullscreen), Tap(120, 1378.0)], "d.png", false),
-            ("d.png", vec![TapControl(0, 803.0), Clicked(Cmd::Resume(0)), Tap(500, 1000.0)], "e.png", false),
-            ("d.png", vec![TapControl(0, 1000.0), Clicked(Cmd::Forget(0)), Tap(150, 1000.0)], "d.png", false),
-            ("d.png", vec![TapControl(0, 640.0), ClosedMenu, Tap(150, 640.0)], "d.png", false),
-            ("d.png", vec![TapControl(0, 1000.0), ClosedMenu, Tap(150, 1000.0), Tap(300, 1000.0)], "d.png", false),
+            ("d.png", vec![TapControl(0, 889.0), Clicked(Cmd::Restart(0)), Tap(120, 889.0)], "d.png"),
+            ("d.png", vec![TapControl(0, 803.0), Clicked(Cmd::Resume(0)), Tap(120, 803.0)], "d.png"),
+            ("d.png", vec![TapControl(0, 803.0), Clicked(Cmd::Resume(0)), Tap(120, 803.0), Tap(240, 804.0)], "d.png"),
+            ("d.png", vec![TapControl(0, 1218.0), Clicked(Cmd::Fullscreen), Tap(120, 1378.0)], "d.png"),
+            ("d.png", vec![TapControl(0, 803.0), Clicked(Cmd::Resume(0)), Tap(500, 1000.0)], "e.png"),
+            ("d.png", vec![TapControl(0, 1000.0), Clicked(Cmd::Forget(0)), Tap(150, 1000.0)], "d.png"),
+            ("d.png", vec![TapControl(0, 640.0), ClosedMenu, Tap(150, 640.0)], "d.png"),
+            ("d.png", vec![TapControl(0, 1000.0), ClosedMenu, Tap(150, 1000.0), Tap(300, 1000.0)], "d.png"),
             // Quick taps on the picture step each time; a press made of a
             // tap does nothing more.
-            ("c.png", vec![Tap(0, 1000.0), Tap(150, 1001.0)], "e.png", false),
-            ("c.png", vec![Tap(0, 100.0), Tap(150, 101.0)], "a.png", false),
-            ("c.png", vec![Tap(0, 1000.0), Press(Picture, 30, 1000.0)], "d.png", false),
+            ("c.png", vec![Tap(0, 1000.0), Tap(150, 1001.0)], "e.png"),
+            ("c.png", vec![Tap(0, 100.0), Tap(150, 101.0)], "a.png"),
+            ("c.png", vec![Tap(0, 1000.0), Press(Picture, 30, 1000.0)], "d.png"),
         ];
-        for (row, (from, inputs, to, fullscreen)) in table.into_iter().enumerate() {
+        for (row, (from, inputs, to)) in table.into_iter().enumerate() {
             let mut v = viewer(dir.path(), Sort::Name, from);
             shown(&mut v);
             scanned(&mut v);
             let clock = v.shown_at;
-            let (mut last, mut toggled) = (None, false);
+            let mut last = None;
             let t = Instant::now();
             let mut end = t;
             for input in inputs {
@@ -2057,8 +1975,11 @@ mod tests {
                     Press(hit, ms, x) => {
                         v.pump(None, at(ms));
                         let pos = Some(pos2(x, 200.0));
-                        if !lands_away(&mut last, at(ms), pos, DOUBLE_CLICK) {
-                            toggled ^= left_press(&mut last, Some(&mut v), at(ms), pos, hit, DOUBLE_CLICK) == Pressed::Double;
+                        if !lands_away(&mut last, at(ms), pos, DOUBLE_CLICK)
+                            && left_press(&mut last, true, at(ms), pos, hit, DOUBLE_CLICK) == Pressed::Picture
+                            && v.view.zoom <= 1.0
+                        {
+                            v.apply(Action::Prev);
                         }
                         end = at(ms);
                     }
@@ -2068,12 +1989,12 @@ mod tests {
                         let nowhere = lands_away(&mut last, at(ms), pos, DOUBLE_CLICK);
                         assert_eq!(!nowhere, reaches, "row {row} at {ms} ms");
                         if !nowhere {
-                            left_press(&mut last, Some(&mut v), at(ms), pos, Control, DOUBLE_CLICK);
+                            left_press(&mut last, true, at(ms), pos, Control, DOUBLE_CLICK);
                         }
                         end = at(ms);
                     }
                     StartScreen(ms, x) => {
-                        assert_eq!(left_press(&mut last, None, at(ms), Some(pos2(x, 200.0)), Control, DOUBLE_CLICK), Pressed::Other);
+                        assert_eq!(left_press(&mut last, false, at(ms), Some(pos2(x, 200.0)), Control, DOUBLE_CLICK), Pressed::Other);
                         end = at(ms);
                     }
                     Clicked(cmd) => {
@@ -2104,7 +2025,7 @@ mod tests {
                 }
             }
             v.pump(None, end + DOUBLE_CLICK * 2);
-            assert_eq!((name(&v).as_str(), toggled, v.paused), (to, fullscreen, false), "row {row}");
+            assert_eq!((name(&v).as_str(), v.paused), (to, false), "row {row}");
             // Staying is staying: the slide is not shown anew.
             if from == to {
                 assert_eq!(v.shown_at, clock, "row {row}");
