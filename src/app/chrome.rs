@@ -406,10 +406,6 @@ impl Viewer {
         menu_item(ui, out, "Undo delete", "Ctrl+Z", Cmd::View(Action::Undo));
     }
 
-    /// "1,234 / 56,789", with a note while the scan still runs and how many
-    /// things could not be read.  Just the count for a slide with no place
-    /// among them yet: one the filter does not show, or a saved place the
-    /// scan has not counted up to.
     /// How far through the slideshow the slide on screen is (0 to 1), once
     /// the scan has found them all.
     fn through(&self) -> Option<f32> {
@@ -419,6 +415,10 @@ impl Viewer {
         Some((p + 1) as f32 / n as f32)
     }
 
+    /// "1,234 / 56,789", with a note while the scan still runs and how many
+    /// things could not be read.  Just the count for a slide with no place
+    /// among them yet: one the filter does not show, or a saved place the
+    /// scan has not counted up to.
     pub fn counter(&self) -> String {
         let coll = &self.src.coll;
         let n = coll.count(self.nav.mask);
@@ -673,12 +673,7 @@ fn icon_button_sensing(ui: &mut egui::Ui, icon: Icon, tip: &str, sense: Sense) -
 /// An icon button that is greyed out and takes no click unless `enabled`.
 /// Returns whether it was clicked.
 fn icon_button_enabled(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool) -> bool {
-    if enabled {
-        return icon_button(ui, icon, tip).clicked();
-    }
-    let (rect, _) = ui.allocate_exact_size(vec2(32.0, 28.0), Sense::hover());
-    paint_icon(ui.painter(), icon, rect.center(), Color32::from_gray(90));
-    false
+    ui.add_enabled_ui(enabled, |ui| icon_button(ui, icon, tip)).inner.clicked()
 }
 
 /// An icon to go before a button's or a label's text.
