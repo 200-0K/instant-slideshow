@@ -23,10 +23,10 @@ const VIDEO_BAR_HEIGHT: f32 = 44.0;
 const SCRUBBER_HEIGHT: f32 = 64.0;
 const ACCENT: Color32 = Color32::from_rgb(90, 160, 255);
 /// A top bar narrower than this leaves the order and filter to the menu.
-const COMPACT_BAR: f32 = 640.0;
-/// Below this width (points) the top bar has no Previous, Next, Delete and
-/// Undo buttons: the keys and the menu still do all four.
-const BUTTONS_BAR: f32 = 480.0;
+const COMPACT_BAR: f32 = 800.0;
+/// Below this width (points) the top bar has no Previous, Next, Open, Delete
+/// and Undo buttons: the keys do all five, and the menu the last three.
+const BUTTONS_BAR: f32 = 520.0;
 /// Room kept between a message and the window's sides and foot.
 const MESSAGE_MARGIN: f32 = 12.0;
 
@@ -272,6 +272,8 @@ impl Viewer {
                         let tip = if cfg!(windows) { "Move to the Recycle Bin (Del)" } else { "Move to the Trash (Del)" };
                         act(ui, Icon::Delete, tip, self.nav.current.is_some(), Action::Delete);
                         ui.add_space(6.0);
+                        act(ui, Icon::Open, "Open in the default app (O)", self.nav.current.is_some(), Action::OpenDefault);
+                        ui.add_space(6.0);
                         act(ui, Icon::Next, "Next (Right arrow)", true, Action::Next);
                     }
                     let (play, tip) = if self.paused { (Icon::Play, "Play (Space)") } else { (Icon::Pause, "Pause (Space)") };
@@ -402,6 +404,7 @@ impl Viewer {
         }
         ui.separator();
         menu_item(ui, out, "Copy picture", "Ctrl+C", Cmd::View(Action::Copy));
+        menu_item(ui, out, "Open in the default app", "O", Cmd::View(Action::OpenDefault));
         menu_item(ui, out, "Show in folder", "", Cmd::View(Action::Reveal));
         menu_item(ui, out, "Rotate", "R", Cmd::View(Action::Rotate(1)));
         ui.separator();
@@ -651,6 +654,8 @@ pub enum Icon {
     Picture,
     Prev,
     Next,
+    /// Open in another app.
+    Open,
     Delete,
     Undo,
 }
@@ -770,6 +775,13 @@ pub fn paint_icon(p: &egui::Painter, icon: Icon, m: Pos2, c: Color32) {
                 Stroke::NONE,
             ));
             p.rect_filled(Rect::from_center_size(m + vec2(d * 6.0, 0.0), vec2(2.0, 12.0)), CornerRadius::ZERO, c);
+        }
+        Icon::Open => {
+            // A window with an arrow out of its top right corner.
+            let frame = [(-0.5, -5.0), (-6.0, -5.0), (-6.0, 6.0), (5.0, 6.0), (5.0, 0.5)];
+            p.line(frame.map(|(x, y)| m + vec2(x, y)).to_vec(), st);
+            p.line_segment([m + vec2(-1.0, 1.0), m + vec2(6.5, -6.5)], st);
+            p.line(vec![m + vec2(2.0, -6.5), m + vec2(6.5, -6.5), m + vec2(6.5, -2.0)], st);
         }
         Icon::Delete => {
             // A bin: lid, handle, and a body with two ribs.

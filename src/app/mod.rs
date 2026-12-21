@@ -985,6 +985,7 @@ impl App {
                 }
                 (Some('r'), false) => Some(Action::Rotate(if shift { -1 } else { 1 })),
                 (Some('m'), false) => Some(Action::Mute),
+                (Some('o'), false) if !repeat => Some(Action::OpenDefault),
                 (Some('['), false) => Some(Action::Duration(-1)),
                 (Some(']'), false) => Some(Action::Duration(1)),
                 (Some('g'), false) if !repeat => Some(Action::ToggleScrubber),
@@ -1283,13 +1284,18 @@ fn tap_action(x: f32, width: f32, chrome: bool) -> Option<Action> {
 /// `Click::away`), and whether (true) it moves the window under the
 /// pointer: another screen, fullscreen, the row taken off the list (the
 /// next moves up into its place), the slide deleted (the next comes up
-/// under the Delete button), or the scrubber shown or closed.  A button
+/// under the Delete button), the file opened in another app (once is
+/// enough), or the scrubber shown or closed.  A button
 /// that stays where it is keeps its burst: a double-click on Pause pauses
 /// and plays again.
 fn takes_away(cmd: &Cmd) -> Option<bool> {
     match cmd {
         Cmd::Fullscreen => Some(true),
-        Cmd::Picker | Cmd::Resume(_) | Cmd::Restart(_) | Cmd::Forget(_) | Cmd::View(Action::ToggleScrubber | Action::Delete) => Some(false),
+        Cmd::Picker
+        | Cmd::Resume(_)
+        | Cmd::Restart(_)
+        | Cmd::Forget(_)
+        | Cmd::View(Action::ToggleScrubber | Action::Delete | Action::OpenDefault) => Some(false),
         _ => None,
     }
 }
@@ -1938,6 +1944,8 @@ mod tests {
             ("d.png", vec![Press(Control, 0, 900.0), Clicked(Cmd::View(Action::Delete)), Aimed(150, 900.0, false)], "d.png"),
             ("d.png", vec![Press(Control, 0, 900.0), Clicked(Cmd::View(Action::Delete)), Aimed(150, 900.0, false), Aimed(300, 900.0, false)], "d.png"),
             ("d.png", vec![Press(Control, 0, 900.0), Clicked(Cmd::View(Action::Delete)), Aimed(700, 900.0, true)], "d.png"),
+            // A double click opens the file in the other app once.
+            ("d.png", vec![Press(Control, 0, 860.0), Clicked(Cmd::View(Action::OpenDefault)), Aimed(150, 860.0, false)], "d.png"),
             // A recent slideshow's X takes its row off the list, and the next
             // moves up under the pointer: slow double and triple clicks
             // remove one row.

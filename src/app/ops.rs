@@ -1,6 +1,7 @@
 //! File operations that may block: delete to the Recycle Bin and back,
-//! copying to the clipboard, showing a file in its folder.  They run on one
-//! thread of their own, in order, and report back.
+//! copying to the clipboard, opening a file in its default app or showing it
+//! in its folder.  They run on one thread of their own, in order, and report
+//! back.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,8 @@ pub enum Request {
         path: PathBuf,
         format: Format,
     },
+    /// In the program the desktop opens such files with.
+    Open(PathBuf),
     Reveal(PathBuf),
 }
 
@@ -126,6 +129,10 @@ fn handle(req: Request, clipboard: &mut Option<arboard::Clipboard>) -> Reply {
         Request::Copy { path, format } => match copy(&path, format, clipboard) {
             Ok(what) => Reply::Info(what),
             Err(e) => Reply::Failed(format!("Copy failed: {e}")),
+        },
+        Request::Open(path) => match opener::open(&path) {
+            Ok(()) => Reply::Info(String::new()),
+            Err(e) => Reply::Failed(format!("Cannot open the file: {e}")),
         },
         Request::Reveal(path) => match opener::reveal(&path) {
             Ok(()) => Reply::Info(String::new()),

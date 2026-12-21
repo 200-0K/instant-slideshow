@@ -111,6 +111,7 @@ it cannot play is named in a note.
 | `M` | Mute video |
 | Delete, Ctrl+Z | Move to the Recycle Bin or Trash; undo |
 | Ctrl+C | Copy the picture (a video's path) |
+| `O` | Open the file in its default app (Photos, say); the slideshow pauses |
 | `F`, F11, double-click on the top bar | Fullscreen, and leave it; the slide stays as it was, a video included |
 | Esc | Close the scrubber or a menu, leave fullscreen, or go back to the start screen |
 | Ctrl+O | Start screen |
@@ -131,9 +132,10 @@ clicks, the wheel), shows the controls; they stay while the pointer is on
 them. The counter in the top bar says where you are and how many there
 are, and a line along the bar's bottom edge shows how far through you are.
 The controls include a button back to the start screen, buttons for
-Previous, Play or Pause and Next, Delete (to the Recycle Bin or Trash) and
-Undo (lit while there is a delete to undo; in a window too narrow for
-them, the menu has Delete and Undo), the seek bar for
+Previous, Play or Pause and Next, opening the file in its default app,
+Delete (to the Recycle Bin or Trash) and Undo (lit while there is a delete
+to undo; in a window too narrow for them, the menu has these three), the
+seek bar for
 videos (the slide stays while its handle is held, and a video plays to its
 end from where it is put), the slide time (click it for a choice, or scroll
 over it), the order and what to show, and a menu with the actions above and

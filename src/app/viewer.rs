@@ -41,6 +41,8 @@ pub enum Action {
     SetDuration(f64),
     Filter(u8),
     ToggleScrubber,
+    /// Open the file in its default app, and pause meanwhile.
+    OpenDefault,
     Reveal,
     /// Video position in seconds, for the video of item `id` only; `true`
     /// for an exact (final) seek.
@@ -998,22 +1000,7 @@ impl Viewer {
             }
             Action::JumpRank(k) => self.jump_rank(k),
             Action::TogglePause => {
-                self.paused = !self.paused;
-                if self.paused {
-                    self.paused_elapsed = self.shown_at.map_or(Duration::ZERO, |t| now.duration_since(t));
-                } else if self.shown_at.is_some() {
-                    self.shown_at = Some(now - self.paused_elapsed.min(self.duration()));
-                    self.paused_elapsed = Duration::ZERO;
-                }
-                let paused = self.paused;
-                if let Some(v) = self.current_video_mut() {
-                    v.set_pause(paused);
-                }
-                if let Some(p) = self.nav.current.and_then(|id| self.players.get_mut(&id))
-                    && !paused
-                {
-                    p.resume(now);
-                }
+                self.set_paused(!self.paused, now);
                 self.toast(if self.paused { "Paused" } else { "Playing" });
             }
             Action::Zoom(f, anchor) => {
@@ -1039,6 +1026,15 @@ impl Viewer {
                 if let Some(id) = self.nav.current {
                     self.ops.send(Request::Copy { path: coll.path(id), format: coll.format(id) });
                     self.toast("Copying…");
+                }
+            }
+            Action::OpenDefault => {
+                if let Some(id) = self.nav.current {
+                    self.ops.send(Request::Open(coll.path(id)));
+                    // The slide is still here on the way back, and a video
+                    // does not play in both.
+                    self.set_paused(true, now);
+                    self.toast("Paused — opening in the default app…");
                 }
             }
             Action::Reveal => {
@@ -1079,6 +1075,27 @@ impl Viewer {
                 self.scrubber = !self.scrubber;
                 self.scrub = None;
             }
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool, now: Instant) {
+        if paused == self.paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            self.paused_elapsed = self.shown_at.map_or(Duration::ZERO, |t| now.duration_since(t));
+        } else if self.shown_at.is_some() {
+            self.shown_at = Some(now - self.paused_elapsed.min(self.duration()));
+            self.paused_elapsed = Duration::ZERO;
+        }
+        if let Some(v) = self.current_video_mut() {
+            v.set_pause(paused);
+        }
+        if let Some(p) = self.nav.current.and_then(|id| self.players.get_mut(&id))
+            && !paused
+        {
+            p.resume(now);
         }
     }
 
