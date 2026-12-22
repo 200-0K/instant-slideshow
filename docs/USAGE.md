@@ -1,7 +1,7 @@
 # The full guide to Instant Slideshow
 
-Everything the app does, in the order you are likely to need it. New here? The
-[README](../README.md) is a gentler start.
+Everything the app does. For a short introduction, see the
+[README](../README.md).
 
 - [Installing](#installing)
 - [Opening something](#opening-something)
@@ -15,6 +15,7 @@ Everything the app does, in the order you are likely to need it. New here? The
 - [Touch screens](#touch-screens)
 - [Deleting and undoing](#deleting-and-undoing)
 - [Picking up where you stopped](#picking-up-where-you-stopped)
+- [As a digital photo frame](#as-a-digital-photo-frame)
 - [Several files at once](#several-files-at-once)
 - [Big folders and memory](#big-folders-and-memory)
 
@@ -229,7 +230,14 @@ screen lists them, up to the 50 most recent. The same folder by name and in
 random order counts as two slideshows, each with its own place.
 
 Positions are shared with [the web view](WEB-VIEW.md), so you can start on the
-computer and carry on from the sofa.
+computer and continue on a phone.
+
+## As a digital photo frame
+
+Play your folder, set the slide time, and switch to fullscreen once: the app
+opens fullscreen from then on. Then have the computer run
+`instant-slideshow --last` when you log in. It continues the same slideshow from
+where it stopped, and keeps the screen on while it plays.
 
 ## Several files at once
 
