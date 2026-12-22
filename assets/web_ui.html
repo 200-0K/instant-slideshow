@@ -1,0 +1,1521 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#121216">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Instant Slideshow</title>
+<!-- assets/logo/mark-small.svg -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect x='96' width='416' height='416' rx='104' fill='%23FFC233'/%3E%3Crect y='64' width='448' height='448' rx='104' fill='%232F7DF6'/%3E%3Cpath fill='none' stroke='%23fff' stroke-width='62' stroke-linecap='round' stroke-linejoin='round' d='M95 176L171 248L95 320'/%3E%3Crect x='288' y='160' width='64' height='160' rx='32' fill='%23fff'/%3E%3Cpath fill='%23fff' d='M96 384H352Q324 456 224 456T96 384Z'/%3E%3C/svg%3E">
+<style>
+  /* Colours, sizes and fonts follow the desktop app, so the
+     phone page reads as the same program. */
+  @font-face {
+    font-family: 'Noto Sans';
+    src: url('/fonts/NotoSans-Regular.ttf') format('truetype');
+    font-display: swap;
+  }
+  :root {
+    --bg: #121216;
+    --panel: #1c1c22;
+    --row-hover: #282c38;
+    --text: #dcdcdc;
+    --dim: #828282;
+    --missing: #6e5a5a;
+    --accent: #64c8ff;
+    --close-hover: #ff5050;
+    --border: #32323c;
+    --icon: #b4b4b4;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.25 'Noto Sans', sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    overflow: hidden;
+  }
+  button {
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    /* Two quick taps are two taps, never a zoom. */
+    touch-action: manipulation;
+  }
+  svg { display: block; }
+  [hidden] { display: none !important; }
+
+  /* ---------- Picker (FilePicker) ---------- */
+  #picker {
+    max-width: 520px;
+    height: 100%;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+  }
+  .p-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    min-height: 34px;
+    padding: env(safe-area-inset-top, 0px) 6px 0 12px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .p-title { flex: 1; font-size: 15px; }
+  #continueBtn {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 96px;
+    height: 22px;
+    padding-left: 10px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+  }
+  #continueBtn:disabled { color: var(--missing); cursor: default; }
+  /* Outside both views, so errors raised in the viewer are seen too. */
+  .banner {
+    position: fixed;
+    z-index: 30;
+    left: 0;
+    right: 0;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 56px);
+    width: min(496px, calc(100% - 24px));
+    margin: 0 auto;
+    padding: 6px 10px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: #ff9a9a;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .banner.info { color: var(--text); }
+  #bannerAction { flex: none; padding: 4px 8px; color: var(--accent); font-weight: bold; }
+  #rows {
+    flex: 1;
+    list-style: none;
+    margin: 0;
+    padding: 4px 8px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+  #rows::-webkit-scrollbar { width: 4px; }
+  #rows::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+  /* A row grows when the folder it is in takes a line of its own. */
+  .row {
+    display: flex;
+    min-height: 38px;
+    margin-bottom: 2px;
+    border-radius: 4px;
+  }
+  .row-main {
+    flex: 1;
+    min-width: 0;
+    padding: 3px 0 3px 10px;
+    text-align: left;
+  }
+  .row-name, .row-meta {
+    display: block;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .row-name { font-size: 14px; display: flex; flex-wrap: wrap; column-gap: 6px; align-items: baseline; }
+  .row-title { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  /* Never cut short: it may be all that tells two lists apart. */
+  .row-where { min-width: 0; white-space: normal; overflow-wrap: anywhere; font-size: 11px; color: var(--dim); }
+  .row-where:empty { display: none; }
+  .row-meta { font-size: 11px; color: var(--dim); }
+  .row.missing .row-name { color: var(--missing); }
+  .row.opening .row-meta { color: var(--accent); }
+  .row-icon {
+    flex: none;
+    width: 22px;
+    display: grid;
+    place-items: center;
+    color: var(--dim);
+  }
+  .row-icon:last-child { margin-right: 6px; }
+  .row-icon:disabled { visibility: hidden; }
+  .empty { color: var(--dim); text-align: center; padding: 120px 12px; }
+  .p-path {
+    flex: none;
+    min-height: 44px;
+    padding: 6px 10px calc(env(safe-area-inset-bottom, 0px) + 6px);
+    border-top: 1px solid var(--border);
+    color: var(--dim);
+    font-size: 11px;
+    line-height: 16px;
+  }
+  .p-path div { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+  /* ---------- Viewer (InstantSlideshow) ---------- */
+  #viewer { position: fixed; inset: 0; z-index: 10; background: #000; }
+  #stage {
+    position: absolute;
+    inset: 0;
+    touch-action: pan-y;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #slideImg, #slideVid {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    -webkit-user-drag: none;
+  }
+  .overlay {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-content: center;
+    justify-items: center;
+    gap: 8px;
+    background: rgba(0, 0, 0, 0.47);
+    color: #dcdcdc;
+    font-size: 16px;
+  }
+  .busy { background: rgba(0, 0, 0, 0.55); color: #fff; }
+  #noImage { padding: 0 20px; text-align: center; overflow-wrap: anywhere; }
+  .hint { padding: 8px 14px; background: rgba(0, 0, 0, 0.6); border-radius: 4px; }
+  /* On screen, if tiny: browsers keep the screen on only for a video that
+     is visible (see keepAwake). */
+  #awake {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 1px;
+    height: 1px;
+    opacity: 0.01;
+    pointer-events: none;
+  }
+  .plain { background: none; color: #fff; }
+  .spinner {
+    width: 47px;
+    height: 47px;
+    border: 3px solid #464650;
+    border-top: 4px solid #fff;
+    border-radius: 50%;
+    animation: spin 1.08s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .v-head {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    display: flex;
+    align-items: flex-start;
+    min-height: 50px;
+    padding-top: env(safe-area-inset-top, 0px);
+    background: rgba(0, 0, 0, 0.706);
+  }
+  .caption {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    margin: 13px 10px 0 15px;
+    color: #0f0;
+    font-size: 16px;
+    line-height: 24px;
+    white-space: nowrap;
+  }
+  .caption span { flex: none; }
+  /* Keeps the space before [PAUSED], which a flex item would drop. */
+  #capPaused { white-space: pre; }
+  /* The path gives way from its start, so the file name stays visible. */
+  .caption .cap-path {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    direction: rtl;
+    text-align: left;
+  }
+  .v-controls {
+    flex: none;
+    display: flex;
+    align-items: center;
+    margin: 6px 6px 0 0;
+  }
+  /* 36px hit areas around 24px icons, 34px apart: the desktop's layout. */
+  .ctl {
+    width: 36px;
+    height: 36px;
+    margin: 0 -1px;
+    display: grid;
+    place-items: center;
+    color: var(--icon);
+  }
+  .dur { display: flex; align-items: center; margin-right: 8px; }
+  .dur .ctl { width: 30px; margin: 0 -5px; color: #969696; }
+  #durText { width: 50px; text-align: center; color: var(--icon); font-size: 16px; }
+  .trash { color: #c87878; }
+  .trash:disabled { opacity: 0.4; cursor: default; }
+  .trash:active { color: #ff3c3c; }
+  .trash:active svg { background: #5a1919; border-radius: 4px; box-shadow: 0 0 0 3px #5a1919; }
+
+  @media (hover: hover) {
+    .row:hover { background: var(--row-hover); }
+    .row:not(:hover) .row-icon { visibility: hidden; }
+    .row-icon.restart:hover { color: var(--accent); }
+    .row-icon.remove:hover { color: var(--close-hover); }
+    #continueBtn:enabled:hover { background: var(--row-hover); color: var(--accent); }
+    .back:hover { color: #ffc864; }
+    .media:hover { color: #64ff64; }
+    .trash:hover { color: #ff5a5a; }
+    .dur .ctl:hover, .dur:hover #durText { color: #fff; }
+  }
+  /* Fingers need bigger targets than the mouse, and the trash some room
+     from its neighbours. */
+  @media (hover: none) {
+    .row-icon { width: 40px; }
+    .trash { margin-left: 14px; }
+  }
+  /* Narrow screens: the caption gets its own line above the controls. */
+  @media (max-width: 560px) {
+    .v-head { flex-wrap: wrap; }
+    .caption { flex-basis: 100%; margin: 12px 12px 0 15px; }
+    .v-controls { margin: 2px 6px 4px auto; }
+  }
+
+  #tip {
+    position: fixed;
+    z-index: 50;
+    padding: 5px 6px;
+    background: #1e1e24;
+    border: 1px solid #464650;
+    border-radius: 4px;
+    color: #fff;
+    font-size: 11px;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+
+<div id="picker">
+  <header class="p-head">
+    <span class="p-title">Select Slideshow</span>
+    <button id="continueBtn" type="button" data-tip="Resume latest" disabled>
+      <svg width="8" height="10" viewBox="0 0 8 10"><polygon points="0,0 0,10 8,5" fill="currentColor"/></svg>
+      Continue
+    </button>
+  </header>
+  <ul id="rows"></ul>
+  <footer class="p-path" id="pathBar"></footer>
+</div>
+
+<section id="viewer" hidden aria-label="Slideshow">
+  <div id="stage">
+    <img id="slideImg" alt="" draggable="false">
+    <video id="slideVid" playsinline preload="auto" hidden></video>
+    <div id="noImage" class="overlay plain" hidden></div>
+    <div id="tapToPlay" class="overlay plain" hidden><span id="tapHint" class="hint">Tap to play</span></div>
+    <div id="loader" class="overlay" hidden><div class="spinner"></div><div>Loading...</div></div>
+    <div id="busy" class="overlay busy" hidden>Deleting...</div>
+  </div>
+  <video id="awake" playsinline preload="auto" aria-hidden="true">
+    <source src="/keepawake.mp4" type="video/mp4"><source src="/keepawake.webm" type="video/webm">
+  </video>
+  <header class="v-head">
+    <div class="caption"><span id="capCount"></span><span class="cap-path"><bdi id="capPath"></bdi></span><span id="capPaused"></span></div>
+    <div class="v-controls">
+      <div id="durCtl" class="dur" data-tip="Scroll to adjust duration">
+        <button id="minusBtn" class="ctl" type="button" data-tip="Decrease duration" aria-label="Decrease duration">
+          <svg width="20" height="24" viewBox="0 0 20 24"><path d="M5 12h10" stroke="currentColor" stroke-width="2"/></svg>
+        </button>
+        <span id="durText"></span>
+        <button id="plusBtn" class="ctl" type="button" data-tip="Increase duration" aria-label="Increase duration">
+          <svg width="20" height="24" viewBox="0 0 20 24"><path d="M5 12h10M10 5v14" stroke="currentColor" stroke-width="2"/></svg>
+        </button>
+      </div>
+      <button id="muteBtn" class="ctl" type="button" data-tip="Mute (M)" aria-label="Mute">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M3 9h4l5-4v14l-5-4H3z" fill="currentColor" stroke="none"/>
+          <path id="muteWaves" d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/>
+          <path id="muteCross" d="M15.5 9.5l5 5M20.5 9.5l-5 5" hidden/>
+        </svg>
+      </button>
+      <button id="backBtn" class="ctl back" type="button" data-tip="Back to picker" aria-label="Back to picker">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polygon points="12,3 3,11 21,11"/><rect x="6" y="12" width="12" height="8"/><rect x="11" y="16" width="2" height="4"/>
+        </svg>
+      </button>
+      <button id="trashBtn" class="ctl trash" type="button" data-tip="Move to trash" aria-label="Move to trash">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
+          <rect x="9" y="3" width="6" height="2"/><rect x="4" y="6" width="16" height="2"/>
+          <g fill="none" stroke="currentColor" stroke-width="2"><rect x="7" y="10" width="10" height="10"/><path d="M10 12v6M14 12v6"/></g>
+        </svg>
+      </button>
+      <button id="mediaBtn" class="ctl media" type="button" data-tip="Open image" aria-label="Open image">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="3" y="5" width="18" height="14"/><circle cx="8" cy="9" r="2" fill="currentColor" stroke="none"/><path d="M4 18l6-6 10 6"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+</section>
+
+<div id="banner" class="banner" hidden><span id="bannerText"></span><button id="bannerAction" type="button" hidden></button></div>
+<div id="tip" hidden></div>
+<script id="config" type="application/json">{}</script>
+
+<template id="rowTemplate">
+  <li class="row">
+    <button class="row-main" type="button"><span class="row-name"><span class="row-title"></span><span class="row-where"></span></span><span class="row-meta"></span></button>
+    <button class="row-icon restart" type="button" data-tip="Start fresh" aria-label="Start fresh">
+      <svg width="16" height="16" viewBox="0 0 16 16"><path d="M11 2.8A6 6 0 1 0 11 13.2" fill="none" stroke="currentColor" stroke-width="2"/><polygon points="14,8 9,5 9,11" fill="currentColor"/></svg>
+    </button>
+    <button class="row-icon remove" type="button" data-tip="Remove from recents" aria-label="Remove from recents">
+      <svg width="16" height="16" viewBox="0 0 16 16"><path d="M4 4l8 8M4 12l8-8" stroke="currentColor" stroke-width="2"/></svg>
+    </button>
+  </li>
+</template>
+
+<script>
+(() => {
+  'use strict';
+
+  // Request URLs carry the token only until the cookie set with the page is
+  // known to work (see boot): media URLs end up in "Open image" tabs and in
+  // copied image addresses, where the token would hand out full access.
+  // The page's own address keeps ?k=, as bookmarks and home-screen icons
+  // need it.
+  const K = new URLSearchParams(location.search).get('k');
+  let tokenInUrls = !!K;
+  const withK = (url) => (tokenInUrls ? url + (url.includes('?') ? '&' : '?') + 'k=' + encodeURIComponent(K) : url);
+  const $ = (id) => document.getElementById(id);
+  const els = {
+    picker: $('picker'), continueBtn: $('continueBtn'), rows: $('rows'),
+    banner: $('banner'), bannerText: $('bannerText'), bannerAction: $('bannerAction'),
+    pathBar: $('pathBar'), rowTemplate: $('rowTemplate'),
+    viewer: $('viewer'), stage: $('stage'), slideImg: $('slideImg'), slideVid: $('slideVid'), noImage: $('noImage'),
+    loader: $('loader'), busy: $('busy'), capCount: $('capCount'), capPath: $('capPath'),
+    capPaused: $('capPaused'), durCtl: $('durCtl'), durText: $('durText'),
+    minusBtn: $('minusBtn'), plusBtn: $('plusBtn'), backBtn: $('backBtn'),
+    trashBtn: $('trashBtn'), mediaBtn: $('mediaBtn'), tip: $('tip'),
+    muteBtn: $('muteBtn'), muteWaves: $('muteWaves'), muteCross: $('muteCross'),
+    tapToPlay: $('tapToPlay'), tapHint: $('tapHint'), awake: $('awake'),
+  };
+
+  // Filled in by the server: the limits shared with the desktop app
+  // (default_duration, max_duration, loader_delay_ms), its slide-time steps
+  // (duration_stops), whether a delete can be undone on the PC (can_undo),
+  // how many it keeps (undo_depth) and what its trash is called (trash).
+  const CONFIG = JSON.parse($('config').textContent);
+  const touchOnly = matchMedia('(hover: none)').matches;
+
+  // ---------- helpers ----------
+
+  // A tap this soon after what is under the finger changed is most likely
+  // the second tap of a double tap, aimed at what was there before: the
+  // buttons that delete and restore ignore it.
+  const TAP_GUARD_MS = 600;
+
+  // A message at the bottom: an error unless `info`, gone after 8 s unless
+  // `sticky`, with an optional button: `action` = {label, run}.
+  let bannerTimer = 0;
+  let bannerOffline = false;     // the banner says the PC cannot be reached
+  let bannerAt = 0;              // when it last changed
+  let bannerRun = null;          // what its button does
+  function showBanner(message, { sticky = false, info = false, action = null } = {}) {
+    els.bannerText.textContent = message;
+    els.bannerAction.hidden = !action;
+    if (action) els.bannerAction.textContent = action.label;
+    bannerRun = action && action.run;
+    els.banner.classList.toggle('info', info);
+    els.banner.hidden = false;
+    bannerOffline = false;
+    bannerAt = performance.now();
+    clearTimeout(bannerTimer);
+    if (!sticky) bannerTimer = setTimeout(() => { els.banner.hidden = true; }, 8000);
+  }
+  els.banner.addEventListener('click', () => { els.banner.hidden = true; });
+  els.bannerAction.addEventListener('click', (e) => {
+    // An Undo that replaced the one just tapped stays for a deliberate tap.
+    if (performance.now() - bannerAt < TAP_GUARD_MS) e.stopPropagation();
+    else if (bannerRun) bannerRun();
+  });
+
+  // Something worked: an error left by an earlier failure (to open, restart
+  // or remove a slideshow) goes.  A message about a delete stays, for its
+  // Undo.
+  function clearError() {
+    if (els.banner.hidden || els.banner.classList.contains('info')) return;
+    clearTimeout(bannerTimer);
+    els.banner.hidden = true;
+  }
+
+  // Said once, and taken back by the next request that gets through.
+  function unreachable() {
+    if (bannerOffline) return;
+    showBanner("Can't reach the PC - retrying...", { sticky: true });
+    bannerOffline = true;
+  }
+
+  // A request fails with .status, or with .offline when the PC did not
+  // answer at all.  Requests time out after 15 s, so a PC that went to
+  // sleep is noticed; those that may take long (a folder being read, the
+  // Recycle Bin) pass timeout: 0.
+  async function getJSON(url, options = {}) {
+    const { timeout = 15000, ...init } = options;
+    if (timeout && AbortSignal.timeout) init.signal = AbortSignal.timeout(timeout);
+    let res;
+    try {
+      res = await fetch(withK(url), Object.assign({ cache: 'no-store' }, init));
+    } catch (e) {
+      const err = new Error(e.name === 'TimeoutError' ? 'The PC did not answer' : "Can't reach the PC");
+      err.offline = true;
+      throw err;
+    }
+    if (bannerOffline) {
+      bannerOffline = false;
+      els.banner.hidden = true;
+    }
+    let data = null;
+    try { data = await res.json(); } catch (e) { /* non-JSON error body */ }
+    if (!res.ok) {
+      // 409: the server's index -> file mapping moved on (the list file was
+      // regenerated, or another device deleted a slide).  Every request that
+      // names a slide by index can see it, so it is handled here, once.
+      if (res.status === 409 && viewerOpen) reloadPlaylist();
+      // 410: the slideshow left the recent list on the PC (removed there, or
+      // pushed out by newer ones).  Nothing in it can be shown any more.
+      if (res.status === 410 && viewerOpen) {
+        closeViewer();
+        showBanner('This slideshow was removed from the recent list on the PC.', { sticky: true });
+      }
+      const err = new Error((data && data.error) || ('HTTP ' + res.status));
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  const post = (url, body, options) => getJSON(url, Object.assign({
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }, options));
+
+  // Tooltips follow the mouse, as on the desktop (none for touch).  The tip
+  // is measured once per target, not on every move.
+  let tipFor = null, tipW = 0, tipH = 0;
+  function hideTip() { els.tip.hidden = true; tipFor = null; }
+  document.addEventListener('pointermove', (e) => {
+    const target = e.pointerType === 'mouse' && e.target.closest && e.target.closest('[data-tip]');
+    if (!target || target.disabled) { hideTip(); return; }
+    if (target !== tipFor) {
+      tipFor = target;
+      els.tip.textContent = target.dataset.tip;
+      els.tip.hidden = false;
+      tipW = els.tip.offsetWidth;
+      tipH = els.tip.offsetHeight;
+    }
+    els.tip.style.left = Math.min(e.clientX + 12, innerWidth - 4 - tipW) + 'px';
+    els.tip.style.top = Math.min(e.clientY + 12, innerHeight - 4 - tipH) + 'px';
+  });
+  document.documentElement.addEventListener('mouseleave', hideTip);
+
+  // ---------- picker ----------
+
+  const HINT = (touchOnly ? 'Tap' : 'Click') + ' a recent list to resume, or ' +
+               (touchOnly ? 'tap' : 'click') + ' the restart icon to start fresh.';
+
+  function setPathBar(lines) {
+    els.pathBar.textContent = '';
+    for (const line of lines) {
+      const div = document.createElement('div');
+      div.textContent = line;
+      els.pathBar.appendChild(div);
+    }
+  }
+
+  let latest = null;     // what Continue resumes: the newest list that exists
+
+  // Greyed rows say why, for touch screens that never hover to see it.
+  const rowMeta = (item) => (item.exists ? item.meta : item.meta + ' • not found');
+
+  // Touch screens ask before the row icons act: they sit side by side, and
+  // a mis-tap loses a slideshow's place.  The question names the slideshow
+  // by its path and order, which no other has both of.
+  const ask = (question, item) => !touchOnly || confirm(question + '\n\n' + item.details[0] + ' (' + item.order + ')');
+
+  // The folder a recent list is in, as far as it tells it apart from the
+  // others of the same name (in other folders), for touch screens that
+  // never hover to see the path: D:\Photos and E:\Backup\Photos are in
+  // "D:\" and "…\Backup".  Empty for a list whose name no other has.
+  function places(items) {
+    const parentOf = (path) => {
+      const p = path.replace(/[\\/]+$/, '');
+      const cut = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+      // A root keeps its separator: "/", "D:\".
+      return cut > 0 && p[cut - 1] !== ':' ? p.slice(0, cut) : p.slice(0, cut + 1);
+    };
+    // Its tails, shortest first, then the whole of it: "Backup", "E:\Backup".
+    const tails = (folder) => {
+      const out = [];
+      for (let i = folder.length - 1; i > 0; i--) {
+        if ('/\\'.includes(folder[i - 1]) && !'/\\'.includes(folder[i])) out.push(folder.slice(i));
+      }
+      return out.concat([folder]);
+    };
+    const folders = new Map();      // name -> the folders lists of that name are in
+    for (const item of items) {
+      if (!folders.has(item.name)) folders.set(item.name, new Set());
+      folders.get(item.name).add(parentOf(item.details[0]));
+    }
+    return items.map((item) => {
+      const mine = parentOf(item.details[0]);
+      const others = [...folders.get(item.name)].filter((f) => f !== mine);
+      if (!others.length) return '';
+      const ends = (folder, tail) => folder === tail || (folder.endsWith(tail) && '/\\'.includes(folder[folder.length - tail.length - 1]));
+      const tail = tails(mine).find((t) => t === mine || !others.some((f) => ends(f, t)));
+      // All but the root's separator is all of it: "/home/u", not "…/home/u".
+      return mine.length - tail.length <= 1 ? mine : '…' + mine[mine.length - tail.length - 1] + tail;
+    });
+  }
+
+  function renderRecents(items) {
+    els.rows.textContent = '';
+    latest = items.find((item) => item.exists) || null;
+    els.continueBtn.disabled = !latest;
+    if (!items.length) {
+      const li = document.createElement('li');
+      li.className = 'empty';
+      li.textContent = 'No recent lists. Start a slideshow on the PC first.';
+      els.rows.appendChild(li);
+    }
+    const where = places(items);
+    items.forEach((item, k) => {
+      const row = els.rowTemplate.content.firstElementChild.cloneNode(true);
+      row.classList.toggle('missing', !item.exists);
+      row.querySelector('.row-title').textContent = item.name;
+      row.querySelector('.row-where').textContent = where[k];
+      row.querySelector('.row-meta').textContent = rowMeta(item);
+      item.row = row;
+      // A source that is missing now may be on a drive that is unplugged or
+      // asleep: opening it says why it cannot open, and keeps the session.
+      row.querySelector('.row-main').onclick = () => openViewer(item);
+      const restart = row.querySelector('.restart');
+      restart.disabled = !item.exists;
+      restart.onclick = () => {
+        if (ask('Start "' + item.name + '" over from the first slide? Its place will be lost.', item)) restartRecent(item);
+      };
+      row.querySelector('.remove').onclick = () => {
+        if (ask('Remove "' + item.name + '" from the recent list? Its place will be lost.', item)) removeRecent(item);
+      };
+      row.onmouseenter = () => setPathBar(item.details);
+      els.rows.appendChild(row);
+    });
+  }
+
+  els.rows.addEventListener('mouseleave', () => setPathBar([HINT]));
+  els.continueBtn.addEventListener('click', () => { if (latest) openViewer(latest); });
+  els.continueBtn.addEventListener('mouseenter', () => {
+    if (latest) setPathBar(['Resume where you left off: ' + latest.name]);
+  });
+  els.continueBtn.addEventListener('mouseleave', () => setPathBar([HINT]));
+
+  let recentsFailed = false;     // the banner shows a failed refresh
+  async function loadRecents() {
+    try {
+      renderRecents((await getJSON('/api/recents')).items || []);
+      if (recentsFailed) els.banner.hidden = true;
+      recentsFailed = false;
+    } catch (e) {
+      if (e.offline) {
+        unreachable();
+        return;
+      }
+      showBanner('Could not load recents: ' + e.message, { sticky: true });
+      recentsFailed = true;
+    }
+  }
+
+  // Restart and remove wait for the save sent when the viewer closed: it
+  // could otherwise land after them and write the old position back.
+  let pendingSave = Promise.resolve();
+
+  async function restartRecent(item) {
+    keepAwake(true);     // while this is still the tap
+    try {
+      await pendingSave;
+      await post('/api/restart', { id: item.id, sort: item.sort });
+      openViewer(item);
+    } catch (e) {
+      keepAwake(false);
+      showBanner('Could not restart: ' + e.message, { sticky: true });
+      if (e.status === 410) loadRecents();     // removed elsewhere: so is its row
+    }
+  }
+
+  async function removeRecent(item) {
+    try {
+      await pendingSave;
+      await post('/api/remove', { id: item.id, sort: item.sort });
+    } catch (e) {
+      // 410: already gone, which is what was asked for.
+      if (e.status !== 410) showBanner('Could not remove: ' + e.message, { sticky: true });
+    }
+    loadRecents();
+  }
+
+  // Not while a slideshow opens: its row shows that it is opening.
+  setInterval(() => { if (!viewerOpen && !opening && !document.hidden) loadRecents(); }, 20000);
+
+  // ---------- viewer ----------
+
+  const state = {
+    id: null, sort: null, total: 0, index: 0, version: '',
+    durationMs: 30000, paused: false, elapsed: 0, lastTick: 0,
+    ready: false,       // the slide at index is on screen (or known to be broken)
+    played: false,      // its video has played through once (pictures: at once)
+    blocked: false,     // the browser refused to start its video: a tap starts it
+    pressing: false,    // a header button is held: freeze, like the desktop
+    durationDirty: false,   // changed here, so saves carry it (see flushSession)
+    items: new Map(),   // index -> {name, path, hold_ms, kind, g, f}
+    shownAt: 0,         // when the slide at index appeared
+  };
+  const preloaded = new Set();
+  let viewerOpen = false;
+  let raf = null;
+
+  const wrap = (i) => ((i % state.total) + state.total) % state.total;
+
+  // This page's own id, which the PC tells it apart by from other tabs and
+  // devices on the same address: the pictures a page has moved on from are
+  // not converted, and the PC learns that from the page's newer ones.  Sent
+  // only for pictures the PC converts, as it makes their addresses this
+  // page's own, which the browser's cache cannot share with another page.
+  const pageId = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER);
+
+  // A slide's picture or video, by the playlist build and file id its item
+  // names rather than by position: deletes and undos elsewhere renumber
+  // positions, and a video playing here must keep its address for the byte
+  // ranges still to come.  The address is unique per file and build, so the
+  // browser cache never serves another file under it.
+  function mediaPath(item) {
+    return '/api/image?id=' + encodeURIComponent(state.id) +
+           '&sort=' + encodeURIComponent(state.sort) +
+           '&g=' + encodeURIComponent(item.g) + '&f=' + item.f +
+           (item.converted ? '&p=' + pageId : '');
+  }
+  const imageUrl = (item) => withK(mediaPath(item));
+
+  function playlistUrl(id, sort) {
+    return '/api/playlist?id=' + encodeURIComponent(id) + '&sort=' + encodeURIComponent(sort);
+  }
+
+  // Pictures being downloaded, by index.  Moving on cancels those no longer
+  // next to the slide on screen, so a slow link carries only what will be
+  // seen.
+  const loading = new Map();
+
+  // Slide i's picture, downloading (or already downloaded: the browser
+  // keeps it).  A preload still under way is shared.
+  function loadImage(i, item) {
+    let im = loading.get(i);
+    if (!im) {
+      const fresh = im = new Image();
+      const done = () => { if (loading.get(i) === fresh) loading.delete(i); };
+      im.addEventListener('load', done);
+      im.addEventListener('error', done);
+      loading.set(i, im);
+      im.src = imageUrl(item);
+    }
+    return im;
+  }
+
+  // Stop the downloads of slides not in `keep`, and forget that they were
+  // preloaded, so each is preloaded again once it is a neighbour.
+  function cancelLoads(keep) {
+    for (const [n, im] of loading) {
+      if (keep.includes(n)) continue;
+      loading.delete(n);
+      im.onload = im.onerror = null;
+      im.removeAttribute('src');     // stops the download
+    }
+    for (const n of preloaded) if (!keep.includes(n)) preloaded.delete(n);
+  }
+
+  // Neighbours' details, and their pictures (videos stream when shown).
+  // Settles once the picture has loaded or failed, or at once when there is
+  // none to load; never if the download is cancelled.
+  function preload(i) {
+    const n = wrap(i);
+    if (preloaded.has(n)) return Promise.resolve();
+    preloaded.add(n);
+    const version = state.version;
+    return fetchItem(n).then((item) => {
+      if (item.kind === 'video' || !preloaded.has(n) || state.version !== version) return;
+      // Taps may have moved on while the details were on their way: a
+      // slide no longer next to the one on screen would share the link
+      // with it, and so would any while it is still loading.  The slide on
+      // screen preloads its neighbours again once it is up.
+      const near = n === wrap(state.index + 1) || n === wrap(state.index - 1);
+      if (!near || !state.ready) {
+        preloaded.delete(n);
+        return;
+      }
+      const im = loadImage(n, item);
+      if (im.complete) return;
+      return new Promise((done) => {
+        im.addEventListener('load', done, { once: true });
+        im.addEventListener('error', done, { once: true });
+      });
+    }, () => {});
+  }
+
+  // Adopt a playlist mapping and show slide i of it.  Everything cached per
+  // index described the old mapping, so it goes.  False if the list is empty.
+  function applyPlaylist(total, version, i, save) {
+    state.items.clear();
+    cancelLoads([]);
+    preloaded.clear();
+    if (!total) return false;
+    state.total = total;
+    state.version = version || '';
+    show(i, save);
+    return true;
+  }
+
+  let reloading = null;
+
+  // Where the video on screen was when its slide had to be loaded again,
+  // {path, at}: a reload after the PC restarted or rescanned, or a retry
+  // while it could not be reached, then picks up there if it lands on the
+  // same file.  Kept until a slide has loaded or failed for good.
+  let resumeVideo = null;
+  function keepVideoPlace(item) {
+    const v = els.slideVid;
+    if (item && item.kind === 'video' && !v.hidden && v.currentTime > 0) resumeVideo = { path: item.path, at: v.currentTime };
+  }
+
+  // Re-read the playlist after a 409, staying on the file on screen: another
+  // device's delete or a rescan may have moved it to another position.
+  // Several in-flight requests can hit the same 409, so one reload serves
+  // them all.
+  function reloadPlaylist() {
+    if (!reloading) {
+      const id = state.id;
+      const shown = state.items.get(state.index);
+      if (state.ready) keepVideoPlace(shown);
+      reloading = getJSON(playlistUrl(id, state.sort) + '&i=' + state.index +
+                          (shown ? '&at=' + encodeURIComponent(shown.path) : ''), { timeout: 0 })
+        .then((data) => {
+          if (!viewerOpen || state.id !== id) return;
+          if (applyPlaylist(data.total, data.version, data.index, false)) return;
+          closeViewer();
+          showBanner('This slideshow is empty now: its files were deleted or moved, or its list changed.', { info: true });
+        })
+        .catch((e) => showBanner('Could not reload the slideshow: ' + e.message, { sticky: true }))
+        .finally(() => { reloading = null; });
+    }
+    return reloading;
+  }
+
+  // Opening can take a while: the PC reads a folder to its end first, and
+  // rescans one opened more than a few minutes ago in the background.  The
+  // row says what is going on meanwhile.
+  function showOpening(item) {
+    const meta = item.row && item.row.querySelector('.row-meta');
+    els.continueBtn.disabled = true;
+    if (meta) {
+      item.row.classList.add('opening');
+      meta.textContent = 'Opening...';
+    }
+    const slow = setTimeout(() => {
+      if (meta) meta.textContent = 'Still reading the ' + (item.kind === 'list' ? 'list' : 'folder') + ' on the PC...';
+    }, 8000);
+    return () => {
+      clearTimeout(slow);
+      els.continueBtn.disabled = !latest;
+      if (meta) {
+        item.row.classList.remove('opening');
+        meta.textContent = rowMeta(item);
+      }
+    };
+  }
+
+  let opening = false;
+  async function openViewer(item) {
+    if (viewerOpen || opening) return;     // a double click opens it once
+    opening = true;
+    const opened = showOpening(item);
+    keepAwake(true);     // while this is still the tap
+    try {
+      const data = await getJSON(playlistUrl(item.id, item.sort), { timeout: 0 });
+      if (!data.total) {
+        keepAwake(false);
+        showBanner('This slideshow list is empty.');
+        return;
+      }
+      clearError();
+      state.id = data.id;
+      state.sort = data.sort;
+      state.durationMs = Math.round((data.duration || CONFIG.default_duration) * 1000);
+      state.durationDirty = false;
+      state.paused = false;
+      lastSent = '';      // a new session: its first save always goes out
+      viewerOpen = true;
+      els.picker.hidden = true;
+      els.viewer.hidden = false;
+      history.pushState({ viewer: true }, '');
+      renderDuration();
+      applyPlaylist(data.total, data.version, data.index, false);
+      state.lastTick = performance.now();
+      raf = requestAnimationFrame(tick);
+    } catch (e) {
+      keepAwake(false);
+      showBanner('Could not open slideshow: ' + e.message, { sticky: true });
+      if (e.status === 410) loadRecents();     // removed elsewhere: so is its row
+    } finally {
+      opening = false;
+      opened();
+    }
+  }
+
+  function closeViewer() {
+    if (!viewerOpen) return;
+    pendingSave = Promise.resolve(flushSession(true));
+    viewerOpen = false;
+    cancelAnimationFrame(raf);
+    loadSeq++;                       // drop any image still loading
+    cancelLoads([]);
+    clearTimeout(retryTimer);
+    keepAwake(false);
+    els.loader.hidden = true;
+    els.noImage.hidden = true;
+    els.slideImg.hidden = false;
+    els.viewer.hidden = true;
+    els.picker.hidden = false;
+    els.slideImg.removeAttribute('src');
+    stopVideo();
+    hideTip();
+    // Refresh once the position has been written back, so the row's
+    // "stopped at" line is already up to date.
+    pendingSave.then(loadRecents);
+  }
+
+  // Opening the viewer pushed a history entry, so leaving it is "back" -
+  // the phone's back gesture and the home button do the same thing.
+  window.addEventListener('popstate', () => { if (viewerOpen) closeViewer(); });
+
+  function show(i, save = true) {
+    state.index = wrap(i);
+    state.elapsed = 0;
+    cancelLoads([state.index, wrap(state.index + 1), wrap(state.index - 1)]);
+    renderCaption();
+    loadMedia(state.index);
+    if (save) scheduleSessionSave();
+  }
+
+  // The desktop keeps the previous slide on screen until the next one has
+  // decoded, dimming it behind "Loading..." only if that takes a while.
+  let loadSeq = 0;
+  let loaderTimer = 0;
+  let retryTimer = 0;
+  function loadMedia(i, again = false) {
+    const seq = ++loadSeq;
+    state.ready = false;
+    setBlocked(false);
+    clearTimeout(loaderTimer);
+    clearTimeout(retryTimer);
+    loaderTimer = setTimeout(() => { if (seq === loadSeq) els.loader.hidden = false; }, CONFIG.loader_delay_ms);
+    // The slide timer starts when the slide appears, as on the desktop.
+    // A slide that cannot be shown says why, and its time runs as usual.
+    const settle = (ok, video, why) => {
+      if (seq !== loadSeq) return false;
+      resumeVideo = null;
+      clearTimeout(loaderTimer);
+      els.loader.hidden = true;
+      els.noImage.textContent = why || '';
+      els.noImage.hidden = ok;
+      els.slideImg.hidden = !ok || video;
+      els.slideVid.hidden = !ok || !video;
+      if (!video) stopVideo();
+      if (!video && !state.paused) keepAwake(true);     // a video before it may have kept the screen on
+      renderMute();
+      state.ready = true;
+      state.shownAt = performance.now();
+      state.elapsed = 0;
+      state.played = !video;     // a video has yet to play through once
+      // The neighbours load once this slide is up: on a slow link they
+      // would otherwise share it with this one.  The next first, and the
+      // one before once it is done: a picture the PC converts slowly (a big
+      // JPEG XL) would otherwise hold up the next, which a tap shows.
+      preload(i + 1).then(() => { if (seq === loadSeq) preload(i - 1); });
+      return true;
+    };
+    const failed = (e) => {
+      // 409 and 410 are answered in getJSON: a reload, or back to the list.
+      if (seq !== loadSeq || e.status === 409 || e.status === 410) return;
+      // 503: a big picture the PC gave up converting, as this page asked
+      // for two newer ones before its turn came (it came back to this
+      // slide meanwhile).  Asked for again, it is the newest.
+      if (e.status === 503) {
+        retryTimer = setTimeout(() => { if (seq === loadSeq) loadMedia(i, again); }, 1000);
+        return;
+      }
+      if (!e.offline) {
+        settle(false, false, e.message);
+        return;
+      }
+      // The PC is off, asleep or off the network: keep the slide (and its
+      // timer) where it is, and try again until it answers.
+      unreachable();
+      retryTimer = setTimeout(() => { if (seq === loadSeq) loadMedia(i); }, 3000);
+    };
+    // The server's reason for a picture or video that did not load, or the
+    // browser's lack of support for one it sent.  One the server sends
+    // when asked again failed in passing (a dropped connection, or a big
+    // picture the PC gave up converting, see failed): it loads again, once.
+    const explain = (item, video) => mediaFailure(item).then((why) => {
+      if (seq !== loadSeq) return;
+      if (why === null && !again) loadMedia(i, true);
+      else settle(false, false, why || (video ? "This browser can't play this video's format" : "This browser can't show this picture's format"));
+    }, failed);
+    fetchItem(i).then((item) => {
+      if (seq !== loadSeq) return;
+      if (item.kind === 'video') {
+        const at = resumeVideo && resumeVideo.path === item.path ? resumeVideo.at : 0;
+        return loadVideo(imageUrl(item), at, settle, () => {
+          keepVideoPlace(item);
+          explain(item, true);
+        });
+      }
+      const im = loadImage(i, item);
+      im.onload = () => { if (settle(true, false)) els.slideImg.src = im.src; };
+      // Only for the slide on screen: asking why converts a picture again.
+      im.onerror = () => { if (seq === loadSeq) explain(item, false); };
+    }, failed);
+  }
+
+  // Why an item's media did not load, or null when the server sends it.
+  // One byte is enough to learn whether the server sent the file (its error
+  // answers are JSON); rejects when the PC cannot be reached, or with what
+  // loadMedia's failed handles.  The PC keeps its latest conversions, so
+  // this costs none, but a picture it gave up converting is converted now,
+  // which can be slow: no time limit.
+  async function mediaFailure(item) {
+    try {
+      await getJSON(mediaPath(item), { headers: { Range: 'bytes=0-0' }, timeout: 0 });
+    } catch (e) {
+      if (e.offline || e.status === 409 || e.status === 410 || e.status === 503) throw e;
+      return e.message;
+    }
+    return null;
+  }
+
+  // A video loops; the timer ends the slide (see tick).  It starts `at`
+  // seconds in: where it was when it had to be loaded again.
+  function loadVideo(url, at, settle, onError) {
+    const v = els.slideVid;
+    v.muted = mutedPref;
+    v.onloadedmetadata = at ? () => { v.currentTime = at; } : null;
+    v.onloadeddata = () => { if (settle(true, true)) playVideo(); };
+    v.onerror = onError;
+    v.onended = () => {
+      state.played = true;
+      v.currentTime = 0;
+      playVideo();
+    };
+    v.src = url;
+    v.load();
+  }
+
+  // Start (or resume) the video on screen.  Browsers start one with sound
+  // only after a tap: a refused start is retried muted, and the speaker
+  // shows it.  One refused even muted (Low Power Mode on an iPhone) asks for
+  // a tap, and the slide moves on after its time meanwhile (see tick).
+  function playVideo() {
+    const v = els.slideVid;
+    if (state.paused || v.hidden) return;
+    const src = v.src;
+    const refused = (e) => e.name === 'NotAllowedError' && v.src === src && !v.hidden;
+    v.play().then(() => setBlocked(false), (e) => {
+      if (!refused(e)) return;
+      if (v.muted) {
+        setBlocked(true);
+        return;
+      }
+      v.muted = true;
+      renderMute();
+      v.play().then(() => setBlocked(false), (e2) => { if (refused(e2)) setBlocked(true); });
+    });
+  }
+
+  function setBlocked(blocked) {
+    state.blocked = blocked;
+    els.tapToPlay.hidden = !blocked;
+  }
+
+  // The <video> is the truth: a pause from outside the page (the phone's
+  // media controls, unplugged headphones) pauses the slideshow, and a play
+  // from there resumes it, so [PAUSED] and the timer follow the player.
+  // The page's own pauses are told apart: its pause button sets
+  // state.paused first, a video that ends is ended, one being replaced or
+  // removed is not ready or hidden, and one paused while the page is in the
+  // background plays again when it returns (see visibilitychange).  A video
+  // that failed (its download was cut off) is paused by the browser; the
+  // slide is loaded again or explained instead (see loadMedia), and the
+  // show goes on.
+  els.slideVid.addEventListener('pause', () => {
+    const v = els.slideVid;
+    if (!viewerOpen || v.hidden || v.ended || v.error || !state.ready || document.hidden || state.paused) return;
+    setPaused(true);
+  });
+  els.slideVid.addEventListener('play', () => {
+    if (viewerOpen && !els.slideVid.hidden && state.paused) setPaused(false);
+  });
+
+  // Sound on or off for every video, remembered on this device.
+  let mutedPref = false;
+  try { mutedPref = localStorage.getItem('muted') === '1'; } catch (e) { /* storage blocked */ }
+
+  function renderMute() {
+    const v = els.slideVid;
+    const muted = v.hidden ? mutedPref : v.muted;
+    els.muteWaves.toggleAttribute('hidden', muted);
+    els.muteCross.toggleAttribute('hidden', !muted);
+    els.muteBtn.dataset.tip = muted ? 'Sound on (M)' : 'Mute (M)';
+    els.muteBtn.setAttribute('aria-label', muted ? 'Sound on' : 'Mute');
+    if (tipFor === els.muteBtn) hideTip();     // back with the new text as the mouse moves
+  }
+
+  function toggleMute() {
+    const v = els.slideVid;
+    mutedPref = !(v.hidden ? mutedPref : v.muted);
+    try { localStorage.setItem('muted', mutedPref ? '1' : ''); } catch (e) { /* not remembered */ }
+    v.muted = mutedPref;
+    renderMute();
+    // Inside the tap, the browser lets it start, with sound; an iPhone then
+    // allows sound for the videos after it too.
+    if (!v.hidden && v.paused && !v.ended && state.ready && !state.paused) playVideo();
+    if (!state.paused) keepAwake(true);     // a muted video does not keep the screen on
+  }
+
+  function stopVideo() {
+    const v = els.slideVid;
+    v.onloadedmetadata = v.onloadeddata = v.onerror = v.onended = null;
+    v.pause();
+    if (v.hasAttribute('src')) { v.removeAttribute('src'); v.load(); }
+    v.hidden = true;
+  }
+
+  function renderCaption() {
+    const item = state.items.get(state.index);
+    els.capCount.textContent = 'Slide ' + (state.index + 1) + '/' + state.total + ' - ';
+    // Forward slashes, as the desktop shows them.
+    els.capPath.textContent = item ? item.path.replace(/\\/g, '/') : '';
+    els.capPaused.textContent = state.paused ? ' [PAUSED]' : '';
+  }
+
+  // Slide i's details.  Callers asking at once (showing a slide while it is
+  // still being preloaded) share one request.
+  const itemRequests = new Map();
+  function fetchItem(i) {
+    if (state.items.has(i)) return Promise.resolve(state.items.get(i));
+    const key = state.id + '|' + state.version + '|' + i;
+    if (!itemRequests.has(key)) {
+      itemRequests.set(key, requestItem(i).finally(() => itemRequests.delete(key)));
+    }
+    return itemRequests.get(key);
+  }
+
+  async function requestItem(i) {
+    // The answer describes index i of *this* list and version.  If a delete
+    // or another list replaced that mapping while the request was in flight,
+    // caching it would label a slide with a neighbour's (or a trashed) name.
+    const id = state.id, version = state.version;
+    const data = await getJSON('/api/item?id=' + encodeURIComponent(id) +
+                               '&sort=' + encodeURIComponent(state.sort) + '&i=' + i +
+                               '&v=' + encodeURIComponent(version));
+    if (state.id === id && state.version === version) {
+      state.items.set(i, data);
+      if (viewerOpen && state.index === i) renderCaption();
+    }
+    return data;
+  }
+
+  // -- keeping the screen on --
+
+  // A running slideshow keeps the screen on.  The Wake Lock API needs a
+  // secure page (https or localhost), which a LAN link is not; there a tiny
+  // silent video plays instead, as browsers keep the screen on while a
+  // visible video with sound plays.  A video with sound first starts only
+  // from a tap, so this is called from tap handlers.  It rests while a
+  // slide's video plays with sound, which keeps the screen on itself: an
+  // iPhone plays one video with sound at a time, and would pause the slide's.
+  let wakeLock = null;    // a promise of the screen lock, while one is wanted
+  function keepAwake(on) {
+    if (!('wakeLock' in navigator)) {
+      const v = els.slideVid;
+      if (!on || (!v.paused && !v.muted)) els.awake.pause();
+      else els.awake.play().catch(() => { /* not in a tap: the next tap tries again */ });
+    } else if (on && !wakeLock) {
+      const lock = navigator.wakeLock.request('screen').then((l) => {
+        // The browser lets go of it when the page is hidden.
+        l.addEventListener('release', () => { if (wakeLock === lock) wakeLock = null; });
+        return l;
+      }, () => {
+        if (wakeLock === lock) wakeLock = null;
+        return null;
+      });
+      wakeLock = lock;
+    } else if (!on && wakeLock) {
+      wakeLock.then((l) => l && l.release());
+      wakeLock = null;
+    }
+  }
+  // Wound back before its end rather than looped: Safari lets the screen
+  // sleep during a looping video.
+  els.awake.addEventListener('timeupdate', () => { if (els.awake.currentTime > 2) els.awake.currentTime = 0; });
+
+  // -- timer --
+
+  function tick(now) {
+    if (!viewerOpen) return;
+    const dt = Math.min(1000, now - state.lastTick);
+    state.lastTick = now;
+    if (!state.paused && state.ready && !state.pressing && els.busy.hidden) {
+      state.elapsed += dt;
+      // The desktop's rule: the slide ends when its time is up, but not
+      // before its animation or video has played through once.  A video
+      // that is not playing although the show runs (its start was refused)
+      // never will, so it gives way a little after its time.  One the
+      // browser paused because it failed is not stuck: it is loaded again
+      // (409), retried (the PC was not reached) or explained (see
+      // loadMedia), which ends its wait.
+      const item = state.items.get(state.index);
+      const v = els.slideVid;
+      const stuck = !v.hidden && v.paused && !v.ended && !v.error && state.elapsed >= state.durationMs + 2000;
+      const played = (state.played || stuck) && state.elapsed >= (item ? item.hold_ms : 0);
+      if (played && state.elapsed >= state.durationMs) show(state.index + 1);
+    }
+    raf = requestAnimationFrame(tick);
+  }
+
+  function setPaused(paused) {
+    state.paused = paused;
+    keepAwake(!paused);
+    renderCaption();
+  }
+
+  function togglePause() {
+    if (state.blocked) {
+      // Inside the tap, which lets the browser start it, with sound.
+      keepAwake(true);
+      els.slideVid.muted = mutedPref;
+      renderMute();
+      playVideo();
+      return;
+    }
+    setPaused(!state.paused);
+    if (state.paused) els.slideVid.pause();
+    else playVideo();
+  }
+
+  // Tenths only where there are any, as on the desktop: "3600s" fits.
+  function renderDuration() {
+    els.durText.textContent = +(state.durationMs / 1000).toFixed(1) + 's';
+  }
+
+  // One step up (1) or down (-1) the desktop's ladder of slide times
+  // (store::step_duration), without raising a shorter one set on the PC.
+  function stepDuration(dir) {
+    const d = state.durationMs / 1000, stops = CONFIG.duration_stops;
+    const next = dir > 0 ? stops.find((s) => s > d + 1e-9) : [...stops].reverse().find((s) => s < d - 1e-9);
+    if (next === undefined) return;
+    state.durationMs = Math.round(Math.min(CONFIG.max_duration, next) * 1000);
+    state.durationDirty = true;
+    renderDuration();
+    scheduleSessionSave();
+  }
+
+  // The deletes that can still be undone, newest last, as the desktop's
+  // Ctrl+Z goes back through them.  The server keeps as many.
+  const undos = [];
+  const undoAction = (d) => (d ? { label: 'Undo', run: () => undoDelete(d) } : null);
+
+  async function deleteSlide(i) {
+    const id = state.id, sort = state.sort;
+    const shown = state.items.get(i);
+    const name = shown ? shown.name : 'the file';
+    // A slow Recycle Bin can outlast the viewer: an answer for a list that
+    // is no longer open must not be applied to whatever is open now.
+    const stillOpen = () => viewerOpen && state.id === id && state.sort === sort;
+    // One at a time: the second tap of a double tap must not delete again.
+    els.trashBtn.disabled = true;
+    els.busy.hidden = false;
+    try {
+      const data = await post('/api/delete', { id, sort, i, v: state.version }, { timeout: 0 });
+      // The desktop's toast, with its Ctrl+Z as a button.  A file another
+      // program deleted or moved first leaves too, with nothing to undo.
+      const deleted = CONFIG.can_undo && !data.gone ? { id, sort, name, undo: data.undo } : null;
+      if (deleted && undos.push(deleted) > CONFIG.undo_depth) undos.shift();
+      const what = data.gone ? name + ' was already gone' : 'Moved ' + name + ' to the ' + CONFIG.trash;
+      showBanner(what + (data.total ? '' : '. That was the last one.'), {
+        info: true,
+        action: undoAction(deleted),
+      });
+      if (!stillOpen()) return;
+      // The new version also makes the next session save go out even though
+      // the index is unchanged, so recents.json stops naming the trashed file.
+      if (!applyPlaylist(data.total, data.version, data.index, true)) closeViewer();
+    } catch (e) {
+      if (e.status === 409 && stillOpen()) {
+        await reloadPlaylist();    // already started by getJSON; this waits for it
+        showBanner('The slideshow changed (a file was deleted or added elsewhere), so ' +
+                   'nothing was deleted. Check the picture and try again.');
+      } else {
+        showBanner('Could not delete ' + name + ': ' + e.message, { sticky: true });
+      }
+    } finally {
+      els.trashBtn.disabled = false;
+      els.busy.hidden = true;
+    }
+  }
+
+  // Restore a delete; the message then offers the one before it, if any.
+  async function undoDelete(d) {
+    const at = undos.indexOf(d);
+    if (at < 0) return;     // already restored
+    undos.splice(at, 1);
+    try {
+      const data = await post('/api/undo-delete', { id: d.id, sort: d.sort, undo: d.undo }, { timeout: 0 });
+      const before = undos[undos.length - 1];
+      showBanner('Restored ' + d.name + (before ? '. Undo again to restore ' + before.name + '.' : ''), {
+        info: true,
+        action: undoAction(before),
+      });
+      if (!viewerOpen) {
+        loadRecents();
+      } else if (state.id === d.id && state.sort === d.sort) {
+        // Show it again; without its position (the list was rescanned
+        // meanwhile) the reload keeps the slide on screen.
+        if (data.index === null) reloadPlaylist();
+        else applyPlaylist(data.total, data.version, data.index, true);
+      }
+    } catch (e) {
+      // The PC was not reached, or could not put the file back (the server
+      // keeps the delete then): it is still in the trash, and can be tried
+      // again.  Put back in its place, as the server does.
+      const again = e.offline || e.status >= 500;
+      if (again) {
+        const after = undos.findIndex((u) => u.undo > d.undo);
+        undos.splice(after < 0 ? undos.length : after, 0, d);
+        if (undos.length > CONFIG.undo_depth) undos.shift();
+      }
+      showBanner('Could not restore ' + d.name + ': ' + e.message, {
+        sticky: true,
+        action: again ? { label: 'Retry', run: () => undoDelete(d) } : null,
+      });
+    }
+  }
+
+  // -- header controls --
+
+  for (const btn of document.querySelectorAll('.v-controls button')) {
+    btn.addEventListener('pointerdown', () => { state.pressing = true; });
+    // No focus from a mouse click: a focused trash button would delete
+    // again on the next Enter press.
+    btn.addEventListener('mousedown', (e) => e.preventDefault());
+  }
+  window.addEventListener('pointerup', () => { state.pressing = false; });
+  window.addEventListener('pointercancel', () => { state.pressing = false; });
+
+  els.muteBtn.addEventListener('click', toggleMute);
+  els.minusBtn.addEventListener('click', () => stepDuration(-1));
+  els.plusBtn.addEventListener('click', () => stepDuration(1));
+  els.backBtn.addEventListener('click', () => history.back());
+  // Both act on the slide on screen.  While the next one is still loading
+  // the previous image is showing but state.index is already the new one,
+  // so they wait until it lands (the timer is frozen while they are held).
+  // The trash also waits a moment after it lands: a double tap's second tap
+  // was meant for the slide before (see TAP_GUARD_MS).
+  els.trashBtn.addEventListener('click', () => {
+    if (!state.ready || performance.now() - state.shownAt < TAP_GUARD_MS) return;
+    // Where the trash cannot give files back (macOS), there is no Undo, so
+    // the button asks first.
+    const shown = state.items.get(state.index);
+    if (!CONFIG.can_undo && !confirm('Move ' + (shown ? shown.name : 'this file') + ' to the ' + CONFIG.trash + '?')) return;
+    deleteSlide(state.index);
+  });
+  els.mediaBtn.addEventListener('click', () => {
+    const item = state.items.get(state.index);
+    if (state.ready && item) window.open(imageUrl(item), '_blank', 'noopener');
+  });
+
+  // -- the image area: the desktop's mouse mapping, plus touch --
+
+  let press = null;
+  let lastPointer = 'mouse';
+  els.stage.addEventListener('pointerdown', (e) => {
+    lastPointer = e.pointerType;
+    press = { x: e.clientX, y: e.clientY, t: performance.now() };
+    if (e.button === 1) e.preventDefault();          // no autoscroll on middle click
+  });
+  els.stage.addEventListener('pointercancel', () => { press = null; });
+  els.stage.addEventListener('pointerup', (e) => {
+    const p = press;
+    press = null;
+    if (!p) return;
+    if (!state.paused) keepAwake(true);     // if refused so far, a tap allows it
+    if (e.pointerType === 'mouse') {
+      // Left click: previous slide.  Middle: pause.  (Right: contextmenu.)
+      if (e.button === 0) show(state.index - 1);
+      else if (e.button === 1) togglePause();
+      return;
+    }
+    const dx = e.clientX - p.x, dy = e.clientY - p.y, dt = performance.now() - p.t;
+    const adx = Math.abs(dx), ady = Math.abs(dy);
+    if (adx > ady * 1.4 && (adx > 42 || (dt < 260 && adx > 24))) {
+      show(state.index + (dx < 0 ? 1 : -1));          // swipe
+    } else if (adx < 12 && ady < 12 && dt < 500) {
+      // Tap: left third back, right third forward, middle pauses.
+      const third = els.stage.clientWidth / 3;
+      if (p.x < third) show(state.index - 1);
+      else if (p.x > third * 2) show(state.index + 1);
+      else togglePause();
+    }
+  });
+  // Right click: next slide.  A touch long-press keeps the browser's menu.
+  els.stage.addEventListener('contextmenu', (e) => {
+    if (lastPointer !== 'mouse') return;
+    e.preventDefault();
+    show(state.index + 1);
+  });
+
+  // Wheel: previous/next, or the duration when over it.
+  let lastWheel = 0;
+  els.viewer.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const now = performance.now();
+    if (now - lastWheel < 250) return;               // one step per notch, not per trackpad tick
+    const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    if (Math.abs(delta) < 8) return;
+    lastWheel = now;
+    if (els.durCtl.contains(e.target)) stepDuration(delta < 0 ? 1 : -1);
+    else show(state.index + (delta > 0 ? 1 : -1));
+  }, { passive: false });
+
+  // Keys: arrows, space and M, and Esc goes back to the list, as on the
+  // desktop.
+  window.addEventListener('keydown', (e) => {
+    if (!viewerOpen) return;
+    if (!state.paused) keepAwake(true);     // if refused so far, a key allows it
+    if (e.key === 'ArrowRight') { e.preventDefault(); show(state.index + 1); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); show(state.index - 1); }
+    else if (e.key === ' ' || e.key === 'Spacebar') { e.preventDefault(); togglePause(); }
+    else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); toggleMute(); }
+    else if (e.key === 'Escape') { e.preventDefault(); history.back(); }     // as the back button does
+  });
+
+  // -- session sync --
+
+  let sessionTimer = 0;
+  let sessionDue = 0;     // when the save waited for goes out at the latest
+  // What the last save described.  Keyed on the list, its version and the
+  // duration as well as the index: the same index in another list, or after
+  // a delete, is a different slide and must still be saved.
+  let lastSent = '';
+
+  // A save goes out once the slides rest for a moment, but at least every
+  // few seconds while they move on faster: its answer is how a page that
+  // has every slide's details learns that a delete elsewhere renumbered
+  // them.  So one goes even when it describes the same slide as the last
+  // (a short loop comes round to it again); the PC writes nothing for it.
+  // Only leaving the page skips one that would say nothing new.
+  function scheduleSessionSave() {
+    clearTimeout(sessionTimer);
+    const now = performance.now();
+    if (!sessionDue) sessionDue = now + 2400;
+    sessionTimer = setTimeout(() => flushSession(false), Math.min(1200, sessionDue - now));
+  }
+
+  function flushSession(keepalive) {
+    clearTimeout(sessionTimer);
+    sessionDue = 0;
+    if (!state.id || !state.total) return null;
+    const duration = state.durationMs / 1000;
+    const key = [state.id, state.sort, state.version, state.index, duration].join('|');
+    if (key === lastSent && keepalive) return null;
+    lastSent = key;
+    // No version: the save is kept even if the mapping just moved on (the
+    // server would otherwise refuse it).  It names the file on screen, which
+    // the server saves wherever it is now, the index standing in until the
+    // slide's details have come.  The duration only goes along once changed
+    // here, so a value changed on the PC meanwhile isn't overwritten by the
+    // one this page loaded with.
+    const id = state.id, version = state.version;
+    const shown = state.items.get(state.index);
+    const body = { id, sort: state.sort, i: state.index };
+    if (shown) body.at = shown.path;
+    if (state.durationDirty) body.duration = duration;
+    return post('/api/session', body, { keepalive: !!keepalive }).then((data) => {
+      // Renumbered elsewhere: stay on the file on screen, as after a 409.
+      if (data.version !== version && viewerOpen && state.id === id && state.version === version) reloadPlaylist();
+    }, () => { if (lastSent === key) lastSent = ''; });    // retried by the next flush
+  }
+
+  window.addEventListener('pagehide', () => flushSession(true));
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushSession(true);
+      return;
+    }
+    if (!viewerOpen) {
+      if (!opening) loadRecents();
+      return;
+    }
+    if (!state.paused) keepAwake(true);     // a hidden page loses the screen lock
+    // Phones pause a video while its page is in the background.
+    const v = els.slideVid;
+    if (!state.paused && state.ready && !v.hidden && v.paused && !v.ended) playVideo();
+  });
+
+  // ---------- boot ----------
+
+  // Without the token: if the cookie works, URLs need not carry it.
+  async function boot() {
+    if (K) {
+      try {
+        tokenInUrls = !(await fetch('/api/recents', { cache: 'no-store' })).ok;
+      } catch (e) { /* unreachable for now: keep it */ }
+    }
+    loadRecents();
+  }
+
+  setPathBar([HINT]);
+  if (!touchOnly) els.tapHint.textContent = 'Press Space to play';
+  renderMute();
+  boot();
+})();
+</script>
+</body>
+</html>

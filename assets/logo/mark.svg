@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>Instant Slideshow</title>
+  <!-- the next slide, tucked behind -->
+  <rect x="100" y="38" width="372" height="372" rx="88" fill="#FFC233" transform="rotate(11 286 224)"/>
+  <!-- the slide on screen, winking a "next" arrow -->
+  <rect x="28" y="88" width="396" height="396" rx="96" fill="#2F7DF6"/>
+  <path fill="none" stroke="#fff" stroke-width="48" stroke-linecap="round" stroke-linejoin="round" d="M120 188L184 242L120 296"/>
+  <rect x="290" y="182" width="56" height="120" rx="28" fill="#fff"/>
+  <path fill="#fff" d="M144 350H308C321 350 329 361 325 373C311 414 272 440 226 440S141 414 127 373C123 361 131 350 144 350Z"/>
+</svg>

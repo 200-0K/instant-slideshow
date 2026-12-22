@@ -1,0 +1,29 @@
+Third-party software in Instant Slideshow
+=========================================
+
+Instant Slideshow is free software under the GNU General Public License,
+version 3 or later: see LICENSE. It is built from the Rust crates below,
+each under the licence given with it, and the Rust standard library. The
+source code of each crate is on crates.io, unless a git repository is
+named with it. The fonts built into the program are egui's, in
+epaint_default_fonts (Hack, Ubuntu Light and a few icons), and the web
+view's, Noto Sans. After the crates come Noto Sans, then the Rust
+standard library, then the notices that some of rav1d's files carry
+besides its licence.
+
+Licences of the crates:
+{{#each overview}}{{#unless (eq id "GPL-3.0-or-later")}}
+  {{{name}}}: {{count}}{{/unless}}{{/each}}
+{{#each licenses}}{{#unless (eq id "GPL-3.0-or-later")}}
+
+==========================================================================
+{{{name}}}, for:
+{{#each used_by}}  {{crate.name}} {{crate.version}}{{#unless (eq crate.source "registry+https://github.com/rust-lang/crates.io-index")}}, from {{{crate.source}}}{{/unless}}
+{{/each}}==========================================================================
+
+{{{text}}}{{/unless}}{{/each}}
+
+==========================================================================
+Noto Sans, the web view's font
+==========================================================================
+

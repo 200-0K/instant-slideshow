@@ -1,0 +1,107 @@
+# Watch your slideshows on a phone or tablet
+
+The web view plays your computer's slideshows in the browser of any phone,
+tablet or computer on the same network. There is nothing to install on the
+phone, and nothing is uploaded: the pictures come straight from your computer.
+
+- [Start it](#start-it)
+- [Options](#options)
+- [On the phone](#on-the-phone)
+- [Who can see it](#who-can-see-it)
+- [What it shows, and how](#what-it-shows-and-how)
+- [If the phone cannot connect](#if-the-phone-cannot-connect)
+
+## Start it
+
+The page offers the slideshows in the app's Recent list, so play a folder on the
+computer once first. Then, in a terminal:
+
+```
+instant-slideshow --serve
+```
+
+On Windows, open the terminal in the app's folder and type
+`.\instant-slideshow.exe --serve`. Or make a shortcut to the exe with `--serve`
+at the end of its target: it then opens a console window for the server, and
+closing that window stops it. In a terminal, Ctrl+C stops it.
+
+The server prints a link such as `http://192.168.1.20:8765/?k=…` and, in a
+terminal, a QR code of it. Scan the code with the phone's camera, or type the
+link, with the phone on the same network. Then pick a slideshow. (Of two with
+the same name, each shows the folder it is in.)
+
+If your computer is on several networks, there are several links. The home
+network (Wi-Fi or Ethernet) comes first, even when a VPN holds the default
+route. Tailscale and ZeroTier addresses follow. VPN tunnels and virtual adapters
+(WSL, Hyper-V, Docker) are only named.
+
+## Options
+
+```
+instant-slideshow --serve [--port 8765] [--host 0.0.0.0] [--token SECRET]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--port` | The port to serve on. The default is 8765. |
+| `--host` | The address to serve on. The default, `0.0.0.0`, is every network the computer is on; `127.0.0.1` keeps it to this computer. |
+| `--token` | A secret of your own for the link: up to 128 characters out of `A-Z a-z 0-9 - _ . ~`. By default one is made for you and kept. |
+
+## On the phone
+
+- **Back and forward:** tap the left or right third of the screen, or swipe.
+- **Pause:** tap the middle.
+- **Slide time:** the `-` and `+` buttons change it in the app's steps.
+- **Sound:** the speaker button (or `M`) turns video sound on or off. Browsers
+  start videos with sound only after a tap, so a video may start muted until you
+  tap the speaker.
+- **Delete:** the trash button moves the slide's file to the computer's Recycle
+  Bin or Trash. The message that follows has an Undo button and, after an undo,
+  one for the delete before (except when the server runs on macOS, where it asks
+  first instead). An undo that fails while the file is still in the trash offers
+  Retry. A file that was already gone (deleted on the PC, say) just leaves the
+  slideshow.
+- **Open image:** the picture button opens the file by itself.
+
+On a computer, the arrow keys, Space and Esc work as in the app.
+
+The screen stays on while a slideshow plays. Over the network link the page does
+it by playing a tiny silent video, which may pause music playing in another app.
+
+## Who can see it
+
+Anyone with the link can view, **and delete**, the slideshows in your recent
+list, so share it only with devices you trust.
+
+- The secret in the link (its token) is created once and kept in `web_token.txt`
+  next to the [settings](SETTINGS.md), so bookmarks keep working. To lock out
+  everyone who has the old link, delete that file and start the server again.
+- The addresses of pictures opened from the page do not contain the token.
+- The link is plain `http`, not encrypted. That is fine on your own network;
+  don't use it on a café's Wi-Fi, and don't open the port to the internet.
+- `--host 127.0.0.1` keeps the web view to this computer.
+
+## What it shows, and how
+
+- **Positions are shared with the desktop app.** Stop on the phone, carry on at
+  the computer, or the other way round.
+- **It keeps up with your files.** A slide deleted from another phone or browser
+  drops out within a few seconds, and so does a folder's file deleted or renamed
+  in the app or a file manager. It comes back under its new name, and under its
+  own name once put back, by an undo in the app, say. A list file written again
+  is read again as soon.
+- **Pictures browsers cannot show** (TIFF, PCX, JPEG XL, raw, and so on) are
+  converted on the fly.
+- **Videos play in the browser** if it supports their format: MP4 and WebM almost
+  always do.
+
+## If the phone cannot connect
+
+- Check that both are on the same network. Guest Wi-Fi often keeps devices apart,
+  and so does mobile data.
+- Let the app through the computer's firewall. Windows may ask the first time:
+  allow private networks.
+- "Could not listen" means that the port is taken, perhaps by another copy that
+  is already serving. Close it, or choose another with `--port`.
+- "Forbidden" means that the link lost its token. Open the whole link the server
+  printed, with the part after `?k=`.

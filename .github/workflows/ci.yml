@@ -1,0 +1,306 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: ilammy/setup-nasm@v1 # the AV1 decoder's assembly
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  # The licences of what is built into the program, for both packages.  On
+  # Linux only: a Windows checkout of a git dependency may have other line
+  # endings than the checksums in about.toml.
+  notices:
+    name: Third-party notices
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - run: cargo fetch --locked
+      # A clarification in about.toml whose file changed is only a warning,
+      # and the crate's licences are then guessed from its files: stop.
+      # cargo-about knows neither the standard library nor the notices in
+      # rav1d's files, which packaging/program-notices.txt quotes from the
+      # rav1d commit that Cargo.lock pins.
+      - name: THIRD-PARTY-NOTICES.txt
+        shell: bash
+        run: |
+          rav1d=$(sed -n 's|^source = "git+https://github.com/memorysafety/rav1d?rev=[0-9a-f]*#\([0-9a-f]*\)"$|\1|p' Cargo.lock)
+          if [ -z "$rav1d" ] || ! grep -qF "Commit:  $rav1d" packaging/program-notices.txt; then echo "::error::packaging/program-notices.txt is not written for the rav1d in Cargo.lock (docs/BUILDING.md says how)"; exit 1; fi
+          cargo about generate --frozen --fail -c packaging/about.toml -o THIRD-PARTY-NOTICES.txt packaging/about.hbs 2>&1 | tee about.log
+          if grep -q WARN about.log; then echo "::error::cargo-about warned: see above"; exit 1; fi
+          cat fonts/Noto_Sans/OFL.txt fonts/Inter/OFL.txt packaging/program-notices.txt >> THIRD-PARTY-NOTICES.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: third-party-notices
+          path: THIRD-PARTY-NOTICES.txt
+
+  # Every push builds the packages, alongside the tests, so any commit can be
+  # tried from its run's artifacts.  Only a tag publishes them (below).
+  package:
+    name: Package (${{ matrix.name }})
+    if: github.event_name != 'pull_request'
+    needs: notices
+    strategy:
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04 # an older glibc runs on more distributions
+          - name: windows-x86_64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      # The Windows zip's libmpv: a build of mpv-winbuild-cmake, which keeps
+      # only its latest 30 releases.  docs/BUILDING.md says how to move to another.
+      MPV_RELEASE: "20261210"
+      MPV_ASSET: mpv-dev-x86_64-20261210-git-afd386480c.7z
+      MPV_SHA256: 9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5
+      # The Vulkan loader, which that libmpv needs in order to load.
+      VULKAN_LOADER_TAG: v1.4.371
+      VULKAN_LOADER_COMMIT: b5ec03ef9a427322255d56d6701298574a2050a2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - uses: actions/download-artifact@v4
+        with:
+          name: third-party-notices
+
+      - name: Linux tarball
+        if: runner.os == 'Linux'
+        run: |
+          dir=instant-slideshow-${{ matrix.name }}
+          mkdir "$dir"
+          cp target/release/instant-slideshow packaging/README.txt LICENSE THIRD-PARTY-NOTICES.txt "$dir/"
+          tar czf "$dir.tar.gz" "$dir"
+
+      # Videos need libmpv; Windows has none, so the zip carries it.  Its
+      # notices are written for one build: moving the pin needs them redone.
+      - name: libmpv
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          grep -qF "$MPV_ASSET" packaging/windows-notices.txt || { echo "::error::packaging/windows-notices.txt does not name $MPV_ASSET"; exit 1; }
+          [ "$(tr -d '\r' < packaging/libmpv-licenses/RELEASE)" = "$MPV_ASSET" ] || { echo "::error::packaging/libmpv-licenses/ is not reviewed for $MPV_ASSET (docs/BUILDING.md says how)"; exit 1; }
+          curl -fsSL --retry 3 -o mpv.7z "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/$MPV_RELEASE/$MPV_ASSET" ||
+            { echo "::error::$MPV_ASSET cannot be downloaded: mpv-winbuild-cmake may have removed release $MPV_RELEASE"; exit 1; }
+          echo "$MPV_SHA256  mpv.7z" | sha256sum -c -
+          7z x -ompv mpv.7z libmpv-2.dll
+
+      # That libmpv imports vulkan-1.dll, which only comes with graphics
+      # drivers (ARCHITECTURE.md says why the zip carries one).  The loader
+      # links the C runtime statically unless told otherwise.
+      - name: Vulkan loader
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          grep -qF "$VULKAN_LOADER_COMMIT" packaging/windows-notices.txt || { echo "::error::packaging/windows-notices.txt does not name $VULKAN_LOADER_COMMIT"; exit 1; }
+          git clone --quiet --depth 1 --branch "$VULKAN_LOADER_TAG" https://github.com/KhronosGroup/Vulkan-Loader.git vulkan-loader
+          test "$(git -C vulkan-loader rev-parse HEAD)" = "$VULKAN_LOADER_COMMIT"
+          cmake -S vulkan-loader -B vulkan-loader/build -D CMAKE_BUILD_TYPE=Release -D UPDATE_DEPS=ON -D BUILD_TESTS=OFF -D DYNAMIC_LINK_MSVC_RUNTIME_LIBRARY=OFF
+          cmake --build vulkan-loader/build --config Release
+          cmake --install vulkan-loader/build --config Release --prefix vulkan
+
+      - name: Windows zip
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          dir=instant-slideshow-${{ matrix.name }}
+          mkdir "$dir"
+          cp target/release/instant-slideshow.exe mpv/libmpv-2.dll vulkan/bin/vulkan-1.dll packaging/README.txt LICENSE "$dir/"
+          for f in packaging/windows-notices.txt vulkan-loader/LICENSE.txt packaging/libmpv-licenses/*.txt packaging/libmpv-licenses/texts/*.txt THIRD-PARTY-NOTICES.txt; do cat "$f"; echo; done > "$dir/THIRD-PARTY-NOTICES.txt"
+          7z a "$dir.zip" "$dir"
+
+      # The zip must run on any 64-bit Windows 10 or 11: what its programs
+      # import must be part of Windows or in the zip, and nothing may need
+      # the Visual C++ runtime (.cargo/config.toml links it into the exe).
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Check what the zip's programs import
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          dir=instant-slideshow-${{ matrix.name }}
+          system=$(cygpath -S)
+          # Where a DLL comes from on a PC with only Windows and the zip.
+          # vulkan-1.dll and OpenCL.dll may be in System32 here, but they
+          # come with graphics drivers.
+          origin() {
+            local name
+            name=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+            case $name in
+              vcruntime*|msvcp*|msvcr[0-9]*|concrt*|vccorlib*|ucrtbased*) echo "the Visual C++ runtime" ;;
+              api-ms-win-*|ext-ms-win-*) echo Windows ;;
+              *) if [ -e "$dir/$1" ]; then echo "the zip"
+                 elif [ "$name" != vulkan-1.dll ] && [ "$name" != opencl.dll ] && [ -e "$system/$1" ]; then echo Windows
+                 else echo "neither Windows nor the zip"; fi ;;
+            esac
+          }
+          bad=0
+          for bin in "$dir"/*.exe "$dir"/*.dll; do
+            out=$(dumpbin -nologo -dependents "$bin")
+            deps=$(printf '%s\n' "$out" | tr -d '\r' | sed -n 's/^[[:space:]]\{1,\}\([^[:space:]]*\.[dD][lL][lL]\)[[:space:]]*$/\1/p')
+            [ -n "$deps" ] || { echo "::error::no imports found in $bin"; exit 1; }
+            for dll in $deps; do
+              from=$(origin "$dll")
+              echo "$(basename "$bin") imports $dll, from $from"
+              case $from in
+                Windows | "the zip") ;;
+                *) echo "::error::$(basename "$bin") imports $dll, from $from"; bad=1 ;;
+              esac
+            done
+          done
+          exit $bad
+
+      # What to download from the run's page.  GitHub zips every artifact,
+      # so on Windows it is the program's folder itself: one zip with the
+      # program in it, not a zip in a zip.  On Linux it is the tarball, as
+      # GitHub's zip would lose the program's executable bit.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: instant-slideshow-${{ matrix.name }}
+          path: ${{ runner.os == 'Windows' && format('instant-slideshow-{0}/', matrix.name) || format('instant-slideshow-{0}.tar.gz', matrix.name) }}
+      # The archive for a release.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: |
+            instant-slideshow-*.tar.gz
+            instant-slideshow-*.zip
+
+      # Run the zip's program as a user would, from a copy of its folder.
+      # These machines have no graphics card, so Mesa's software OpenGL
+      # (llvmpipe) stands in, next to the copy only; libmpv and vulkan-1.dll
+      # load from the zip's files, and with no sound device videos play
+      # silently.  Each run must end on its own, with no warning or error:
+      #  - a picture, then a video, each to its first frame;
+      #  - a 2 s video on its own for 13 s, which must keep playing round;
+      #  - 30 s of Next every 250 ms through a picture and videos of four
+      #    sizes and codecs, whose memory must level off;
+      #  - two launches with a file each, a moment apart, as Explorer's
+      #    "Open with" on two files makes: the second must hand its file to
+      #    the first one's window and end, and the window take it in with
+      #    nothing to open or say, as the file is of the slideshow it plays;
+      #    then the same with one file twice, as an impatient double click
+      #    makes.
+      - name: Run the zip's program
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          MESA_RELEASE: "26.3.1"
+          MESA_ASSET: mesa3d-26.3.1-release-msvc.7z
+          MESA_SHA256: 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1
+          GALLIUM_DRIVER: llvmpipe
+          RUST_LOG: info
+          BENCH_SOAK_S: "30"
+        run: |
+          curl -fsSL --retry 3 -o mesa.7z "https://github.com/pal1000/mesa-dist-win/releases/download/$MESA_RELEASE/$MESA_ASSET"
+          echo "$MESA_SHA256  mesa.7z" | sha256sum -c -
+          run=$RUNNER_TEMP/run
+          mkdir -p "$run/media"
+          cp instant-slideshow-${{ matrix.name }}/*.exe instant-slideshow-${{ matrix.name }}/*.dll "$run/"
+          7z e -o"$run" mesa.7z x64/opengl32.dll x64/libgallium_wgl.dll
+          cp assets/icon.png "$run/media/e_still.png"
+          cp tests/fixtures/video/* "$run/media/"
+          bad=0
+          fail() { echo "::error::$what: $1"; bad=1; }
+          # One run of the program; its JSON result is left in $result.
+          try() {
+            what=$1; shift
+            echo "::group::$what"
+            local status=0
+            timeout 180 "$run/instant-slideshow.exe" "$@" > "$run/out.txt" 2> "$run/log.txt" || status=$?
+            cat "$run/log.txt"
+            result=$(grep -o '{.*}' "$run/out.txt" | tail -n 1 || true)
+            echo "result: $result"
+            echo "::endgroup::"
+            [ $status = 0 ] || fail "the program ended with status $status"
+            [ -n "$result" ] || fail "no result"
+            grep -q ' INFO instant_slideshow::app::gfx\] OpenGL' "$run/log.txt" || fail "no OpenGL"
+            if grep -E ' (WARN|ERROR) instant_slideshow' "$run/log.txt"; then fail "warnings or errors above"; fi
+          }
+          # Whether the result passes a test (Python, on the result r).
+          check() { python -c "import json,sys; r=json.loads(sys.argv[1]); sys.exit(0 if ($1) else 1)" "$result" || fail "$2"; }
+          try picture --bench startup "$run/media/e_still.png"
+          check '"first_image_ms" in r' "no first frame"
+          try video --bench startup "$run/media/b_1280x720.mp4"
+          check '"first_image_ms" in r' "no first frame"
+          grep -qi 'instant_slideshow::media::mpv\] using .*libmpv-2\.dll' "$run/log.txt" || fail "libmpv-2.dll did not load"
+          try "video, round and round" --bench idle "$run/media/b_1280x720.mp4"
+          check 'r.get("frames_per_s", 0) >= 10' "the video stopped (frames_per_s under 10)"
+          try "a slide every 250 ms" --bench soak -s name "$run/media"
+          check 'r.get("slides_shown", 0) >= 60' "too few slides shown"
+          check 'r["rss_mb_end"] <= r["rss_mb_every_10s"][1] + 100' "memory grew by more than 100 MB after the first 10 s"
+          # A launch of the file $1, then one of $2 once the first takes
+          # paths; the first's window is ended once it took them in.
+          hand_over() {
+            what="hand over $2 to $1"
+            echo "::group::$what"
+            "$run/instant-slideshow.exe" "$run/media/$1" 2> "$run/first.txt" &
+            first=$!
+            for _ in $(seq 50); do grep -q 'taking the paths' "$run/first.txt" && break; sleep 0.1; done
+            local status=0
+            timeout 20 "$run/instant-slideshow.exe" "$run/media/$2" 2> "$run/second.txt" || status=$?
+            for _ in $(seq 100); do grep -q 'paths handed over' "$run/first.txt" && break; sleep 0.1; done
+            taskkill //F //PID "$(cat "/proc/$first/winpid")" || true
+            wait "$first" || true
+            cat "$run/first.txt" "$run/second.txt"
+            echo "::endgroup::"
+            [ $status = 0 ] || fail "the second launch ended with status $status"
+            grep -q 'handed over to the window' "$run/second.txt" || fail "the second launch did not hand over"
+            grep -q 'paths from another launch: 1' "$run/first.txt" || fail "the first window took no paths"
+            grep -q 'paths handed over: 1, opening nothing new' "$run/first.txt" || fail "the window did not take the path in, or opened another slideshow"
+            if grep 'noting' "$run/first.txt"; then fail "the window noted something about a file it plays"; fi
+          }
+          hand_over e_still.png b_1280x720.mp4
+          hand_over e_still.png e_still.png
+          exit $bad
+
+  release:
+    name: Release
+    needs: [check, package]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            instant-slideshow-*.tar.gz
+            instant-slideshow-*.zip

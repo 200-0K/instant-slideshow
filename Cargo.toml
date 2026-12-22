@@ -1,0 +1,86 @@
+[package]
+name = "instant-slideshow"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "GPL-3.0-or-later"
+description = "A fast, minimal slideshow and media viewer for huge folders"
+repository = "https://github.com/200-0K/instant-slideshow"
+default-run = "instant-slideshow"
+
+[dependencies]
+arboard = "3.7"
+base64 = "0.23"
+avif-decode = { version = "3.0.0", default-features = false }
+avif-parse = "2.1.0"
+clap = { version = "4.6", features = ["derive"] }
+dirs = "7.0.0"
+egui = { version = "0.38", features = ["default_fonts"] }
+egui-winit = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
+egui_glow = { version = "0.38", features = ["winit"] }
+egui_system_font_provider = "0.38"
+encoding_rs = "0.8.44"
+fast_image_resize = "6.2.0"
+form_urlencoded = "1.2"
+percent-encoding = "2.3"
+getrandom = "0.4"
+glow = "0.17"
+glutin = "0.32.3"
+glutin-winit = "0.5.0"
+if-addrs = "0.16"
+image = { version = "0.25.10", default-features = false, features = ["gif", "png", "webp", "bmp", "tiff", "tga", "ico", "qoi", "pnm", "jpeg"] }
+image-extras = "0.1.1"
+jiff = "1.1.0"
+jpeg-decoder = "0.3.2"
+jxl-oxide = { version = "0.12.6", features = ["image"] }
+libloading = "0.8"
+libwebp-sys = "0.14"
+log = "0.4.35"
+opener = { version = "0.9", features = ["reveal"] }
+raw-window-handle = "0.6"
+rawler = "0.8.0"
+resvg = "0.51.0"
+rfd = "0.18"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tiny_http = "0.12"
+trash = "5.4"
+winit = "0.30.13"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+qrcode = { version = "0.15", default-features = false }
+
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5.19"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# Decoders are the hot path: keep them optimised even in debug builds so
+# day-to-day runs behave like the real thing.
+[profile.dev.package."*"]
+opt-level = 3
+# Like release: rav1d's debug assertions deadlock its worker threads.
+debug-assertions = false
+overflow-checks = false
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+# rav1d 1.1.0, the newest on crates.io, panics inside an extern "C" function
+# on some damaged AV1 data (an unwrap of a missing frame header in
+# rav1d_submit_frame's error path), which aborts the whole app.  Upstream
+# fixed it in 6c6f463; this is the 1.1.1 that carries the fix, until it is
+# published.
+[patch.crates-io]
+rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "1cdd04065421c51acf1900a5fbb03dcd4da344ed" }

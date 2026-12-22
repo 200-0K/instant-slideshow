@@ -1,16 +1,7 @@
-.venv/
-__pycache__/
-*.pyc
-.pytest_cache/
-.ruff_cache/
+# Rust build output
+/target/
 
-# User-local state
+# Local state from the old Python version
 recents.json
 recents.json.bak
-recents.json.tmp
-last_selected_list.txt
 web_token.txt
-*.bat
-!run_web.bat
-bak
-recents.json.lock

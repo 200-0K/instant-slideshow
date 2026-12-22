@@ -1,149 +1,188 @@
-# Instant Slideshow
+<p align="center">
+  <img src="assets/icon.png" width="120" alt="Instant Slideshow logo">
+</p>
 
-A lightweight, borderless image slideshow viewer written in Python using Pygame. It reads image paths from a text file, shuffles them, and displays them with support for various formats including animated GIFs.
+<h1 align="center">Instant Slideshow</h1>
+<h3 align="center">The photo and video slideshow app for Windows and Linux</h3>
 
-## Features
+<p align="center">Point it at a folder. Any folder. Yes, even <i>that</i> one.</p>
 
-*   **Instant Start:** Reads paths directly from a text file (no pre-loading).
-*   **Format Support:** JPG, PNG, BMP, WEBP, TIFF, PCX, TGA and **Animated GIFs** / animated WebP / APNG (streamed and prefetched in the background for near-instant playback). Phone photos are shown upright (EXIF orientation is applied).
-*   **Smart Rendering:** Borderless window, automatic scaling, and centering.
-*   **Font Support:** Handles filenames with CJK (Chinese/Japanese/Korean) characters and Emojis.
-*   **Modern UI:** Minimalist overlay with transparent title bar, close button, "Open Folder", and "Open Media" buttons.
-*   **Resume Session:** Remembers position and shuffle order per list. Continue exactly where you left off via `--last`, the picker's Continue button, or by clicking any recent list in the rich recent menu.
-*   **Controls:** Keyboard and Mouse navigation.
+<p align="center">
+  <a href="https://github.com/200-0K/instant-slideshow/releases/latest"><img src="https://img.shields.io/github/v/release/200-0K/instant-slideshow?label=download" alt="Latest release"></a>
+  <a href="https://github.com/200-0K/instant-slideshow/actions/workflows/ci.yml"><img src="https://github.com/200-0K/instant-slideshow/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue" alt="Platforms: Windows and Linux">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-GPL--3.0--or--later-green" alt="Licence: GPL-3.0-or-later"></a>
+</p>
 
-## Installation
+<p align="center">
+  <a href="#download-for-windows-and-linux">Download</a> ·
+  <a href="#watch-your-pcs-photos-on-your-phone">On your phone</a> ·
+  <a href="#the-keys-that-matter">Keys</a> ·
+  <a href="#questions-people-ask">Questions</a> ·
+  <a href="docs/USAGE.md">Full guide</a>
+</p>
 
-1.  Ensure you have Python 3.9 or newer installed.
-2.  Install the required dependencies:
+<p align="center">
+  <img src="docs/images/demo.gif" alt="Instant Slideshow at real speed: Continue is clicked on a folder of 48,235 photos, the picture appears at once, the next slides follow, and a drag along the scrubber jumps from slide 30,688 to 10,701">
+</p>
 
-```bash
-pip install -r requirements.txt
+<p align="center">
+  <sub>Real speed, on a computer without a graphics card: a folder of 48,235 files, picked up where it stopped.</sub>
+</p>
+
+You know the folder. Ten years of holidays, three old phones, some GIFs, a few
+videos nobody ever renamed. You don't want to organise it. You want to sit back
+and watch it.
+
+Instant Slideshow is a free, open-source slideshow app and image viewer for
+exactly that. Drop the folder on the window and it plays: shuffled, subfolders
+and all, whether it holds a thousand files or a million. It began as a small
+Python script with one idea, *no waiting*, and is now rewritten in Rust.
+
+## Why you might like it
+
+- **It starts now.** The first picture is up while the rest of the folder is
+  still being read. In [our benchmarks](BENCHMARKS.md), a folder of one million
+  files showed its first picture 188 ms after launch (281 ms with nothing
+  cached), on a test machine without a graphics card.
+- **It plays everything in one go.** Photos, animated GIFs and videos share one
+  slideshow, and a GIF or video always gets to finish before the next slide.
+- **It shuffles like a deck of cards.** Random order shows every file once
+  before it starts again. Or go by name, newest first, or disk order.
+- **It keeps your place.** Every folder has its own bookmark. Come back next
+  week, press Enter, carry on.
+- **It comes to the sofa.** Scan a QR code and the same slideshows play
+  [on your phone](#watch-your-pcs-photos-on-your-phone).
+- **It forgives.** Delete moves a file to the Recycle Bin or Trash, and Ctrl+Z
+  brings it back. Handy for weeding out the blurry ones as you watch.
+- **It minds its own business.** No account, no ads, no tracking, no uploads.
+  The controls fade away, and the screen stays awake while a slideshow plays.
+
+<p align="center">
+  <img src="docs/images/start-screen.png" width="80%" alt="The start screen: buttons to open a folder or a file, the order and slide time, and a list of recent slideshows to continue">
+</p>
+
+## Download for Windows and Linux
+
+Both are on the **[latest release](https://github.com/200-0K/instant-slideshow/releases/latest)**
+page. There is no installer: just unpack and run.
+
+**Windows 10 and 11 (64-bit).** Download `instant-slideshow-windows-x86_64.zip`,
+unzip it, and run `instant-slideshow.exe`. Keep the `.dll` files next to it: they
+play your videos.
+
+> [!NOTE]
+> Windows may say **"Windows protected your PC"**. It says so about apps it
+> hasn't met, and this one has no code-signing certificate to introduce itself
+> with. Click **More info**, then **Run anyway**. Rather not take our word for
+> it? [Build it yourself](#build-it-yourself). On PCs with Smart App Control
+> switched on, Windows may block the app without offering that button.
+
+**Linux (64-bit Intel or AMD; Ubuntu 22.04, or as recent).** Download
+`instant-slideshow-linux-x86_64.tar.gz`, then:
+
+```sh
+tar xzf instant-slideshow-linux-x86_64.tar.gz
+./instant-slideshow-linux-x86_64/instant-slideshow ~/Pictures
 ```
 
-## Usage
+Videos need libmpv: `apt install libmpv2` on Debian and Ubuntu (`libmpv1` on
+Ubuntu 22.04), `dnf install mpv-libs` on Fedora, `pacman -S mpv` on Arch. There is
+no AUR, Flathub, Scoop or winget package. Packagers, you are very welcome.
 
-### 1. Picker
-Run the script without arguments to open the picker: resume a recent list, start one fresh, or browse for a new list file (using the duration and sort order shown at the bottom).
+## Watch your PC's photos on your phone
 
-```bash
-python slideshow.py
+<p align="center">
+  <img src="docs/images/phone.png" width="80%" alt="Two phones showing the web view: the list of slideshows, and a mountain photo playing with buttons for slide time, sound, home and delete">
+</p>
+
+Play a folder on the computer once, so that it is in your recent list. Then open
+a terminal in the app's folder and run:
+
+```sh
+./instant-slideshow --serve           # on Windows: .\instant-slideshow.exe --serve
 ```
 
-### 2. CLI Mode (Fast Start)
-Pass the text file path directly. Defaults to 30 seconds per slide.
+Up comes a QR code. Scan it with a phone or tablet on the same Wi-Fi, pick a
+slideshow, and swipe. There is nothing to install on the phone and no cloud in
+between: the pictures come straight from your computer.
 
-```bash
-python slideshow.py "C:\path\to\list.txt"
-```
+Whoever has the link can watch your recent slideshows and delete files from
+them, so treat it like a house key. More in the [web view guide](docs/WEB-VIEW.md).
 
-### 3. Custom Duration
-Specify the slide duration in seconds using the `-d` flag. Fractions such as `-d 0.5` work (minimum 0.1s, maximum 3600s) and are remembered for Continue.
+## The keys that matter
 
-```bash
-python slideshow.py "C:\path\to\list.txt" -d 5
-```
+| Press | To |
+| --- | --- |
+| Right arrow, or right-click | Go to the next slide |
+| Left arrow, or left-click | Go back one |
+| Space | Pause, and play again |
+| `[` and `]` | Make slides shorter or longer |
+| `1` `2` `3` `0` | Show only pictures, only videos, only animations, or everything |
+| `G` | Jump anywhere in the slideshow |
+| `F` | Go fullscreen |
+| Delete, then Ctrl+Z | Bin it, then change your mind |
+| Esc | Step back: out of fullscreen, then to the start screen |
 
-### 4. Sort Order
-Specify the sort order using the `-s` flag. Options: `random` (default), `name`, or `file` (keeps the order of the list file).
+The rest are in the [full guide](docs/USAGE.md), and the settings have
+[a page of their own](docs/SETTINGS.md).
 
-```bash
-python slideshow.py "C:\path\to\list.txt" -s name
-```
+## Photos, GIFs and videos it plays
 
-### 5. Continue a Session
-Resume any recent slideshow exactly where you left off: same list, saved duration/sort, same shuffled order, and the slide you were last viewing.
+- **Photos:** JPEG, PNG, WebP, AVIF, JPEG XL, TIFF, BMP, SVG and
+  [a few more](docs/USAGE.md#formats), plus camera raw files, shown through the
+  preview stored inside them.
+- **Animations:** GIF, WebP and APNG.
+- **Videos:** MP4, MKV, WebM, MOV, AVI, camcorder and DVD files and more, thanks
+  to [mpv](https://mpv.io).
 
-```bash
-python slideshow.py --last
-python slideshow.py "C:\path\to\list.txt" --last   # resume that particular list
-```
+## What it doesn't do
 
-Without `--last`, passing a list file starts it fresh (a new shuffle from slide 1). If the image you stopped on is no longer in the list, the slideshow resumes at the same slide number instead of starting over.
+Better you hear it from us:
 
-Or open the picker: the **Recent** list shows each saved slideshow with its filename, where you stopped (`42/1500 (3%)`), duration, sort order, and how long ago it was used. Click a row to resume it, or click the restart icon on the right to start that list fresh. The header **Continue** button is a shortcut for the most recent list. The current slide and shuffle order are saved per list and sort order in `recents.json` every 15 seconds while it moves and whenever the slideshow exits (close button or back button). `-d`/`-s` can be combined with `--last` to override the saved settings.
+- **No HEIC.** iPhone photos saved in that format are skipped.
+- **No macOS build**, no transitions and no background music. Slides change in a
+  blink, and videos keep their own sound.
+- **No editing, albums or tags.** It plays your folders; it doesn't manage them.
+- **Arabic and Hebrew file names** show in the wrong order on screen. The files
+  themselves play normally.
 
-## Controls
+## Questions people ask
 
-| Input | Action |
-| :--- | :--- |
-| **Esc** | Nothing (disabled so it can't close the slideshow by accident) |
-| **Space** | Pause / Resume |
-| **Left Arrow** | Previous Image |
-| **Right Arrow** | Next Image |
-| **Left Click** | Previous Image (or interact with UI) |
-| **Right Click** | Next Image |
-| **Middle Click** | Pause / Resume |
-| **Scroll Wheel** | Navigate Previous / Next (Adjust duration when hovering over timer) |
-| **Drag Top** | Move Window |
+### How do I play a random slideshow of a folder and its subfolders?
 
-## Web View (phone / LAN)
+Drop the folder on the window. Random order and subfolders are on from the
+start; you can change both on the start screen.
 
-Open the picker's recents from any device on your Wi-Fi, with the same
-ordering, duration and resume position as the desktop app.
+### How do I change how long each photo stays?
 
-```bash
-python web_server.py
-```
+Press `[` or `]`, or click the time in the top bar. It starts at 30 seconds and
+goes from a tenth of a second to an hour.
 
-Or double-click `run_web.bat` (keeps the console open). The server prints a
-secret URL for each LAN address, e.g. `http://192.168.1.20:8765/?k=…`. Open it
-on your phone and bookmark it: the token is kept in `web_token.txt` so the
-bookmark survives restarts. Every data request needs that token; the page
-never serves files outside the slideshow lists.
+### Can I use it as a digital photo frame?
 
-It looks and behaves like the desktop app - same colours, font, icons and
-controls - adapted for touch:
+Yes. Put it in fullscreen once and it stays that way. Then have the computer run
+`instant-slideshow --last` when you log in, and it carries on by itself.
 
-*   **Picker:** the same recents list as the desktop picker: file name, where
-    you stopped (`stopped at 42/1500 (3%)`), duration, sort order and "time
-    ago". **Continue** resumes the latest list; click a row to resume it, the
-    restart icon to start it fresh (a new shuffle from slide 1), or the X to
-    remove it. A list whose file is gone is greyed out, and clicking it removes
-    it. The list refreshes itself.
-*   **Viewer:** the desktop header - `Slide 3/120 - path`, `[PAUSED]`, the
-    duration `- 30.0s +`, and the back, trash and open-image buttons.
-    *   Mouse: left click previous, right click next, middle click pause,
-        scroll wheel previous/next (over the duration it adjusts it). Arrow
-        keys and Space work too.
-    *   Touch: tap the left/right third of the screen for previous/next, the
-        middle to pause; swipe left/right.
-    *   Auto-advance waits for each image to load, and an animation longer than
-        the slide duration plays through once first (up to 60s), as on the
-        desktop.
-*   **Delete:** the trash button moves the current image to the Recycle Bin
-    straight away, like the desktop's (no confirmation). The list file on disk
-    is never edited, so a deleted image only disappears from the current
-    session. If the list file changed on the PC since the viewer loaded it,
-    the delete is refused (nothing is trashed) and the list reloads, so you
-    never delete a different image than the one on screen.
-*   **Sync:** the position and duration are written back to `recents.json` and
-    the list moves to the top of the recents, so the desktop app's Continue
-    resumes where the phone stopped - and vice versa.
-*   GIFs and animated WebP/PNG play natively in the browser; TIFF/PCX/TGA are
-    converted to PNG on the fly.
+### Does it change or upload my photos?
 
-Options: `--port 8765`, `--host 0.0.0.0`, `--token <value>`,
-`--recents <path>`. For a different port, remember to open that port in
-Windows Firewall (the first launch usually asks).
+No. Rotating and zooming change only what you see, and only Delete touches a
+file. Nothing is uploaded, and the phone view runs only when you start it.
 
-## UI Buttons
-*   **Folder Icon:** Opens the file explorer to the current image's location.
-*   **Image Icon:** Opens the current image/media in the default system viewer.
-*   **X Icon:** Closes the application.
-*   **Duration Controls:** +/- buttons to adjust slide duration on the fly.
+## Build it yourself
 
-## Development
+With [Rust](https://rustup.rs) 1.98 or newer (and [NASM](https://nasm.us) on
+Windows), run `cargo build --release` in a clone of this repository. The app is
+then in `target/release`. [docs/BUILDING.md](docs/BUILDING.md) has the rest.
 
-```bash
-pip install -r requirements-dev.txt
-python -m pytest          # unit + live-HTTP + headless pygame tests
-ruff check .
-```
+## Lend a hand
 
-`slideshow_core.py` holds everything the two front ends share - list file
-reading, slide ordering, resume positions and `recents.json` - so the desktop
-app and the web view always agree. The tests run headless (`SDL_VIDEODRIVER`
-is set to `dummy`) and never touch your real `recents.json`. They pass on
-the minimum versions in `requirements.txt` (Python 3.9, Pillow 9.1, pygame
-2.1.3) as well as current releases.
+Found a file that won't open, or something that annoys you?
+[Open an issue](https://github.com/200-0K/instant-slideshow/issues). Write Rust?
+[ARCHITECTURE.md](ARCHITECTURE.md) shows where a new format or key would go.
+
+## Licence
+
+[GPL-3.0-or-later](LICENSE). Each download lists the licences of the work it
+builds on in `THIRD-PARTY-NOTICES.txt`. The photos in the pictures above are from
+[Unsplash](docs/images/CREDITS.md).

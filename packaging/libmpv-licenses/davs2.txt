@@ -1,0 +1,44 @@
+==========================================================================
+davs2, in libmpv-2.dll
+==========================================================================
+
+Source:  https://github.com/saindriches/davs2.git
+Commit:  f50435051b72c168c2b566c544e27fcff71ba61a, 28 September 2023
+Licence: GPL-2.0-or-later
+
+-- source/davs2.h, its copyright lines -----------------------------------
+
+   Copyright (C) 2018~ VCL, NELVT, Peking University
+
+-- COPYING ---------------------------------------------------------------
+
+[The GNU General Public License, version 2: its full text is under that heading after the last library.]
+
+-- COPYING, in part ------------------------------------------------------
+
+This program is also available under a commercial proprietary license.
+For more information, contact us at sswang @ pku.edu.cn.
+
+-- source/common/x86/x86inc.asm, its notice ------------------------------
+
+x86inc.asm: x264asm abstraction layer
+Copyright (C) 2005-2014 x264 project
+              2013-2014 x265 project
+
+Authors: Loren Merritt <lorenm@u.washington.edu>
+         Anton Mitrofanov <BugMaster@narod.ru>
+         Fiona Glaser <fiona@x264.com>
+         Henrik Gramner <henrik@gramner.com>
+         Min Chen <chenm003@163.com>
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.

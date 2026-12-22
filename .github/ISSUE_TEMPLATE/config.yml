@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: How do I…?
+    url: https://github.com/200-0K/instant-slideshow/blob/HEAD/docs/USAGE.md
+    about: Every key, option and format is in the full guide.

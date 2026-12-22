@@ -1,0 +1,218 @@
+==========================================================================
+mpv (libmpv), in libmpv-2.dll
+==========================================================================
+
+Source:  https://github.com/mpv-player/mpv.git
+Commit:  afd386480c27e8556e9fdef503a9ca82ab754d4f, 6 December 2026
+Version: v0.42.0-269-gafd386480
+Licence: GPL-2.0-or-later as built here (-Dgpl), most files
+          LGPL-2.1-or-later; parts ISC, BSD-3-Clause and MIT, as below
+         LGPL-2.1-or-later
+
+-- Copyright -------------------------------------------------------------
+
+mpv is a fork of mplayer2, which is a fork of MPlayer.
+
+mpv as a whole is licensed under the GNU General Public License GPL version 2
+or later (called GPLv2+ in this document, see LICENSE.GPL for full license
+text) by default. The mpv program is licensed the GNU Lesser General Public
+License LGPL version 2 or later (LGPLv2.1+ in this document, see LICENSE.LGPL
+for full license text) if built without using any GPL only files.
+The -Dgpl=false configure switch is provided as a convenience for excluding
+the GPL only files listed below from the build process.
+
+However, do note that the build system is provided "as is" and using the
+-Dgpl=false configure switch does not in itself create a LGPLv2.1+ license
+grant.
+
+Additionally, some non-program parts, such as the documentation and some config
+files listed below, are still built and licensed under their respective licenses
+even when -Dgpl=false is used. Please consult GPLv2+ and LGPLv2.1+ license texts
+for further details on how to distribute these files.
+
+Most source files are LGPLv2.1+ or GPLv2+, but some files are available under
+more liberal licenses, such as BSD, MIT, ISC, and possibly others. Look at the
+copyright header of each source file, and grep the sources for "Copyright" if
+you need to know details. C source files without Copyright notice are usually
+licensed as LGPLv2.1+. Also see the list of files with specific licenses below
+(not all files can have a standard license header).
+
+All new contributions must be LGPLv2.1+ licensed. Using a more liberal license
+compatible to LGPLv2.1+ is also ok.
+
+Changes done to GPL code must come with the implicit/explicit agreement that the
+project can relicense the changes to LGPLv2.1+ at a later point without asking
+the contributor. This is a safeguard for making potential relicensing of
+remaining GPL code to LGPLv2.1+ easier.
+
+See DOCS/contribute.md for binding rules wrt. licensing for contributions.
+
+For information about authors and contributors, consult the git log, which
+contains the complete SVN and CVS history as well.
+
+mpv can be built as LGPLv2.1+ without using any GPL only files. To add a
+LGPL mode to mpv, MPlayer code had to be relicensed from GPLv2+ to LGPLv2.1+ by
+asking the MPlayer authors for permission. Since permission could not be
+obtained from everyone, LGPL mode disables the following features, some of them
+quite central:
+- Linux X11 video output
+- BSD audio output via OSS
+- NVIDIA/Linux hardware decoding (vdpau, although nvdec usually works)
+- minor features: jack, DVD, CDDA, DVB, CACA, legacy direct3d VO
+Some of these will be fixed in the future. The intended use for LGPL mode is
+with libmpv, and currently it's not recommended to build mpv CLI in LGPL mode
+at all.
+
+The following files are still GPL only (-Dgpl=false disables them):
+
+    audio/out/ao_jack.c             will stay GPL
+    audio/out/ao_oss.c              will stay GPL
+    stream/dvb*                     must stay GPL
+    stream/stream_cdda.c            unknown
+    stream/stream_dvb.*             must stay GPL
+    stream/stream_dvdnav.c          unknown
+    video/out/vo_caca.c             unknown
+    video/out/vo_direct3d.c         unknown
+    video/out/vo_vaapi.c            probably impossible (some company's code)
+    video/out/vo_vdpau.c            probably impossible (nVidia's code)
+    video/out/vo_x11.c              probably impossible
+    video/out/vo_xv.c               probably impossible
+    video/out/x11_common.*          probably impossible
+    video/vdpau.c                   hard (GPL-only parts must be ifdefed)
+    video/vdpau.h                   unknown
+    video/vdpau_mixer.*             actual code must be rewritten
+    DOCS/man/                       GPLv2+
+    etc/mplayer-input.conf          unknown license, probably GPLv2+
+    etc/mpv.desktop                 unknown license, probably GPLv2+
+    etc/restore-old-bindings.conf   unknown license, probably GPLv2+
+
+None of the cases listed above affect the final binary if it's built as
+LGPL. Linked libraries still can affect the final license (for example if
+FFmpeg was built as GPL).
+
+-- LICENSE.GPL -----------------------------------------------------------
+
+[The GNU General Public License, version 2: its full text is under that heading after the last library.]
+
+-- LICENSE.LGPL ----------------------------------------------------------
+
+[The GNU Lesser General Public License, version 2.1: its full text is under that heading after the last library.]
+
+-- ta/ta.c, its notice ---------------------------------------------------
+
+ Copyright (C) 2017 the mpv developers
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+-- player/lua/fzy.lua, in part -------------------------------------------
+
+--[[ The MIT License (MIT)
+
+Copyright (c) 2020 Seth Warn
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE. ]]
+
+-- audio/filter/af_scaletempo2_internals.h, its notice -------------------
+
+This filter was ported from Chromium
+(https://chromium.googlesource.com/chromium/chromium/+/51ed77e3f37a9a9b80d6d0a8259e84a8ca635259/media/filters/audio_renderer_algorithm.cc)
+
+Copyright 2015 The Chromium Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+-- video/out/filter_kernels.c, its notice --------------------------------
+
+Some of the filter code was taken from Glumpy:
+# Copyright (c) 2009-2016 Nicolas P. Rougier. All rights reserved.
+# Distributed under the (new) BSD License.
+(https://github.com/glumpy/glumpy/blob/master/glumpy/library/build-spatial-filters.py)
+
+Also see:
+- https://sourceforge.net/p/agg/svn/HEAD/tree/agg-2.4/include/agg_image_filters.h
+- Vapoursynth plugin fmtconv (WTFPL Licensed), which is based on
+  dither plugin for avisynth from the same author:
+  https://gitlab.com/EleonoreMizo/fmtconv/-/tree/master/src/fmtc
+- Paul Heckbert's "zoom"
+- XBMC: ConvolutionKernels.cpp etc.
+
+This file is part of mpv.
+
+This file can be distributed under the 3-clause license ("New BSD License").
+
+You can alternatively redistribute the non-Glumpy parts of this file and/or
+modify it under the terms of the GNU Lesser General Public
+License as published by the Free Software Foundation; either
+version 2.1 of the License, or (at your option) any later version.
+
+-- misc/codepoint_width.c, its notice ------------------------------------
+
+Generated by GraphemeTableGen (https://github.com/microsoft/terminal/blob/0961a77a5aec003e9f79d388f8e7bffb9a550cdb/src/tools/GraphemeTableGen/Program.cs)
+on 2025-02-25T07:26:37Z, from Unicode 16.0.0, 9224 bytes
+Copyright (c) Microsoft Corporation.
+Licensed under the MIT license.
+
+-- include/mpv/*.h, misc/thread_pool.c, misc/thread_tools.c,
+   player/client.c, player/lua/console.lua and ta/*, their copyright
+   lines -----------------------------------------------------------------
+
+Each of these files carries one of these lines and then the permission
+notice that ta/ta.c carries above.
+
+Copyright (C) 2017 the mpv developers: include/mpv/client.h,
+include/mpv/stream_cb.h, player/client.c, ta/ta.c, ta/ta.h,
+ta/ta_talloc.c, ta/ta_talloc.h, ta/ta_utils.c
+Copyright (C) 2018 the mpv developers: include/mpv/render.h,
+include/mpv/render_gl.h, misc/thread_pool.c, misc/thread_tools.c
+Copyright (C) 2019 the mpv developers: player/lua/console.lua
+Copyright (C) 2024 the mpv developers: include/mpv/render_d3d11.h

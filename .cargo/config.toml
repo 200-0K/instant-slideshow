@@ -1,0 +1,5 @@
+# Link the C runtime into the Windows exe, so it starts on PCs without the
+# Visual C++ Redistributable (VCRUNTIME140.dll).  cc builds the C
+# dependencies to match.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
