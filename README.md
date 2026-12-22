@@ -94,7 +94,7 @@ The [full guide](docs/USAGE.md) has the rest, and there are a few
 
 ## Formats
 
-- **Photos:** JPEG, PNG, WebP, AVIF, JPEG XL, TIFF, BMP, SVG,
+- **Photos:** JPEG, HEIC (iPhone), PNG, WebP, AVIF, JPEG XL, TIFF, BMP, SVG,
   [some older ones](docs/USAGE.md#formats), and camera raw (through the preview in
   the file)
 - **Animations:** GIF, WebP, APNG
@@ -102,7 +102,6 @@ The [full guide](docs/USAGE.md) has the rest, and there are a few
 
 ## What it can't do
 
-- Show HEIC photos, the iPhone default. They are skipped.
 - Run on a Mac.
 - Play transitions or background music.
 - Show Arabic and Hebrew file names in the right order. The files play fine.

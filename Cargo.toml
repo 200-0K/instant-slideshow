@@ -27,6 +27,7 @@ getrandom = "0.4"
 glow = "0.17"
 glutin = "0.32.3"
 glutin-winit = "0.5.0"
+heifer = { version = "1.9.0", default-features = false, features = ["heic"] }
 if-addrs = "0.16"
 image = { version = "0.25.10", default-features = false, features = ["gif", "png", "webp", "bmp", "tiff", "tga", "ico", "qoi", "pnm", "jpeg"] }
 image-extras = "0.1.1"

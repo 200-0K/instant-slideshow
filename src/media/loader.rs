@@ -339,7 +339,10 @@ fn worker(shared: &Shared, tx: &Sender<Done>, wake: &(dyn Fn() + Send + Sync), t
 /// `None` when it gave up waiting for that turn.
 fn run(job: &Job, mut turn: Option<BigTurn>, shared: &Shared) -> Option<Output> {
     let bound = match job.want {
-        Want::Thumb => return Some(still::jpeg_thumbnail(&job.path).map_or(Output::NoThumb, Output::Thumb)),
+        Want::Thumb => {
+            let thumb = if job.format == Format::Heic { still::heic_thumbnail(&job.path) } else { still::jpeg_thumbnail(&job.path) };
+            return Some(thumb.map_or(Output::NoThumb, Output::Thumb));
+        }
         Want::Fit(w, h) => (w.max(1), h.max(1)),
     };
     if let Some(format) = anim::animated(&job.path, job.format) {

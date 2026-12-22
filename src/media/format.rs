@@ -21,6 +21,7 @@ pub enum Format {
     Qoi,
     Pnm,
     Avif,
+    Heic,
     Jxl,
     Svg,
     /// Camera raw: shown through the full-size preview JPEG every raw
@@ -79,6 +80,9 @@ pub const EXTENSIONS: &[(&str, Format)] = &[
     ("ppm", Format::Pnm),
     ("pnm", Format::Pnm),
     ("avif", Format::Avif),
+    ("heic", Format::Heic),
+    ("heif", Format::Heic),
+    ("hif", Format::Heic),
     ("jxl", Format::Jxl),
     ("svg", Format::Svg),
     ("3fr", Format::Raw),
@@ -182,6 +186,8 @@ mod tests {
         assert_eq!(Format::from_name("IMG_0001.JPG"), Some(Format::Jpeg));
         assert_eq!(Format::from_name("clip.Mp4"), Some(Format::Video));
         assert_eq!(Format::from_name("raw.NEF"), Some(Format::Raw));
+        assert_eq!(Format::from_name("IMG_0001.HEIC"), Some(Format::Heic));
+        assert_eq!(Format::from_name("DSC00001.HIF"), Some(Format::Heic));
         assert_eq!(Format::from_name("notes.txt"), None);
         assert_eq!(Format::from_name("jpg"), None);
         assert_eq!(Format::from_name("archive.tar.gz"), None);

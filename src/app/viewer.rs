@@ -791,7 +791,7 @@ impl Viewer {
         let job = |id: u32, want: Want| Job { id, path: coll.path(id), format: coll.format(id), want };
         let fmt = coll.format(cur);
         if !fmt.is_video() && !self.players.contains_key(&cur) && !self.cache.failed.contains_key(&cur) {
-            if fmt == Format::Jpeg
+            if matches!(fmt, Format::Jpeg | Format::Heic)
                 && !self.cache.contains(cur)
                 && !self.cache.thumbs.contains_key(&cur)
                 && !self.cache.no_thumb.contains(&cur)

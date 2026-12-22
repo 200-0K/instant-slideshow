@@ -178,17 +178,21 @@ pub fn decode_when(path: &Path, format: Format, bound: Option<(u32, u32)>, go: &
                 // jpeg-decoder does not do arithmetic coding or 12-bit; the
                 // image crate's decoder covers some of what it rejects.
                 log::debug!("scaled JPEG decode failed ({e}), using the general decoder");
-                let reader = ImageReader::new(std::io::Cursor::new(&data[..])).with_guessed_format().map_err(err)?;
-                generic_from_reader(reader, bound)
+                generic_from_bytes(&data, bound)
             })
         }
         Format::Webp => {
             let data = std::fs::read(path).map_err(err)?;
             decode_webp(&data, bound).or_else(|e| {
                 log::debug!("libwebp decode failed ({e}), using the general decoder");
-                let reader = ImageReader::new(std::io::Cursor::new(&data[..])).with_guessed_format().map_err(err)?;
-                generic_from_reader(reader, bound)
+                generic_from_bytes(&data, bound)
             })
+        }
+        Format::Heic => {
+            let data = std::fs::read(path).map_err(err)?;
+            // Some apps leave a JPEG under the name of the photo they
+            // converted.
+            decode_heic(&data, bound).or_else(|e| generic_from_bytes(&data, bound).map_err(|_| e))
         }
         Format::Svg => decode_svg(path, bound),
         Format::Avif => decode_avif(path, bound),
@@ -223,6 +227,10 @@ fn decode_jxl(path: &Path, bound: Option<(u32, u32)>, go: &mut dyn FnMut(bool) -
 fn register_extra_formats() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(image_extras::register);
+}
+
+fn generic_from_bytes(data: &[u8], bound: Option<(u32, u32)>) -> Result<Still> {
+    generic_from_reader(ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().map_err(err)?, bound)
 }
 
 fn generic_from_reader<R: std::io::BufRead + std::io::Seek>(mut reader: ImageReader<R>, bound: Option<(u32, u32)>) -> Result<Still> {
@@ -369,6 +377,22 @@ pub fn jpeg_thumbnail(path: &Path) -> Option<Pixels> {
     Some(orient(px, meta.orientation))
 }
 
+/// The small preview inside a HEIC photo, without reading the photo itself.
+/// `None` if it has none.  Already upright.
+pub fn heic_thumbnail(path: &Path) -> Option<Pixels> {
+    let file = std::fs::File::open(path).ok()?;
+    heifer::decode_thumbnail_reader_srgb_rgba8(file, &heifer::Options::new()).ok()?.map(heic_pixels)
+}
+
+/// The decoder always gives an alpha channel; photos have no use for it.
+fn heic_pixels(img: heifer::Image<u8>) -> Pixels {
+    let (width, height) = (img.width, img.height);
+    if img.has_alpha {
+        return Pixels { width, height, channels: 4, data: img.data };
+    }
+    Pixels { width, height, channels: 3, data: img.data.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect() }
+}
+
 /// Apply an EXIF orientation (1-8) to packed pixels.
 pub fn orient(p: Pixels, orientation: u16) -> Pixels {
     if !(2..=8).contains(&orientation) {
@@ -498,6 +522,22 @@ fn decode_raw(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
     let px = Pixels::from_dynamic(img);
     let stored = (px.width, px.height);
     upright(px, stored, bound, &[orientation])
+}
+
+/// HEIC, the photos of iPhones and some cameras.  The decoder turns them
+/// upright and converts their colours (iPhones use Display P3) to sRGB.
+fn decode_heic(data: &[u8], bound: Option<(u32, u32)>) -> Result<Still> {
+    let info = heifer::read_info(data).map_err(err)?;
+    let full_size = (info.width, info.height);
+    check_alloc(u64::from(info.width) * u64::from(info.height) * 4, full_size)?;
+    let img = match bound {
+        // Tiles are averaged down as they are decoded, so a 48 MP photo is
+        // never whole in memory.  Twice the size leaves the sharper resize
+        // something to work with.
+        Some((w, h)) => heifer::decode_preview_rgba8(data, &heifer::PreviewOptions::new(w.saturating_mul(2), h.saturating_mul(2))),
+        None => heifer::decode_srgb_rgba8(data, &heifer::Options::new()),
+    };
+    Ok(Still { pixels: resize(heic_pixels(img.map_err(err)?), bound)?, full_size })
 }
 
 fn decode_avif(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
@@ -646,6 +686,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn heic_is_upright_with_its_preview() {
+        // Stored 64x32 with the marker top left, turned right by `irot`.
+        let path = fixture("turned.heic");
+        let s = decode(&path, Format::Heic, None).unwrap();
+        let p = &s.pixels;
+        assert_eq!(((p.width, p.height, p.channels), s.full_size), ((32, 64, 3), (32, 64)));
+        assert!(red(p, 28, 4) && !red(p, 4, 4), "the marker is top right");
+        let s = decode(&path, Format::Heic, Some((16, 16))).unwrap();
+        assert_eq!(((s.pixels.width, s.pixels.height), s.full_size), ((8, 16), (32, 64)));
+        assert!(red(&s.pixels, 7, 1));
+        let t = heic_thumbnail(&path).unwrap();
+        assert_eq!((t.width, t.height), (16, 32));
+        assert!(red(&t, 14, 2));
+    }
+
+    #[test]
+    fn heic_that_is_a_jpeg_or_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("IMG_0001.HEIC");
+        image::RgbImage::new(8, 4).save_with_format(&path, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!(decode(&path, Format::Heic, None).unwrap().full_size, (8, 4));
+        assert!(heic_thumbnail(&path).is_none());
+        let whole = std::fs::read(fixture("turned.heic")).unwrap();
+        for cut in [0, 20, 300, whole.len() - 40] {
+            std::fs::write(&path, &whole[..cut]).unwrap();
+            assert!(decode(&path, Format::Heic, Some((100, 100))).is_err(), "cut at {cut}");
+        }
+    }
+
+    #[test]
     fn huge_claims_are_refused_not_allocated() {
         let dir = tempfile::tempdir().unwrap();
         let too_large = |r: Result<Still>| matches!(r, Err(DecodeError(e)) if e.contains("too large"));
@@ -669,6 +739,11 @@ pub(crate) mod tests {
         // A 64x64 AVIF whose alpha stream claims 65535x65535: the colour
         // stream alone passes.
         assert!(too_large(decode(&fixture("huge_alpha.avif"), Format::Avif, Some((1920, 1080)))));
+        // A HEIC labelled 65535x65535: its coded picture says 32x64.
+        let mut heic = std::fs::read(fixture("turned.heic")).unwrap();
+        let ispe = heic.windows(4).position(|w| w == b"ispe").unwrap();
+        heic[ispe + 8..ispe + 16].copy_from_slice(&[0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF]);
+        assert_eq!(decode_heic(&heic, Some((1920, 1080))).unwrap().full_size, (32, 64));
     }
 
     #[test]
