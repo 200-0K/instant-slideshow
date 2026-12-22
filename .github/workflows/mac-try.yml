@@ -7,7 +7,11 @@ permissions:
   contents: read
 jobs:
   mac:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +26,7 @@ jobs:
         env:
           RUST_LOG: info
         run: |
+          set +e
           sw_vers; uname -m
           app=$PWD/target/release/instant-slideshow
           otool -L "$app"
@@ -43,14 +48,16 @@ jobs:
           try "$app" --bench idle media/b_1280x720.mp4
           "$app" -s name media > out.txt 2> log.txt &
           pid=$!
-          sleep 8; screencapture -x shots/window.png || true
-          kill $pid; wait $pid || true; cat log.txt
+          sleep 6; screencapture -x shots/window.png
+          osascript -e 'tell application "System Events" to key code 124'
+          sleep 3; screencapture -x shots/next.png
+          kill $pid; wait $pid; cat log.txt
           "$app" > out.txt 2> log.txt &
           pid=$!
-          sleep 5; screencapture -x shots/start.png || true
-          kill $pid; wait $pid || true; cat log.txt
+          sleep 5; screencapture -x shots/start.png
+          kill $pid; wait $pid; cat log.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mac-shots
+          name: shots-${{ matrix.os }}
           path: shots
