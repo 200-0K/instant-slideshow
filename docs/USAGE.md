@@ -137,7 +137,7 @@ playing as it was. So does switching Include subfolders on or off.
 
 | Kind | What plays |
 | --- | --- |
-| Pictures | JPEG, PNG, WebP, AVIF, JPEG XL, TIFF, BMP, TGA, PCX, ICO, QOI, PNM (PBM, PGM, PPM) and SVG |
+| Pictures | JPEG, HEIC (HEIF, HIF), PNG, WebP, AVIF, JPEG XL, TIFF, BMP, TGA, PCX, ICO, QOI, PNM (PBM, PGM, PPM) and SVG |
 | Camera raw | 3FR, ARW, CR2, CR3, CRW, DCR, DNG, ERF, IIQ, KDC, MEF, MOS, MRW, NEF, NRW, ORF, PEF, RAF, RW2, RWL, SR2, SRF, SRW and X3F, through the preview stored in the file |
 | Animations | Animated GIF, WebP and APNG |
 | Video | MP4, M4V, MKV, WebM, MOV, AVI, WMV, ASF, FLV, MPG, MPEG, OGV, 3GP, 3G2, camcorder files (MTS, M2TS, M2T, TOD, DV) and DVD files (VOB), through libmpv with hardware decoding |
@@ -147,9 +147,6 @@ Phone photos are shown upright.
 **Left out: camcorder `.MOD` and `.ts` files.** Go modules, tracker music and
 TypeScript share those names, and only opening every file would tell them apart.
 Rename yours to `.mpg` and `.m2ts` and they play.
-
-**Not supported: HEIC and HEIF**, which iPhones use for photos unless told
-otherwise. Those files are passed over.
 
 ## Keys and mouse
 

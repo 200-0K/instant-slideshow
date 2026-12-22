@@ -64,12 +64,42 @@ jobs:
           name: third-party-notices
           path: THIRD-PARTY-NOTICES.txt
 
+  # The Windows zip's libmpv, built from source with only what the app needs.
+  # It takes a while, so it is kept until something in its folder changes.
+  libmpv:
+    name: libmpv for Windows
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: built
+        with:
+          path: libmpv/out
+          key: libmpv-${{ hashFiles('packaging/libmpv/**') }}
+      - name: Build
+        if: steps.built.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy g++-mingw-w64-x86-64 libvulkan-dev meson nasm pkg-config python3-jinja2
+          packaging/libmpv/build.sh libmpv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmpv
+          path: libmpv/out/libmpv-[2n]*
+      # A release has its source beside the program, as the GPL asks.
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: release-libmpv-source
+          path: libmpv/out/libmpv-source.tar
+
   # Every push builds the packages, alongside the tests, so any commit can be
   # tried from its run's artifacts.  Only a tag publishes them (below).
   package:
     name: Package (${{ matrix.name }})
     if: github.event_name != 'pull_request'
-    needs: notices
+    needs: [notices, libmpv]
     strategy:
       matrix:
         include:
@@ -78,15 +108,6 @@ jobs:
           - name: windows-x86_64
             os: windows-latest
     runs-on: ${{ matrix.os }}
-    env:
-      # The Windows zip's libmpv: a build of mpv-winbuild-cmake, which keeps
-      # only its latest 30 releases.  docs/BUILDING.md says how to move to another.
-      MPV_RELEASE: "20261210"
-      MPV_ASSET: mpv-dev-x86_64-20261210-git-afd386480c.7z
-      MPV_SHA256: 9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5
-      # The Vulkan loader, which that libmpv needs in order to load.
-      VULKAN_LOADER_TAG: v1.4.371
-      VULKAN_LOADER_COMMIT: b5ec03ef9a427322255d56d6701298574a2050a2
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -105,41 +126,20 @@ jobs:
           cp target/release/instant-slideshow packaging/README.txt LICENSE THIRD-PARTY-NOTICES.txt "$dir/"
           tar czf "$dir.tar.gz" "$dir"
 
-      # Videos need libmpv; Windows has none, so the zip carries it.  Its
-      # notices are written for one build: moving the pin needs them redone.
-      - name: libmpv
+      # Videos need libmpv; Windows has none, so the zip carries it.
+      - uses: actions/download-artifact@v4
         if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          grep -qF "$MPV_ASSET" packaging/windows-notices.txt || { echo "::error::packaging/windows-notices.txt does not name $MPV_ASSET"; exit 1; }
-          [ "$(tr -d '\r' < packaging/libmpv-licenses/RELEASE)" = "$MPV_ASSET" ] || { echo "::error::packaging/libmpv-licenses/ is not reviewed for $MPV_ASSET (docs/BUILDING.md says how)"; exit 1; }
-          curl -fsSL --retry 3 -o mpv.7z "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/$MPV_RELEASE/$MPV_ASSET" ||
-            { echo "::error::$MPV_ASSET cannot be downloaded: mpv-winbuild-cmake may have removed release $MPV_RELEASE"; exit 1; }
-          echo "$MPV_SHA256  mpv.7z" | sha256sum -c -
-          7z x -ompv mpv.7z libmpv-2.dll
-
-      # That libmpv imports vulkan-1.dll, which only comes with graphics
-      # drivers (ARCHITECTURE.md says why the zip carries one).  The loader
-      # links the C runtime statically unless told otherwise.
-      - name: Vulkan loader
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          grep -qF "$VULKAN_LOADER_COMMIT" packaging/windows-notices.txt || { echo "::error::packaging/windows-notices.txt does not name $VULKAN_LOADER_COMMIT"; exit 1; }
-          git clone --quiet --depth 1 --branch "$VULKAN_LOADER_TAG" https://github.com/KhronosGroup/Vulkan-Loader.git vulkan-loader
-          test "$(git -C vulkan-loader rev-parse HEAD)" = "$VULKAN_LOADER_COMMIT"
-          cmake -S vulkan-loader -B vulkan-loader/build -D CMAKE_BUILD_TYPE=Release -D UPDATE_DEPS=ON -D BUILD_TESTS=OFF -D DYNAMIC_LINK_MSVC_RUNTIME_LIBRARY=OFF
-          cmake --build vulkan-loader/build --config Release
-          cmake --install vulkan-loader/build --config Release --prefix vulkan
-
+        with:
+          name: libmpv
+          path: libmpv
       - name: Windows zip
         if: runner.os == 'Windows'
         shell: bash
         run: |
           dir=instant-slideshow-${{ matrix.name }}
           mkdir "$dir"
-          cp target/release/instant-slideshow.exe mpv/libmpv-2.dll vulkan/bin/vulkan-1.dll packaging/README.txt LICENSE "$dir/"
-          for f in packaging/windows-notices.txt vulkan-loader/LICENSE.txt packaging/libmpv-licenses/*.txt packaging/libmpv-licenses/texts/*.txt THIRD-PARTY-NOTICES.txt; do cat "$f"; echo; done > "$dir/THIRD-PARTY-NOTICES.txt"
+          cp target/release/instant-slideshow.exe libmpv/libmpv-2.dll packaging/README.txt LICENSE "$dir/"
+          for f in packaging/windows-notices.txt libmpv/libmpv-notices.txt THIRD-PARTY-NOTICES.txt; do cat "$f"; echo; done > "$dir/THIRD-PARTY-NOTICES.txt"
           7z a "$dir.zip" "$dir"
 
       # The zip must run on any 64-bit Windows 10 or 11: what its programs
@@ -201,8 +201,8 @@ jobs:
 
       # Run the zip's program as a user would, from a copy of its folder.
       # These machines have no graphics card, so Mesa's software OpenGL
-      # (llvmpipe) stands in, next to the copy only; libmpv and vulkan-1.dll
-      # load from the zip's files, and with no sound device videos play
+      # (llvmpipe) stands in, next to the copy only; libmpv loads from the
+      # zip's files, and with no sound device videos play
       # silently.  Each run must end on its own, with no warning or error:
       #  - a picture, then a video, each to its first frame;
       #  - a 2 s video on its own for 13 s, which must keep playing round;
@@ -304,3 +304,4 @@ jobs:
           files: |
             instant-slideshow-*.tar.gz
             instant-slideshow-*.zip
+            libmpv-source.tar

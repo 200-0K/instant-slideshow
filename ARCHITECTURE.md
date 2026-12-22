@@ -110,7 +110,8 @@ request *replaces*: when the user flicks through a thousand slides, only the
 latest wishes are decoded. JPEGs decode at 1/2, 1/4 or 1/8 scale inside the
 DCT when the screen is smaller, and the GPU does the final scaling. The
 embedded EXIF thumbnail has its own lane, so a blurry preview appears within
-milliseconds while the full decode runs. Zooming in asks for at most what
+milliseconds while the full decode runs. HEIC photos have such a preview too,
+and their tiles are scaled down one by one, never whole in memory. Zooming in asks for at most what
 a texture holds; vector art (SVG) is drawn again only once per doubling of
 the zoom, up to 64 megapixels, and a JPEG too big for the decode budget at
 full size is decoded at the largest DCT scale that fits. A file is decoded
@@ -210,23 +211,22 @@ seconds on a network share.
   stays and its video neither replays nor moves on. From where it is put,
   a video plays to its end before the slideshow moves on.
 
-**libmpv on Windows.** The zip carries mpv-winbuild-cmake's `libmpv-2.dll`,
-which imports `vulkan-1.dll`. Windows has that only where a graphics
-driver installed it, and libmpv does not load without it (the slide then
-says that a DLL it needs is missing), so the zip carries Khronos's loader
-too, built in CI with the C runtime linked in. Next to the exe it comes
-before any in System32, which does no harm: mpv draws through the
-window's OpenGL context and `auto-safe` hardware decoding never picks
-Vulkan, so the loader is linked but never asked for a device, and a loader
-works with whatever drivers are installed. CI checks that the zip's exe
-and DLLs import nothing but Windows' own DLLs and each other, then runs
-the zip's program (the hidden `--bench` modes, on a picture and the videos
-in `tests/fixtures/video`) under Mesa's llvmpipe, so that libmpv and the
-loader are seen to load and play on Windows before a user tries. At start,
-`main` takes the current folder out of the DLL search
-(`SetDllDirectoryW("")`, which keeps PATH): "Open with" makes it the
-folder of the picture opened, where a planted `mpv-2.dll` or
-`vulkan-1.dll` would otherwise load with the user's rights.
+**libmpv on Windows.** The zip carries a `libmpv-2.dll` that CI builds from
+source (`packaging/libmpv/build.sh`). Ready-made builds are for all of mpv:
+120 MB, with a licence in them that does not fit the GPL's version 3, and
+an import of `vulkan-1.dll`, which only graphics drivers install. Ours is a
+quarter of that. It has every decoder of FFmpeg, dav1d for AV1, subtitles
+(libass, with Windows' fonts), sound through WASAPI and hardware decoding
+(DXVA2, D3D11 and NVIDIA's), and leaves out what the app never asks for:
+encoders, the network, discs, scripts, and Direct3D and Vulkan output, as
+mpv draws through the window's OpenGL context. CI checks that the zip's
+exe and DLL import nothing but Windows' own DLLs, then runs the zip's
+program (the hidden `--bench` modes, on a picture and the videos in
+`tests/fixtures/video`) under Mesa's llvmpipe, so that libmpv is seen to
+load and play on Windows before a user tries. At start, `main` takes the
+current folder out of the DLL search (`SetDllDirectoryW("")`, which keeps
+PATH): "Open with" makes it the folder of the picture opened, where a
+planted `mpv-2.dll` would otherwise load with the user's rights.
 
 "Open with" on several selected files, and Enter on them, start the
 program once for each file, all within a moment. A launch given paths and

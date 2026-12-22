@@ -233,9 +233,9 @@ fn message_box(level: rfd::MessageLevel, msg: &str) {
 
 /// Windows looks for a DLL in the current folder too, after the system's:
 /// "Open with" makes that the folder of the picture opened, where a planted
-/// vulkan-1.dll or mpv-2.dll would run with the user's rights.  This takes
-/// it out of the search for everything the program loads, libmpv's own
-/// imports included, and keeps PATH, where an installed mpv may be.
+/// mpv-2.dll would run with the user's rights.  This takes it out of the
+/// search for everything the program loads, libmpv's own imports included,
+/// and keeps PATH, where an installed mpv may be.
 fn no_dlls_from_current_folder() {
     #[cfg(windows)]
     {
