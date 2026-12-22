@@ -102,7 +102,8 @@ The [full guide](docs/USAGE.md) has the rest, and there are a few
 
 ## What it can't do
 
-- Run on a Mac.
+- Install on a Mac. There is no download, but it runs there if you
+  [build it yourself](docs/BUILDING.md#on-a-mac).
 - Play transitions or background music.
 - Show Arabic and Hebrew file names in the right order. The files play fine.
 

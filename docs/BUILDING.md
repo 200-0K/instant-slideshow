@@ -1,6 +1,7 @@
 # Building, packaging and releasing
 
 - [Building](#building)
+- [On a Mac](#on-a-mac)
 - [What the binaries need](#what-the-binaries-need)
 - [What CI does](#what-ci-does)
 - [Trying a commit](#trying-a-commit)
@@ -28,6 +29,23 @@ change.
 The program finds libmpv when it plays its first video. On Linux, install it as
 [the guide](USAGE.md#installing) says. On Windows, put the `libmpv-2.dll` from a
 release next to the exe you built.
+
+## On a Mac
+
+There is no package for macOS, and CI does not test there, but the program builds
+with the same `cargo build --release`. It was last tried in December 2026, on macOS
+26 (Apple silicon) and macOS 15 (Intel), where it opened and showed pictures.
+
+- **Videos** need `brew install mpv`. They played on Apple silicon. Homebrew has no
+  ready-made mpv for Intel, and building one there takes well over half an hour.
+- **On Intel**, install [NASM](https://nasm.us) first (`brew install nasm`).
+- **Not there yet:** undoing a delete (take the file out of the Trash instead), and
+  keeping the display on while a slideshow plays.
+- **Not tried yet:** deleting files, and a Mac with its own graphics chip in use
+  (GitHub's Macs draw in software).
+
+One unit test, `handed_over_paths_match_as_sessions_do`, fails there: it expects
+file names that differ only in letter case to be different files.
 
 ## What the binaries need
 
