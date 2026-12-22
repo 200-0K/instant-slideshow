@@ -1,8 +1,8 @@
 # Settings
 
-Most settings look after themselves: the app remembers the order, slide time and
-subfolder choice from the start screen, the window's place, the volume, and
-where every slideshow stopped. A few more are in a file, for the curious.
+The app remembers the order, slide time and subfolder choice from the start
+screen, the window's place, the volume, and where every slideshow stopped. A few
+more settings are in a file you can edit.
 
 ## Where they are
 
@@ -36,8 +36,7 @@ For example:
 }
 ```
 
-(Your file has more keys than these. Leave them be, and change only the values
-you want.)
+Your file has more keys than these. Change only the ones in the table.
 
 A bigger `cache_mb` keeps more slides ready to go back to. A smaller one suits a
 computer that is short of memory.

@@ -1,15 +1,12 @@
-# Lending a hand
+# Contributing
 
-Thank you for looking in. All of these help:
+Thanks for your interest. These all help:
 
-- **Something broke, or a file won't open.** [Open an
-  issue](https://github.com/200-0K/instant-slideshow/issues/new/choose). The file
-  itself, if you can share it, is worth a thousand words.
-- **An idea.** Open an issue and say what you were trying to do, not only the
-  button you would like. Please ask before you write anything big, so that your
-  evening isn't wasted.
-- **A fix, or a package** for winget, Scoop, the AUR or Flathub. A pull request or
-  a note is welcome.
+- **Bug reports.** [Open an issue](https://github.com/200-0K/instant-slideshow/issues/new/choose).
+  If a file won't open, attach it if you can.
+- **Ideas.** Open an issue and say what you were trying to do. Please ask before
+  you write anything big.
+- **Packages** for winget, Scoop, the AUR or Flathub, and fixes.
 
 ## Before you send code
 
