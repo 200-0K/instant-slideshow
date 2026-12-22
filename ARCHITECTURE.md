@@ -42,7 +42,9 @@ src/
   serve.rs           --serve: tiny_http server for assets/web_ui.html
   serve/banner.rs    what --serve prints: links by reach, QR code
 build.rs             the Windows exe's icon and name (assets/icon.ico)
-packaging/           the packages' third-party notices (see README.md)
+packaging/           what the packages hold besides the program: README.txt and
+                     the third-party notices (see docs/BUILDING.md)
+docs/                the guides: using, web view, settings, building
 ```
 
 ## Main ideas

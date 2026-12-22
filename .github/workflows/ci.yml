@@ -55,7 +55,7 @@ jobs:
         shell: bash
         run: |
           rav1d=$(sed -n 's|^source = "git+https://github.com/memorysafety/rav1d?rev=[0-9a-f]*#\([0-9a-f]*\)"$|\1|p' Cargo.lock)
-          if [ -z "$rav1d" ] || ! grep -qF "Commit:  $rav1d" packaging/program-notices.txt; then echo "::error::packaging/program-notices.txt is not written for the rav1d in Cargo.lock (README.md says how)"; exit 1; fi
+          if [ -z "$rav1d" ] || ! grep -qF "Commit:  $rav1d" packaging/program-notices.txt; then echo "::error::packaging/program-notices.txt is not written for the rav1d in Cargo.lock (docs/BUILDING.md says how)"; exit 1; fi
           cargo about generate --frozen --fail -c packaging/about.toml -o THIRD-PARTY-NOTICES.txt packaging/about.hbs 2>&1 | tee about.log
           if grep -q WARN about.log; then echo "::error::cargo-about warned: see above"; exit 1; fi
           cat fonts/Noto_Sans/OFL.txt fonts/Inter/OFL.txt packaging/program-notices.txt >> THIRD-PARTY-NOTICES.txt
@@ -80,7 +80,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       # The Windows zip's libmpv: a build of mpv-winbuild-cmake, which keeps
-      # only its latest 30 releases.  README.md says how to move to another.
+      # only its latest 30 releases.  docs/BUILDING.md says how to move to another.
       MPV_RELEASE: "20261210"
       MPV_ASSET: mpv-dev-x86_64-20261210-git-afd386480c.7z
       MPV_SHA256: 9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5
@@ -102,7 +102,7 @@ jobs:
         run: |
           dir=instant-slideshow-${{ matrix.name }}
           mkdir "$dir"
-          cp target/release/instant-slideshow README.md LICENSE THIRD-PARTY-NOTICES.txt "$dir/"
+          cp target/release/instant-slideshow packaging/README.txt LICENSE THIRD-PARTY-NOTICES.txt "$dir/"
           tar czf "$dir.tar.gz" "$dir"
 
       # Videos need libmpv; Windows has none, so the zip carries it.  Its
@@ -112,7 +112,7 @@ jobs:
         shell: bash
         run: |
           grep -qF "$MPV_ASSET" packaging/windows-notices.txt || { echo "::error::packaging/windows-notices.txt does not name $MPV_ASSET"; exit 1; }
-          [ "$(tr -d '\r' < packaging/libmpv-licenses/RELEASE)" = "$MPV_ASSET" ] || { echo "::error::packaging/libmpv-licenses/ is not reviewed for $MPV_ASSET (README.md says how)"; exit 1; }
+          [ "$(tr -d '\r' < packaging/libmpv-licenses/RELEASE)" = "$MPV_ASSET" ] || { echo "::error::packaging/libmpv-licenses/ is not reviewed for $MPV_ASSET (docs/BUILDING.md says how)"; exit 1; }
           curl -fsSL --retry 3 -o mpv.7z "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/$MPV_RELEASE/$MPV_ASSET" ||
             { echo "::error::$MPV_ASSET cannot be downloaded: mpv-winbuild-cmake may have removed release $MPV_RELEASE"; exit 1; }
           echo "$MPV_SHA256  mpv.7z" | sha256sum -c -
@@ -138,7 +138,7 @@ jobs:
         run: |
           dir=instant-slideshow-${{ matrix.name }}
           mkdir "$dir"
-          cp target/release/instant-slideshow.exe mpv/libmpv-2.dll vulkan/bin/vulkan-1.dll README.md LICENSE "$dir/"
+          cp target/release/instant-slideshow.exe mpv/libmpv-2.dll vulkan/bin/vulkan-1.dll packaging/README.txt LICENSE "$dir/"
           for f in packaging/windows-notices.txt vulkan-loader/LICENSE.txt packaging/libmpv-licenses/*.txt packaging/libmpv-licenses/texts/*.txt THIRD-PARTY-NOTICES.txt; do cat "$f"; echo; done > "$dir/THIRD-PARTY-NOTICES.txt"
           7z a "$dir.zip" "$dir"
 

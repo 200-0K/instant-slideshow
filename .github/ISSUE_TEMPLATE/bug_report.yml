@@ -1,0 +1,36 @@
+name: Something is broken
+description: A crash, a file that won't open, or something that isn't right
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what you got. A screenshot helps.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "From `instant-slideshow --version`, or the release you downloaded."
+      placeholder: "2.0.0"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Your system
+      description: On Linux, please add the desktop and whether it is X11 or Wayland.
+      placeholder: Windows 11, or Ubuntu 24.04 with GNOME on Wayland
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: >-
+        The last lines of `log.txt`, if there is one: in `%APPDATA%\InstantSlideshow`
+        on Windows, `~/.config/instant-slideshow` on Linux. It can name your files
+        and folders, so read it first.
+      render: text

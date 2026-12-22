@@ -1,326 +1,188 @@
-# Instant Slideshow
+<p align="center">
+  <img src="assets/icon.png" width="120" alt="Instant Slideshow logo">
+</p>
 
-A fast, minimal slideshow for folders of any size: photos, animations and
-videos. It opens in about a tenth of a second and shows the first picture
-while the folder is still being read, whether the folder holds a thousand
-files or a million. It is written in Rust and draws with OpenGL.
+<h1 align="center">Instant Slideshow</h1>
+<h3 align="center">The photo and video slideshow app for Windows and Linux</h3>
 
-- **Instant start.** The first slide shows after reading only the folders on
-  the way to it; the rest of the scan continues in the background.
-- **Formats.**
-  - Stills: JPEG, PNG, WebP, AVIF, JPEG XL, TIFF, BMP, TGA, PCX, ICO, QOI,
-    PNM and SVG, plus camera raw (via its embedded preview).
-  - Animations: animated GIF, WebP and APNG.
-  - Video: MP4, MKV, WebM, MOV, AVI, camcorder (MTS, M2TS, M2T, TOD, DV),
-    DVD (VOB) and more, through libmpv with hardware decoding. Camcorder
-    `.MOD` and `.ts` files are left out, because Go modules, tracker music
-    and TypeScript share those names; rename them to `.mpg` and `.m2ts`.
-  - Phone photos are shown upright.
-- **Playback rules.** Each slide shows for its slide time. An animation or a
-  video always plays to its end first, then loops until the slide time is up.
-  A video file with only sound plays with its name on screen (silently when
-  there is no sound device). Slides change instantly, with no transition.
-  While a slideshow plays, the screen stays on (on Linux, through the
-  desktop's screen saver).
-- **Sources.** A folder (with or without subfolders; links and junctions to
-  folders are followed, each folder once), a list of files
-  (`.txt`, `.m3u`, `.m3u8`: one path or `file://` URI per line, `#` lines
-  skipped), or one file (its folder plays, starting there).
-- **Orders.** Random (reproducible), Name (natural, like Explorer), Date,
-  and Native (disk order, or the list's own order).
-- **Sessions.** Every folder or list, in each order, remembers where you
-  stopped, and the start screen lists them. Changing the order in a
-  slideshow keeps the picture on screen.
-- **Bounded memory.** Decoded slides live in a fixed-size cache; long
-  animations stream instead of filling memory; JPEG XL photos big enough
-  to need gigabytes while they decode take turns, in the slideshow and the
-  web view together.
-- **Web view.** `--serve` lets a phone or tablet on the same network browse
-  and play the same slideshows.
+<p align="center">Point it at a folder. Any folder. Yes, even <i>that</i> one.</p>
 
-## Install
+<p align="center">
+  <a href="https://github.com/200-0K/instant-slideshow/releases/latest"><img src="https://img.shields.io/github/v/release/200-0K/instant-slideshow?label=download" alt="Latest release"></a>
+  <a href="https://github.com/200-0K/instant-slideshow/actions/workflows/ci.yml"><img src="https://github.com/200-0K/instant-slideshow/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue" alt="Platforms: Windows and Linux">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-GPL--3.0--or--later-green" alt="Licence: GPL-3.0-or-later"></a>
+</p>
 
-Download a build from the project's Releases page:
+<p align="center">
+  <a href="#download-for-windows-and-linux">Download</a> ·
+  <a href="#watch-your-pcs-photos-on-your-phone">On your phone</a> ·
+  <a href="#the-keys-that-matter">Keys</a> ·
+  <a href="#questions-people-ask">Questions</a> ·
+  <a href="docs/USAGE.md">Full guide</a>
+</p>
 
-- **Windows:** unzip `instant-slideshow-windows-x86_64.zip` and run
-  `instant-slideshow.exe`. `libmpv-2.dll` sits next to it for video, with
-  the `vulkan-1.dll` it needs.
-- **Linux:** unpack `instant-slideshow-linux-x86_64.tar.gz`. For video,
-  install libmpv from your distribution:
-  - Debian/Ubuntu: `apt install libmpv2`
-  - Fedora: `dnf install mpv-libs`
-  - Arch: `pacman -S mpv`
+<p align="center">
+  <img src="docs/images/demo.gif" alt="Instant Slideshow at real speed: Continue is clicked on a folder of 48,235 photos, the picture appears at once, the next slides follow, and a drag along the scrubber jumps from slide 30,688 to 10,701">
+</p>
 
-  The Open buttons use the desktop's file dialog, through xdg-desktop-portal
-  or zenity; without either, drop a folder or file onto the window.
+<p align="center">
+  <sub>Real speed, on a computer without a graphics card: a folder of 48,235 files, picked up where it stopped.</sub>
+</p>
 
-Without libmpv everything else still works; video slides show a short
-message instead.
+You know the folder. Ten years of holidays, three old phones, some GIFs, a few
+videos nobody ever renamed. You don't want to organise it. You want to sit back
+and watch it.
 
-## Use
+Instant Slideshow is a free, open-source slideshow app and image viewer for
+exactly that. Drop the folder on the window and it plays: shuffled, subfolders
+and all, whether it holds a thousand files or a million. It began as a small
+Python script with one idea, *no waiting*, and is now rewritten in Rust.
 
+## Why you might like it
+
+- **It starts now.** The first picture is up while the rest of the folder is
+  still being read. In [our benchmarks](BENCHMARKS.md), a folder of one million
+  files showed its first picture 188 ms after launch (281 ms with nothing
+  cached), on a test machine without a graphics card.
+- **It plays everything in one go.** Photos, animated GIFs and videos share one
+  slideshow, and a GIF or video always gets to finish before the next slide.
+- **It shuffles like a deck of cards.** Random order shows every file once
+  before it starts again. Or go by name, newest first, or disk order.
+- **It keeps your place.** Every folder has its own bookmark. Come back next
+  week, press Enter, carry on.
+- **It comes to the sofa.** Scan a QR code and the same slideshows play
+  [on your phone](#watch-your-pcs-photos-on-your-phone).
+- **It forgives.** Delete moves a file to the Recycle Bin or Trash, and Ctrl+Z
+  brings it back. Handy for weeding out the blurry ones as you watch.
+- **It minds its own business.** No account, no ads, no tracking, no uploads.
+  The controls fade away, and the screen stays awake while a slideshow plays.
+
+<p align="center">
+  <img src="docs/images/start-screen.png" width="80%" alt="The start screen: buttons to open a folder or a file, the order and slide time, and a list of recent slideshows to continue">
+</p>
+
+## Download for Windows and Linux
+
+Both are on the **[latest release](https://github.com/200-0K/instant-slideshow/releases/latest)**
+page. There is no installer: just unpack and run.
+
+**Windows 10 and 11 (64-bit).** Download `instant-slideshow-windows-x86_64.zip`,
+unzip it, and run `instant-slideshow.exe`. Keep the `.dll` files next to it: they
+play your videos.
+
+> [!NOTE]
+> Windows may say **"Windows protected your PC"**. It says so about apps it
+> hasn't met, and this one has no code-signing certificate to introduce itself
+> with. Click **More info**, then **Run anyway**. Rather not take our word for
+> it? [Build it yourself](#build-it-yourself). On PCs with Smart App Control
+> switched on, Windows may block the app without offering that button.
+
+**Linux (64-bit Intel or AMD; Ubuntu 22.04, or as recent).** Download
+`instant-slideshow-linux-x86_64.tar.gz`, then:
+
+```sh
+tar xzf instant-slideshow-linux-x86_64.tar.gz
+./instant-slideshow-linux-x86_64/instant-slideshow ~/Pictures
 ```
-instant-slideshow                       # the start screen
-instant-slideshow D:\Photos             # play a folder (and its subfolders)
-instant-slideshow list.txt -d 5 -s name # a list file, 5 s per slide, by name
-instant-slideshow photo.jpg             # that photo's folder, starting there
-instant-slideshow --last                # continue the most recent slideshow
-instant-slideshow --last -s name        # the same, by name, from the same picture
+
+Videos need libmpv: `apt install libmpv2` on Debian and Ubuntu (`libmpv1` on
+Ubuntu 22.04), `dnf install mpv-libs` on Fedora, `pacman -S mpv` on Arch. There is
+no AUR, Flathub, Scoop or winget package. Packagers, you are very welcome.
+
+## Watch your PC's photos on your phone
+
+<p align="center">
+  <img src="docs/images/phone.png" width="80%" alt="Two phones showing the web view: the list of slideshows, and a mountain photo playing with buttons for slide time, sound, home and delete">
+</p>
+
+Play a folder on the computer once, so that it is in your recent list. Then open
+a terminal in the app's folder and run:
+
+```sh
+./instant-slideshow --serve           # on Windows: .\instant-slideshow.exe --serve
 ```
 
-A folder or file you open shows everything in it, in the order, slide time
-and choice of subfolders set on the start screen, unless options say
-otherwise. A recent slideshow continued from the start screen, or with
-`--last`, keeps its own, and its choice of what to show (videos only, say).
+Up comes a QR code. Scan it with a phone or tablet on the same Wi-Fi, pick a
+slideshow, and swipe. There is nothing to install on the phone and no cloud in
+between: the pictures come straight from your computer.
 
-| Option | Meaning |
+Whoever has the link can watch your recent slideshows and delete files from
+them, so treat it like a house key. More in the [web view guide](docs/WEB-VIEW.md).
+
+## The keys that matter
+
+| Press | To |
 | --- | --- |
-| `-d, --duration SECONDS` | Seconds per slide (0.1 to 3600). |
-| `-s, --sort ORDER` | `random`, `name`, `date` or `native`. |
-| `--no-recursive`, `--recursive` | Only the folder itself, or its subfolders too. |
-| `--last` | Continue the most recent slideshow (in another order with `-s`). |
-| `--import FILE` | Import sessions from the old version's `recents.json`. |
-| `--serve` | Start the web view instead of the window (see below). |
+| Right arrow, or right-click | Go to the next slide |
+| Left arrow, or left-click | Go back one |
+| Space | Pause, and play again |
+| `[` and `]` | Make slides shorter or longer |
+| `1` `2` `3` `0` | Show only pictures, only videos, only animations, or everything |
+| `G` | Jump anywhere in the slideshow |
+| `F` | Go fullscreen |
+| Delete, then Ctrl+Z | Bin it, then change your mind |
+| Esc | Step back: out of fullscreen, then to the start screen |
 
-You can also drop a folder or file onto the window, or a shortcut to one
-on Windows. Of several at once, whether dropped onto the window or onto
-the exe, sent to it from Explorer or given on the command line, the first
-that holds something to play opens, with a note saying so: a list or
-folder with no pictures or videos in it is passed over. Explorer's "Open
-with" (or Enter) on several selected files starts the program once for
-each; the window that opens first takes the others' files and they exit,
-so one slideshow opens, not one per file. For 3 s after it opens, that
-window also takes what you open next, and comes to the front: a file of
-the slideshow it plays changes nothing, another that plays opens, and one
-it cannot play is named in a note.
+The rest are in the [full guide](docs/USAGE.md), and the settings have
+[a page of their own](docs/SETTINGS.md).
 
-### Keys and mouse
+## Photos, GIFs and videos it plays
 
-| Input | Action |
-| --- | --- |
-| Right arrow, right click, wheel down | Next slide |
-| Left arrow, left click, wheel up | Previous slide (each click at once, however quick) |
-| Space, middle click | Pause or resume |
-| Home / End | First / last slide |
-| Page Up / Page Down | 100 slides back / forward |
-| `[` / `]` | Shorter / longer slide time |
-| `G` | Scrubber: jump anywhere in the slideshow; `G` or Esc closes it |
-| `1` `2` `3` / `0` | Only images / videos / animations; `0` shows all |
-| `+` `-`, Ctrl+wheel, Ctrl+0 | Zoom in, zoom out, reset (drag to pan) |
-| `R` / Shift+`R` | Rotate the view |
-| `M` | Mute video |
-| Delete, Ctrl+Z | Move to the Recycle Bin or Trash; undo |
-| Ctrl+C | Copy the picture (a video's path) |
-| `O` | Open the file in its default app (Photos, say); the slideshow pauses |
-| `F`, F11, double-click on the top bar | Fullscreen, and leave it; the slide stays as it was, a video included |
-| Esc | Close the scrubber or a menu, leave fullscreen, or go back to the start screen |
-| Ctrl+O | Start screen |
-| Ctrl+Q, Ctrl+W | Quit |
+- **Photos:** JPEG, PNG, WebP, AVIF, JPEG XL, TIFF, BMP, SVG and
+  [a few more](docs/USAGE.md#formats), plus camera raw files, shown through the
+  preview stored inside them.
+- **Animations:** GIF, WebP and APNG.
+- **Videos:** MP4, MKV, WebM, MOV, AVI, camcorder and DVD files and more, thanks
+  to [mpv](https://mpv.io).
 
-The keys work in any keyboard layout. Letters are the ones on the keys,
-except with a layout that has no Latin letters (Russian, Greek, Arabic and
-so on): there, press the keys where the letters are on an English keyboard.
-The number keys work without Shift, also on AZERTY, and `+` `-` `[` `]`
-wherever the layout types them (AltGr+8 for `[` on a German keyboard, say).
+## What it doesn't do
 
-USB sticks, memory cards and network drives have no Recycle Bin on Windows:
-there, Delete asks before it deletes the file for good, which cannot be
-undone.
+Better you hear it from us:
 
-Moving the mouse, or stepping through the slides yourself (arrow keys,
-clicks, the wheel), shows the controls; they stay while the pointer is on
-them. The counter in the top bar says where you are and how many there
-are, and a line along the bar's bottom edge shows how far through you are.
-The controls include a button back to the start screen, buttons for
-Previous, Play or Pause and Next, opening the file in its default app,
-Delete (to the Recycle Bin or Trash) and Undo (lit while there is a delete
-to undo; in a window too narrow for them, the menu has these three), the
-seek bar for
-videos (the slide stays while its handle is held, and a video plays to its
-end from where it is put), the slide time (click it for a choice, or scroll
-over it), the order and what to show, and a menu with the actions above and
-Include subfolders.
-Changing the order or Include subfolders keeps the slide on screen as it
-was, paused or playing. The taskbar shows the name of the folder or list
-that is playing. On the start screen, Tab moves through the buttons and the
-Recent list, and outlines the one that Enter or Space will press; with none
-outlined, Enter continues the most recent slideshow.
+- **No HEIC.** iPhone photos saved in that format are skipped.
+- **No macOS build**, no transitions and no background music. Slides change in a
+  blink, and videos keep their own sound.
+- **No editing, albums or tags.** It plays your folders; it doesn't manage them.
+- **Arabic and Hebrew file names** show in the wrong order on screen. The files
+  themselves play normally.
 
-On a touch screen, tap the left or right third of the picture, or swipe, to
-go back or on. Tap the middle to show the controls, and again to pause.
+## Questions people ask
 
-### Web view (phones and tablets)
+### How do I play a random slideshow of a folder and its subfolders?
 
-```
-instant-slideshow --serve [--port 8765] [--host 0.0.0.0] [--token SECRET]
-```
+Drop the folder on the window. Random order and subfolders are on from the
+start; you can change both on the start screen.
 
-The server prints a link such as `http://192.168.1.20:8765/?k=…`, and in a
-terminal also a QR code of it to scan with the phone's camera. The home
-network (Wi-Fi or Ethernet) comes first, even when a VPN holds the default
-route; Tailscale and ZeroTier addresses follow, and VPN tunnels and virtual
-adapters (WSL, Hyper-V, Docker) are only named. On Windows, started from a
-shortcut, it opens a console window for it; closing that window stops the
-server. Open the link on a phone on the same network, then pick a slideshow
-(of two with the same name, each shows the folder it is in):
+### How do I change how long each photo stays?
 
-- Tap the left or right third of the screen, or swipe, to go back or
-  forward; tap the middle to pause. On a computer, the arrow keys, Space
-  and Esc work as in the app.
-- The `-` and `+` buttons change the slide time in the app's steps.
-- The speaker button (or `M`) turns video sound on or off. Browsers start
-  videos with sound only after a tap, so a video may start muted until you
-  tap the speaker.
-- The trash button moves the slide's file to the Recycle Bin or Trash; the
-  message that follows has an Undo button, and after an undo, one for the
-  delete before (except on macOS, where it asks first instead). An undo
-  that fails while the file is still in the trash offers Retry. A file
-  that was already gone (deleted on the PC, say) just leaves the slideshow.
-- The screen stays on while a slideshow plays. Over the LAN link the page
-  does it by playing a tiny silent video, which may pause music playing in
-  another app.
-- Positions are shared with the desktop app. A slide deleted from another
-  phone or browser drops out within a few seconds, and so does a folder's
-  file deleted or renamed in the app or a file manager (it comes back
-  under its new name, and under its own name once put back, by an undo in
-  the app, say). A list file written again is read again as soon.
-- Formats browsers cannot show (TIFF, PCX, JPEG XL, raw, and so on) are
-  converted on the fly.
-- Videos play in the browser if it supports their format: MP4 and WebM
-  almost always do.
+Press `[` or `]`, or click the time in the top bar. It starts at 30 seconds and
+goes from a tenth of a second to an hour.
 
-The link's token is created once and kept in `web_token.txt` next to the
-settings, so bookmarks keep working. Anyone with the link can view, and
-delete, the slideshows in your recent list, so share it only with devices you
-trust; the addresses of pictures opened from the page do not contain it. Use
-`--host 127.0.0.1` to keep it to this computer.
+### Can I use it as a digital photo frame?
 
-### Settings
+Yes. Put it in fullscreen once and it stays that way. Then have the computer run
+`instant-slideshow --last` when you log in, and it carries on by itself.
 
-Settings and sessions live in one file:
+### Does it change or upload my photos?
 
-- Windows: `%APPDATA%\InstantSlideshow\state.json`
-- Linux: `~/.config/instant-slideshow/state.json`
+No. Rotating and zooming change only what you see, and only Delete touches a
+file. Nothing is uploaded, and the phone view runs only when you start it.
 
-Besides what the app changes itself, you can edit these settings:
+## Build it yourself
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `cache_mb` | 384 | Memory for decoded slides. |
-| `animation_budget_mb` | 256 | Animations up to this size are kept whole; longer ones stream. |
-| `include_hidden` | false | Scan hidden files and folders. |
-| `include_cloud_files` | false | Include OneDrive and other files that are not downloaded yet (showing them downloads them). On Windows the start screen has a checkbox for it. |
+With [Rust](https://rustup.rs) 1.98 or newer (and [NASM](https://nasm.us) on
+Windows), run `cargo build --release` in a clone of this repository. The app is
+then in `target/release`. [docs/BUILDING.md](docs/BUILDING.md) has the rest.
 
-The first run imports the old Python version's `recents.json` if it finds one
-next to the program or in the current folder.
+## Lend a hand
 
-Warnings, errors and crashes are written to `log.txt` in the same folder.
-The `.lock` files there let windows and the web view take turns: at
-saving, and at decoding photos big enough to need gigabytes. On Windows
-the `big-decode` ones cannot be deleted while a window or the web view
-that decoded such a photo runs.
-On Windows, an error that stops the program at start-up shows in a message
-box; a folder or file that cannot be opened shows on the start screen.
+Found a file that won't open, or something that annoys you?
+[Open an issue](https://github.com/200-0K/instant-slideshow/issues). Write Rust?
+[ARCHITECTURE.md](ARCHITECTURE.md) shows where a new format or key would go.
 
-## Build from source
+## Licence
 
-You need Rust 1.98 or newer. To build on Windows you also need
-[NASM](https://nasm.us), for the AV1 decoder's assembly.
-
-```
-cargo build --release          # target/release/instant-slideshow
-cargo test                     # unit tests
-cargo clippy --all-targets     # lints
-```
-
-On Linux the binary links only against libc. X11 or Wayland, OpenGL and
-libmpv are loaded at run time, so one build runs on any desktop. The
-Windows exe has the C runtime built in (see `.cargo/config.toml`), so it
-needs no Visual C++ Redistributable. `build.rs` gives it its icon
-(`assets/icon.ico`) with the Windows SDK's `rc.exe`; when cross-building
-with MinGW, `windres` does that.
-
-Every push runs the tests on Windows and Linux in GitHub Actions and builds
-the Windows zip (with libmpv from
-[mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake), and
-the [Vulkan loader](https://github.com/KhronosGroup/Vulkan-Loader) it
-needs, built from source) and the Linux tarball. CI then runs the zip's
-program on a Windows machine, with Mesa's software OpenGL standing in for
-a graphics card: a picture and a video must each reach their first frame,
-a short video must keep playing round, and 30 s of fast stepping through
-videos of several sizes must leave memory level. To try a commit, open its
-run on the Actions tab and download `instant-slideshow-windows-x86_64` from
-the **Artifacts** section at the bottom of the run's page: a zip of the
-program's folder (the Linux one holds the tarball, which keeps the program
-executable). To publish a release, push a tag such as
-`v2.0.0`: once the tests pass, both packages are attached to a GitHub
-release. See `.github/workflows/ci.yml`.
-
-## More
-
-- [ARCHITECTURE.md](ARCHITECTURE.md): how it works, and how to extend it
-  (a new format, order, action or setting).
-- [BENCHMARKS.md](BENCHMARKS.md): measurements against the previous Python
-  version, and how to repeat them.
-
-## License
-
-GPL-3.0-or-later. See [LICENSE](LICENSE).
-
-Both packages hold `THIRD-PARTY-NOTICES.txt`: the licences of the Rust
-crates and fonts built into the program, which
-[cargo-about](https://github.com/EmbarkStudios/cargo-about) gathers as
-`packaging/about.toml` and `packaging/about.hbs` say, then those that
-cargo-about does not see (`packaging/program-notices.txt`): the Rust
-standard library's, and the notices in rav1d's files, such as its
-`x86inc.asm`'s. In the Windows zip,
-those of the two libraries next to the exe come first
-(`packaging/windows-notices.txt`): `libmpv-2.dll`, with where its
-corresponding source is and the licences of its parts, which do not all
-fit together (FFmpeg's GPL-3.0-or-later, OpenSSL's Apache-2.0 and a
-GPL-2.0-only file of ZVBI's among them), and `vulkan-1.dll`, the Khronos
-Vulkan loader, under Apache-2.0. Then come, from
-`packaging/libmpv-licenses/`, a section for each library built into
-`libmpv-2.dll`, with its source, commit, licence and copyright notices,
-those of its files with other holders or terms, and the long licence
-texts (GPL-2.0, LGPL, Apache-2.0, MPL-2.0) that the sections refer to.
-
-Both libraries are pinned in `.github/workflows/ci.yml`, and the Windows
-build fails if `packaging/windows-notices.txt` does not name the pin, or
-`packaging/libmpv-licenses/RELEASE` the libmpv file. To move to another:
-
-- **libmpv:** mpv-winbuild-cmake keeps only its latest 30 releases (about
-  two months), so a pin that old no longer downloads and the Windows build
-  says so. Pick a release and set `MPV_RELEASE`, `MPV_ASSET` (its
-  `mpv-dev-x86_64-….7z`) and `MPV_SHA256` (that file's `sha256sum`). In the
-  notices, change the release, the file, the commit of the release's tag
-  (`git ls-remote https://github.com/shinchiro/mpv-winbuild-cmake
-  refs/tags/RELEASE`), and the mpv and FFmpeg versions (`strings
-  libmpv-2.dll | grep -E '^(mpv v|N-[0-9]+-g)'`). The build checks that
-  `libmpv-2.dll` still imports nothing but Windows' own DLLs and
-  `vulkan-1.dll`. Then redo `packaging/libmpv-licenses/` for the new
-  build, and only then put the file's name in its `RELEASE`. The recipe
-  builds most libraries from the head of their branch, so most sections
-  change with every release. Diff the recipe's `packages/*.cmake` between
-  the two releases' commits for libraries added or dropped. For each
-  library, take the newest commit before the release's date (and check it
-  against the library's version in `strings libmpv-2.dll`, where it has
-  one), run `git diff OLD NEW -- FILES` on the files its section quotes,
-  and carry over what changed and the new commit. Then look through the
-  headers of the files the new build compiles that the section does not
-  quote yet (`licensecheck -r --copyright`), for notices of other holders
-  or under other licences. subrandr's crates come from its `Cargo.lock`,
-  and the Rust standard library's commit is in the DLL's `/rustc/…` paths.
-- **Vulkan loader:** set `VULKAN_LOADER_TAG` and `VULKAN_LOADER_COMMIT`
-  (the tag's commit), and change both in the notices.
-- **rav1d:** its notices in `packaging/program-notices.txt` are for the
-  commit that `Cargo.toml` pins, and the notices job fails if they name
-  another. Redo them from the new commit's `src/ext/x86/x86inc.asm`,
-  `src/rust_api.rs` and the `src/x86/*.asm` its `build.rs` assembles.
-- **Rust:** CI builds with the stable Rust of the day, whose standard
-  library texts change little. Those in `packaging/program-notices.txt`
-  are from the release they name: compare its files and its
-  `library/Cargo.lock` with a newer release's now and then.
-- **Crates:** a crate under a licence that `packaging/about.toml` does not
-  accept stops the build until it is looked at, and so does one whose
-  licence file there no longer has the checksum given.
+[GPL-3.0-or-later](LICENSE). Each download lists the licences of the work it
+builds on in `THIRD-PARTY-NOTICES.txt`. The photos in the pictures above are from
+[Unsplash](docs/images/CREDITS.md).
