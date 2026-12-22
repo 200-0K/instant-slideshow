@@ -10,13 +10,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel]
+        os: [macos-latest, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: brew install mpv nasm
+      # Homebrew has no ready-made mpv for Intel: no videos there.
+      - run: brew install ${{ runner.arch == 'ARM64' && 'mpv' || 'nasm' }}
+        timeout-minutes: 12
       - run: cargo build --release --locked
       - name: tests
         continue-on-error: true
