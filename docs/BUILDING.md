@@ -6,7 +6,7 @@
 - [Trying a commit](#trying-a-commit)
 - [Publishing a release](#publishing-a-release)
 - [Third-party notices](#third-party-notices)
-- [Moving to newer pins](#moving-to-newer-pins)
+- [Moving to newer versions](#moving-to-newer-versions)
 
 How the code itself fits together is in [ARCHITECTURE.md](../ARCHITECTURE.md).
 
@@ -26,8 +26,8 @@ CI also runs `cargo fmt --check`, and treats every lint as an error
 change.
 
 The program finds libmpv when it plays its first video. On Linux, install it as
-[the guide](USAGE.md#installing) says. On Windows, put the `libmpv-2.dll` and
-`vulkan-1.dll` from a release next to the exe you built.
+[the guide](USAGE.md#installing) says. On Windows, put the `libmpv-2.dll` from a
+release next to the exe you built.
 
 ## What the binaries need
 
@@ -45,10 +45,9 @@ MinGW, `windres` does that.
 Every push runs the tests on Windows and Linux in GitHub Actions and builds two
 packages (a pull request gets the tests only):
 
-- **the Windows zip**, with libmpv from
-  [mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake), and the
-  [Vulkan loader](https://github.com/KhronosGroup/Vulkan-Loader) it needs, built
-  from source;
+- **the Windows zip**, with a libmpv built from source by
+  [`packaging/libmpv/build.sh`](../packaging/libmpv/build.sh), which has only
+  what the app needs. CI keeps the result until something in that folder changes;
 - **the Linux tarball**.
 
 Each holds `packaging/README.txt`, a short plain-text version of the README, as
@@ -74,8 +73,9 @@ executable.
 
 ## Publishing a release
 
-Push a tag such as `v2.0.0`. Once the tests pass, both packages are attached to a
-GitHub release, which starts without notes: add them on its page.
+Push a tag such as `v2.0.0`. Once the tests pass, both packages, and the source
+of the zip's libmpv (`libmpv-source.tar`), are attached to a GitHub release,
+which starts without notes: add them on its page.
 
 ## Third-party notices
 
@@ -85,49 +85,23 @@ crates and fonts built into the program, which
 `packaging/about.toml` and `packaging/about.hbs` say, then those that
 cargo-about does not see (`packaging/program-notices.txt`): the Rust
 standard library's, and the notices in rav1d's files, such as its
-`x86inc.asm`'s. In the Windows zip,
-those of the two libraries next to the exe come first
-(`packaging/windows-notices.txt`): `libmpv-2.dll`, with where its
-corresponding source is and the licences of its parts, which do not all
-fit together (FFmpeg's GPL-3.0-or-later, OpenSSL's Apache-2.0 and a
-GPL-2.0-only file of ZVBI's among them), and `vulkan-1.dll`, the Khronos
-Vulkan loader, under Apache-2.0. Then come, from
-`packaging/libmpv-licenses/`, a section for each library built into
-`libmpv-2.dll`, with its source, commit, licence and copyright notices,
-those of its files with other holders or terms, and the long licence
-texts (GPL-2.0, LGPL, Apache-2.0, MPL-2.0) that the sections refer to.
+`x86inc.asm`'s.
 
-## Moving to newer pins
+In the Windows zip, those of `libmpv-2.dll` come first: what it is and where its
+source is (`packaging/windows-notices.txt`), then a section for each library in
+it. `packaging/libmpv/notices.py` writes those as the DLL is built, from the
+licence files of the sources and the notices in every file that was compiled.
 
-The two libraries in the Windows zip, libmpv and the Vulkan loader, are
-pinned in `.github/workflows/ci.yml`, and the Windows build fails if
-`packaging/windows-notices.txt` does not name the pin, or
-`packaging/libmpv-licenses/RELEASE` the libmpv file. To move to another:
+## Moving to newer versions
 
-- **libmpv:** mpv-winbuild-cmake keeps only its latest 30 releases (about
-  two months), so a pin that old no longer downloads and the Windows build
-  says so. Pick a release and set `MPV_RELEASE`, `MPV_ASSET` (its
-  `mpv-dev-x86_64-….7z`) and `MPV_SHA256` (that file's `sha256sum`). In the
-  notices, change the release, the file, the commit of the release's tag
-  (`git ls-remote https://github.com/shinchiro/mpv-winbuild-cmake
-  refs/tags/RELEASE`), and the mpv and FFmpeg versions (`strings
-  libmpv-2.dll | grep -E '^(mpv v|N-[0-9]+-g)'`). The build checks that
-  `libmpv-2.dll` still imports nothing but Windows' own DLLs and
-  `vulkan-1.dll`. Then redo `packaging/libmpv-licenses/` for the new
-  build, and only then put the file's name in its `RELEASE`. The recipe
-  builds most libraries from the head of their branch, so most sections
-  change with every release. Diff the recipe's `packages/*.cmake` between
-  the two releases' commits for libraries added or dropped. For each
-  library, take the newest commit before the release's date (and check it
-  against the library's version in `strings libmpv-2.dll`, where it has
-  one), run `git diff OLD NEW -- FILES` on the files its section quotes,
-  and carry over what changed and the new commit. Then look through the
-  headers of the files the new build compiles that the section does not
-  quote yet (`licensecheck -r --copyright`), for notices of other holders
-  or under other licences. subrandr's crates come from its `Cargo.lock`,
-  and the Rust standard library's commit is in the DLL's `/rustc/…` paths.
-- **Vulkan loader:** set `VULKAN_LOADER_TAG` and `VULKAN_LOADER_COMMIT`
-  (the tag's commit), and change both in the notices.
+- **libmpv:** `packaging/libmpv/sources.txt` lists the archives it is built from,
+  by SHA-256, SHA-1 and path. They are Debian's copies of the released sources:
+  the mirror has current versions, and
+  [snapshot.debian.org](https://snapshot.debian.org) has every version there ever
+  was, by SHA-1. Change the lines, run `packaging/libmpv/build.sh` on Ubuntu 24.04
+  and put the new mpv and FFmpeg versions in `packaging/windows-notices.txt`. For
+  a library that is new, add a line to `LIBRARIES` in `notices.py`, and check that
+  its licence fits the GPL's version 3.
 - **rav1d:** its notices in `packaging/program-notices.txt` are for the
   commit that `Cargo.toml` pins, and the notices job fails if they name
   another. Redo them from the new commit's `src/ext/x86/x86inc.asm`,

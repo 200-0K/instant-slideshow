@@ -196,10 +196,7 @@ fn system_load_error(path: &Path, os: &std::io::Error) -> String {
     // Only files that are there are tried by their full path, so what is
     // missing is a DLL that this one needs.
     if path.is_absolute() && os.raw_os_error() == Some(MOD_NOT_FOUND) {
-        return format!(
-            "libmpv could not be loaded: a DLL that {} needs is missing, such as vulkan-1.dll, which comes with it",
-            path.display()
-        );
+        return format!("libmpv could not be loaded: a DLL that {} needs is missing", path.display());
     }
     format!("libmpv could not be loaded: {}: {os}", path.display())
 }
