@@ -2,9 +2,11 @@
 //! program in the place of one that runs.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
 
 use instant_slideshow::update::{self, Cancel, Failure, Server, Step, Version};
 use sha2::{Digest, Sha256};
@@ -92,7 +94,19 @@ impl Old {
         };
         let exe = dir.path().join(if cfg!(windows) { "My slides.exe" } else { "My slides" });
         fs::copy(program, &exe).unwrap();
-        let running = Command::new(&exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+        let mut command = Command::new(&exe);
+        command.args(args).stdin(Stdio::null()).stdout(Stdio::null());
+        // A program that another test starts while the copy is written holds
+        // the copy open for a moment, and Linux runs no such file.
+        let started = Instant::now();
+        let running = loop {
+            match command.spawn() {
+                Err(e) if e.kind() == ErrorKind::ExecutableFileBusy && started.elapsed() < Duration::from_secs(10) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                spawned => break spawned.unwrap(),
+            }
+        };
         fs::write(dir.path().join("README.txt"), "INSTANT SLIDESHOW\n\nThe old one").unwrap();
         fs::write(dir.path().join("libmpv-2.dll"), "the old one").unwrap();
         fs::write(dir.path().join("holiday.jpg"), "a picture").unwrap();
