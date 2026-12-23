@@ -14,6 +14,18 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Whether this commit is a version that is not out yet, to publish below.
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.check.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        shell: bash # with pipefail
+        run: packaging/release.sh check | tee -a "$GITHUB_OUTPUT"
+
   check:
     name: Test (${{ matrix.os }})
     strategy:
@@ -68,6 +80,7 @@ jobs:
   # It takes a while, so it is kept until something in its folder changes.
   libmpv:
     name: libmpv for Windows
+    needs: version
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     steps:
@@ -89,13 +102,13 @@ jobs:
           path: libmpv/out/libmpv-[2n]*
       # A release has its source beside the program, as the GPL asks.
       - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: needs.version.outputs.release == 'true'
         with:
           name: release-libmpv-source
           path: libmpv/out/libmpv-source.tar
 
   # Every push builds the packages, alongside the tests, so any commit can be
-  # tried from its run's artifacts.  Only a tag publishes them (below).
+  # tried from its run's artifacts.  Only a new version is published (below).
   package:
     name: Package (${{ matrix.name }})
     if: github.event_name != 'pull_request'
@@ -287,21 +300,26 @@ jobs:
           hand_over e_still.png e_still.png
           exit $bad
 
+  # A version is published when it reaches master, or its tag is pushed.  A
+  # tag made here starts no run of its own: GitHub sees to that.
   release:
     name: Release
-    needs: [check, package]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, check, package]
+    if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            instant-slideshow-*.tar.gz
-            instant-slideshow-*.zip
-            libmpv-source.tar
+          path: dist
+      - run: >
+          packaging/release.sh publish
+          dist/instant-slideshow-windows-x86_64.zip
+          dist/instant-slideshow-linux-x86_64.tar.gz
+          dist/libmpv-source.tar
+        env:
+          GH_TOKEN: ${{ github.token }}

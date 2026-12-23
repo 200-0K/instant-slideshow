@@ -91,9 +91,21 @@ executable.
 
 ## Publishing a release
 
-Push a tag such as `v2.1.0`. Once the tests pass, both packages, and the source
-of the zip's libmpv (`libmpv-source.tar`), are attached to a GitHub release,
-which starts without notes: add them on its page.
+A new version is published by itself when it reaches `master`:
+
+1. Raise `version` in `Cargo.toml`, and run `cargo check` so `Cargo.lock` follows.
+2. Say what is new in `CHANGELOG.md`, under a heading of only the version, such as
+   `## 2.2.0`. CI fails without it.
+3. Merge to `master`.
+
+Once the tests pass and the packages are built, CI makes the tag and the GitHub
+release (`packaging/release.sh`): your notes, how to download, both packages, and
+the source of the zip's libmpv (`libmpv-source.tar`). Nothing asks again, so merge
+a new version only when it may go out. A merge that leaves the version alone
+publishes nothing.
+
+By hand works too: publish a release with the tag `v2.2.0` on GitHub's page, or push
+the tag, and CI adds the files.
 
 The app in people's hands updates itself from that release (`src/update.rs`), so:
 
