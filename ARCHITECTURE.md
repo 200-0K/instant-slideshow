@@ -19,6 +19,11 @@ src/
   media/             turning files into pixels
     format.rs        type by extension (scanning never opens files)
     still.rs         still decoders, decoded near screen size
+    psd.rs           Photoshop: the finished picture, averaged down as read
+    pdf.rs           PDF and Illustrator pages, drawn by hayro
+    jp2.rs           JPEG 2000, refused when its headers claim too much
+    hdr.rs           OpenEXR and Radiance, checked in the same way
+    color.rs         ICC profiles, Lab and linear light to sRGB
     exif.rs          orientation + embedded JPEG thumbnail
     heif.rs          AVIF rotation and mirroring (irot / imir)
     anim.rs          GIF / WebP / APNG frame streams, loop length
@@ -114,13 +119,24 @@ DCT when the screen is smaller, and the GPU does the final scaling. The
 embedded EXIF thumbnail has its own lane, so a blurry preview appears within
 milliseconds while the full decode runs. HEIC photos have such a preview too,
 and their tiles are scaled down one by one, never whole in memory. Zooming in asks for at most what
-a texture holds; vector art (SVG) is drawn again only once per doubling of
+a texture holds; vector art (SVG, PDF) is drawn again only once per doubling of
 the zoom, up to 64 megapixels, and a JPEG too big for the decode budget at
 full size is decoded at the largest DCT scale that fits. A file is decoded
 at one size at a time, and a sharper decode that fails leaves the picture on
 screen rather than failing the slide. Every decoder refuses an image whose
 claimed size would need more than the decode budget, before allocating it:
 a damaged or hostile file costs one slide, not the app.
+
+**A slide is a file and a page.** The collection, the counter and the filter
+know files only. The viewer steps through the pages of a document before it
+steps to the next file, and the cache and the loader go by both
+(`slides::Slide`). How many pages a PDF has is not known until its first
+decode, as scanning opens no files, so stepping back into one asks for a page
+past them all: the decode gives the last one, and says which it was
+(`Viewer::settle_page`). The PDF opened last stays open, as its pages follow one
+another and must not each read a big file from a slow drive again. The web view
+does the same: `/api/item` says how many pages, and each page is converted as a
+picture of its own.
 
 **Bounded memory.**
 - Decoded stills go into a least-recently-used cache with a byte budget

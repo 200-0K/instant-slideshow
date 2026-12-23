@@ -24,6 +24,19 @@ pub enum Format {
     Heic,
     Jxl,
     Svg,
+    /// Photoshop.
+    Psd,
+    /// Krita and OpenRaster.
+    Krita,
+    /// PDF, and Illustrator: the one format with pages.
+    Pdf,
+    /// JPEG 2000.
+    Jp2,
+    /// High dynamic range: OpenEXR and Radiance.
+    Hdr,
+    /// Rarer formats, which the general decoder tells apart by their
+    /// contents.
+    Other,
     /// Camera raw: shown through the full-size preview JPEG every raw
     /// format embeds, not by developing the sensor data.
     Raw,
@@ -85,6 +98,25 @@ pub const EXTENSIONS: &[(&str, Format)] = &[
     ("hif", Format::Heic),
     ("jxl", Format::Jxl),
     ("svg", Format::Svg),
+    ("psd", Format::Psd),
+    ("psb", Format::Psd),
+    ("kra", Format::Krita),
+    ("ora", Format::Krita),
+    ("pdf", Format::Pdf),
+    ("ai", Format::Pdf),
+    ("jp2", Format::Jp2),
+    ("j2k", Format::Jp2),
+    ("j2c", Format::Jp2),
+    ("jpc", Format::Jp2),
+    ("jpf", Format::Jp2),
+    ("jpx", Format::Jp2),
+    ("exr", Format::Hdr),
+    ("hdr", Format::Hdr),
+    ("dds", Format::Other),
+    ("icns", Format::Other),
+    ("sgi", Format::Other),
+    ("xbm", Format::Other),
+    ("xpm", Format::Other),
     ("3fr", Format::Raw),
     ("arw", Format::Raw),
     ("cr2", Format::Raw),

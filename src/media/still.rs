@@ -18,7 +18,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
 use super::format::Format;
 use super::turn::BigTurn;
-use super::{exif, heif};
+use super::{exif, hdr, heif, jp2, pdf, psd};
 
 /// Decoded pixels, rows packed: 1 (gray), 3 (RGB) or 4 (RGBA, straight
 /// alpha) bytes per pixel.  Fewer channels mean less memory and faster
@@ -82,6 +82,14 @@ impl Pixels {
 pub struct Still {
     pub pixels: Pixels,
     pub full_size: (u32, u32),
+    /// How many pages its file has: 1 for a picture.
+    pub pages: u32,
+}
+
+impl Still {
+    pub fn new(pixels: Pixels, full_size: (u32, u32)) -> Still {
+        Still { pixels, full_size, pages: 1 }
+    }
 }
 
 #[derive(Debug)]
@@ -93,7 +101,7 @@ impl std::fmt::Display for DecodeError {
     }
 }
 
-fn err(e: impl std::fmt::Display) -> DecodeError {
+pub(super) fn err(e: impl std::fmt::Display) -> DecodeError {
     DecodeError(e.to_string())
 }
 
@@ -159,18 +167,24 @@ pub enum Go {
     NotNow,
 }
 
-/// Decode `path` to fit inside `bound` (physical pixels), or at full
-/// resolution when `bound` is `None`.  A decode too big to run beside
-/// another waits for its turn.
-pub fn decode(path: &Path, format: Format, bound: Option<(u32, u32)>) -> Result<Still> {
+/// Decode page `page` (from 0; only documents have more) of `path` to fit
+/// inside `bound` (physical pixels), or at full resolution when `bound` is
+/// `None`.  A decode too big to run beside another waits for its turn.
+pub fn decode(path: &Path, format: Format, page: u32, bound: Option<(u32, u32)>) -> Result<Still> {
     let wait = &mut |big: bool| Go::Now(big.then(BigTurn::take));
-    Ok(decode_when(path, format, bound, wait)?.expect("a decode that waits for its turn goes on"))
+    Ok(decode_when(path, format, page, bound, wait)?.expect("a decode that waits for its turn goes on"))
 }
 
 /// `decode`, but a decode that may need the turn of a big decode (only
 /// JPEG XL does) asks `go` once it has read the header, saying whether it
 /// does.  `Ok(None)` when `go` says not now: nothing has been decoded.
-pub fn decode_when(path: &Path, format: Format, bound: Option<(u32, u32)>, go: &mut dyn FnMut(bool) -> Go) -> Result<Option<Still>> {
+pub fn decode_when(
+    path: &Path,
+    format: Format,
+    page: u32,
+    bound: Option<(u32, u32)>,
+    go: &mut dyn FnMut(bool) -> Go,
+) -> Result<Option<Still>> {
     let still = match format {
         Format::Jpeg => {
             let data = std::fs::read(path).map_err(err)?;
@@ -194,6 +208,11 @@ pub fn decode_when(path: &Path, format: Format, bound: Option<(u32, u32)>, go: &
             // converted.
             decode_heic(&data, bound).or_else(|e| generic_from_bytes(&data, bound).map_err(|_| e))
         }
+        Format::Psd => psd::decode(std::fs::File::open(path).map_err(err)?, bound),
+        Format::Pdf => pdf::decode(path, page, bound),
+        Format::Krita => decode_krita(path, bound),
+        Format::Jp2 => jp2::decode(path, bound),
+        Format::Hdr => hdr::decode(path, bound),
         Format::Svg => decode_svg(path, bound),
         Format::Avif => decode_avif(path, bound),
         Format::Jxl => return decode_jxl(path, bound, go),
@@ -241,7 +260,7 @@ fn generic_from_reader<R: std::io::BufRead + std::io::Seek>(mut reader: ImageRea
 }
 
 /// Decode the whole image, then fit it and apply the EXIF `orientation`.
-fn from_decoder(dec: impl ImageDecoder, bound: Option<(u32, u32)>, orientation: u16) -> Result<Still> {
+pub(super) fn from_decoder(dec: impl ImageDecoder, bound: Option<(u32, u32)>, orientation: u16) -> Result<Still> {
     // image's decoders only check the dimensions against the limits; the
     // pixel buffer itself is allocated without asking.
     let stored = dec.dimensions();
@@ -253,11 +272,11 @@ fn from_decoder(dec: impl ImageDecoder, bound: Option<(u32, u32)>, orientation: 
 /// Fit pixels into `bound`, then turn them upright by applying the EXIF
 /// orientations `steps` in order.  `stored` is the full size as stored,
 /// which `px` may already be smaller than (a scaled JPEG decode).
-fn upright(px: Pixels, stored: (u32, u32), bound: Option<(u32, u32)>, steps: &[u16]) -> Result<Still> {
+pub(super) fn upright(px: Pixels, stored: (u32, u32), bound: Option<(u32, u32)>, steps: &[u16]) -> Result<Still> {
     let turned = steps.iter().filter(|o| (5..=8).contains(*o)).count() % 2 == 1;
     let swap = |(w, h): (u32, u32)| if turned { (h, w) } else { (w, h) };
     let px = resize(px, bound.map(swap))?;
-    Ok(Still { pixels: steps.iter().fold(px, |p, &o| orient(p, o)), full_size: swap(stored) })
+    Ok(Still::new(steps.iter().fold(px, |p, &o| orient(p, o)), swap(stored)))
 }
 
 /// Downscale to fit `bound` (never up: the GPU does that for free).
@@ -284,7 +303,7 @@ pub fn resize(p: Pixels, bound: Option<(u32, u32)>) -> Result<Pixels> {
     Ok(Pixels { width: tw, height: th, channels: p.channels, data: dst.into_vec() })
 }
 
-fn decode_jpeg(data: &[u8], bound: Option<(u32, u32)>) -> Result<Still> {
+pub(super) fn decode_jpeg(data: &[u8], bound: Option<(u32, u32)>) -> Result<Still> {
     let meta = exif::read_jpeg_meta(data);
     let mut dec = jpeg_decoder::Decoder::new(data);
     dec.set_max_decoding_buffer_size(MAX_ALLOC as usize);
@@ -463,7 +482,7 @@ fn decode_webp(data: &[u8], bound: Option<(u32, u32)>) -> Result<Still> {
             out.extend_from_slice(src);
         }
         w::WebPFreeDecBuffer(&mut cfg.output);
-        Ok(Still { pixels: Pixels { width: ow as u32, height: oh as u32, channels, data: out }, full_size: full })
+        Ok(Still::new(Pixels { width: ow as u32, height: oh as u32, channels, data: out }, full))
     }
 }
 
@@ -477,7 +496,7 @@ fn decode_svg(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
     let tree = usvg::Tree::from_data(&data, &opt, &resolvers).map_err(err)?;
     let size = tree.size();
     let full = (size.width().ceil() as u32, size.height().ceil() as u32);
-    let (w, h) = svg_render_size(full, bound);
+    let (w, h) = drawn_size(full, bound);
     let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or_else(|| err("SVG has no area"))?;
     let t = tiny_skia::Transform::from_scale(w as f32 / size.width(), h as f32 / size.height());
     resvg::render(&tree, t, &mut pixmap.as_mut());
@@ -489,12 +508,13 @@ fn decode_svg(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
             [c.red(), c.green(), c.blue(), c.alpha()]
         })
         .collect();
-    Ok(Still { pixels: Pixels { width: w, height: h, channels: 4, data }, full_size: full })
+    Ok(Still::new(Pixels { width: w, height: h, channels: 4, data }, full))
 }
 
-/// Vector art is rendered at the size it is shown, upscaling included, but
-/// never past the decode budget: the declared size can be anything.
-fn svg_render_size(full: (u32, u32), bound: Option<(u32, u32)>) -> (u32, u32) {
+/// Vector art and pages are drawn at the size they are shown, upscaling
+/// included, but never past the decode budget: the declared size can be
+/// anything.
+pub(super) fn drawn_size(full: (u32, u32), bound: Option<(u32, u32)>) -> (u32, u32) {
     let (w, h) = match bound {
         Some(b) => fit(full, b, true),
         None => full,
@@ -505,6 +525,22 @@ fn svg_render_size(full: (u32, u32), bound: Option<(u32, u32)>) -> (u32, u32) {
     }
     let r = (MAX_ALLOC as f64 / bytes as f64).sqrt();
     (((f64::from(w) * r) as u32).max(1), ((f64::from(h) * r) as u32).max(1))
+}
+
+/// Krita's and OpenRaster files: a zip with the layers, and the finished
+/// picture beside them.
+fn decode_krita(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
+    let file = std::fs::File::open(path).map_err(err)?;
+    let mut zip = zip::ZipArchive::new(BufReader::new(file)).map_err(|_| err("not a Krita or OpenRaster file, or damaged"))?;
+    // Krita can be told to leave the finished picture out; its preview is
+    // a small one.
+    let name = ["mergedimage.png", "preview.png", "Thumbnails/thumbnail.png"].into_iter().find(|n| zip.index_for_name(n).is_some());
+    let entry = zip.by_name(name.ok_or_else(|| err("it has no finished picture inside"))?).map_err(err)?;
+    let size = entry.size();
+    check_alloc(size, (0, 0)).map_err(|_| err("the picture inside is too large"))?;
+    let mut png = Vec::new();
+    entry.take(size).read_to_end(&mut png).map_err(err)?;
+    generic_from_bytes(&png, bound)
 }
 
 /// Camera raw, through the preview JPEG it embeds (or, without one, the
@@ -537,7 +573,7 @@ fn decode_heic(data: &[u8], bound: Option<(u32, u32)>) -> Result<Still> {
         Some((w, h)) => heifer::decode_preview_rgba8(data, &heifer::PreviewOptions::new(w.saturating_mul(2), h.saturating_mul(2))),
         None => heifer::decode_srgb_rgba8(data, &heifer::Options::new()),
     };
-    Ok(Still { pixels: resize(heic_pixels(img.map_err(err)?), bound)?, full_size })
+    Ok(Still::new(resize(heic_pixels(img.map_err(err)?), bound)?, full_size))
 }
 
 fn decode_avif(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
@@ -655,6 +691,53 @@ pub(crate) mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
     }
 
+    #[test]
+    fn rarer_formats() {
+        // Red at the top, blue at the foot.
+        for (name, format) in
+            [("small.jp2", Format::Jp2), ("small.dds", Format::Other), ("small.sgi", Format::Other), ("small.xpm", Format::Other)]
+        {
+            for (bound, size) in [(None, (40, 20)), (Some((10, 10)), (10, 5))] {
+                let s = decode(&fixture(name), format, 0, bound).unwrap();
+                assert_eq!((s.full_size, s.pixels.width, s.pixels.height), ((40, 20), size.0, size.1), "{name}");
+                let c = usize::from(s.pixels.channels);
+                let (top, foot) = (&s.pixels.data[..c], &s.pixels.data[s.pixels.data.len() - c..]);
+                assert!(top[0] > 200 && top[2] < 60 && foot[0] < 60 && foot[2] > 200, "{name}: {top:?} {foot:?}");
+            }
+        }
+        assert_eq!(decode(&fixture("small.xbm"), Format::Other, 0, None).unwrap().full_size, (40, 20));
+        let dir = tempfile::tempdir().unwrap();
+        for (name, format) in [("a.jp2", Format::Jp2), ("a.kra", Format::Krita), ("a.exr", Format::Hdr), ("a.dds", Format::Other)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"nothing of the kind, though it has some length").unwrap();
+            assert!(decode(&path, format, 0, Some((100, 100))).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn paintings_show_their_finished_picture() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.kra");
+        let write = |entries: &[(&str, u32)]| {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for &(name, side) in entries {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::RgbaImage::from_pixel(side, side, image::Rgba([1, 2, 3, 128])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+                zip.write_all(png.get_ref()).unwrap();
+            }
+            zip.finish().unwrap();
+        };
+        let width = || decode(&path, Format::Krita, 0, None).map(|s| s.pixels.width).map_err(|e| e.0);
+        write(&[("preview.png", 3), ("mergedimage.png", 9)]);
+        assert_eq!(width(), Ok(9));
+        write(&[("Thumbnails/thumbnail.png", 3)]);
+        assert_eq!(width(), Ok(3));
+        write(&[("maindoc.xml", 3)]);
+        assert_eq!(width(), Err("it has no finished picture inside".to_owned()));
+    }
+
     /// A JPEG XL file `name` in `dir` whose header claims 8256x5504, cut
     /// short there: it asks for the big-decode turn as the whole file does,
     /// then fails at once.
@@ -668,7 +751,7 @@ pub(crate) mod tests {
     fn jpeg_xl_is_not_turned_twice() {
         // A 40x20 JPEG with orientation 6 (marker top left), transcoded
         // losslessly: the codestream and an Exif copy both say 6.
-        let s = decode(&fixture("orient6.jxl"), Format::Jxl, Some((100, 100))).unwrap();
+        let s = decode(&fixture("orient6.jxl"), Format::Jxl, 0, Some((100, 100))).unwrap();
         let p = &s.pixels;
         assert_eq!(((p.width, p.height), s.full_size), ((20, 40), (20, 40)));
         assert!(red(p, p.width - 2, 1), "the marker is top right");
@@ -678,9 +761,9 @@ pub(crate) mod tests {
     fn avif_rotation_and_mirror_are_applied() {
         // Stored 40x20 with the marker top left, plus irot 3 then imir 0:
         // EXIF orientation 7, which puts the marker bottom right.
-        let s = decode(&fixture("orient7.avif"), Format::Avif, Some((10, 10))).unwrap();
+        let s = decode(&fixture("orient7.avif"), Format::Avif, 0, Some((10, 10))).unwrap();
         assert_eq!(((s.pixels.width, s.pixels.height), s.full_size), ((5, 10), (20, 40)));
-        let s = decode(&fixture("orient7.avif"), Format::Avif, None).unwrap();
+        let s = decode(&fixture("orient7.avif"), Format::Avif, 0, None).unwrap();
         let p = &s.pixels;
         assert!(red(p, p.width - 2, p.height - 2) && !red(p, 1, 1));
     }
@@ -689,11 +772,11 @@ pub(crate) mod tests {
     fn heic_is_upright_with_its_preview() {
         // Stored 64x32 with the marker top left, turned right by `irot`.
         let path = fixture("turned.heic");
-        let s = decode(&path, Format::Heic, None).unwrap();
+        let s = decode(&path, Format::Heic, 0, None).unwrap();
         let p = &s.pixels;
         assert_eq!(((p.width, p.height, p.channels), s.full_size), ((32, 64, 3), (32, 64)));
         assert!(red(p, 28, 4) && !red(p, 4, 4), "the marker is top right");
-        let s = decode(&path, Format::Heic, Some((16, 16))).unwrap();
+        let s = decode(&path, Format::Heic, 0, Some((16, 16))).unwrap();
         assert_eq!(((s.pixels.width, s.pixels.height), s.full_size), ((8, 16), (32, 64)));
         assert!(red(&s.pixels, 7, 1));
         let t = heic_thumbnail(&path).unwrap();
@@ -706,12 +789,12 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("IMG_0001.HEIC");
         image::RgbImage::new(8, 4).save_with_format(&path, image::ImageFormat::Jpeg).unwrap();
-        assert_eq!(decode(&path, Format::Heic, None).unwrap().full_size, (8, 4));
+        assert_eq!(decode(&path, Format::Heic, 0, None).unwrap().full_size, (8, 4));
         assert!(heic_thumbnail(&path).is_none());
         let whole = std::fs::read(fixture("turned.heic")).unwrap();
         for cut in [0, 20, 300, whole.len() - 40] {
             std::fs::write(&path, &whole[..cut]).unwrap();
-            assert!(decode(&path, Format::Heic, Some((100, 100))).is_err(), "cut at {cut}");
+            assert!(decode(&path, Format::Heic, 0, Some((100, 100))).is_err(), "cut at {cut}");
         }
     }
 
@@ -722,7 +805,7 @@ pub(crate) mod tests {
         // 60000x60000 RGB is 10.8 GB.
         let ppm = dir.path().join("huge.ppm");
         std::fs::write(&ppm, b"P6\n60000 60000\n255\n\x01\x02\x03").unwrap();
-        assert!(too_large(decode(&ppm, Format::Pnm, Some((1920, 1080)))));
+        assert!(too_large(decode(&ppm, Format::Pnm, 0, Some((1920, 1080)))));
         // A progressive JPEG keeps full-size coefficients however small the
         // decode: claim 65535x65535 in its frame header.
         let mut jpeg = Vec::new();
@@ -733,12 +816,12 @@ pub(crate) mod tests {
         assert!(too_large(decode_jpeg(&jpeg, Some((1920, 1080)))));
         let path = dir.path().join("huge.jpg");
         std::fs::write(&path, &jpeg).unwrap();
-        assert!(decode(&path, Format::Jpeg, Some((1920, 1080))).is_err());
+        assert!(decode(&path, Format::Jpeg, 0, Some((1920, 1080))).is_err());
         // A 300x300 JPEG XL whose size header was rewritten to 8192x65535.
-        assert!(too_large(decode(&fixture("huge.jxl"), Format::Jxl, Some((1920, 1080)))));
+        assert!(too_large(decode(&fixture("huge.jxl"), Format::Jxl, 0, Some((1920, 1080)))));
         // A 64x64 AVIF whose alpha stream claims 65535x65535: the colour
         // stream alone passes.
-        assert!(too_large(decode(&fixture("huge_alpha.avif"), Format::Avif, Some((1920, 1080)))));
+        assert!(too_large(decode(&fixture("huge_alpha.avif"), Format::Avif, 0, Some((1920, 1080)))));
         // A HEIC labelled 65535x65535: its coded picture says 32x64.
         let mut heic = std::fs::read(fixture("turned.heic")).unwrap();
         let ispe = heic.windows(4).position(|w| w == b"ispe").unwrap();
@@ -751,26 +834,26 @@ pub(crate) mod tests {
         let _serial = crate::media::turn::Serial::new();
         // 8256x5504 in one flat colour (6 KB): jxl-oxide's own working set
         // for it is about a gigabyte, more than the output budget.
-        let s = decode(&fixture("flat45mp.jxl"), Format::Jxl, Some((1920, 1080))).unwrap();
+        let s = decode(&fixture("flat45mp.jxl"), Format::Jxl, 0, Some((1920, 1080))).unwrap();
         assert_eq!(((s.pixels.width, s.pixels.height), s.full_size), ((1620, 1080), (8256, 5504)));
         // Such a decode waits while another has the turn.
         let dir = tempfile::tempdir().unwrap();
         let cut = big_header(dir.path(), "cut.jxl");
         let turn = BigTurn::take();
-        let waiting = std::thread::spawn(move || decode(&cut, Format::Jxl, None).is_err());
+        let waiting = std::thread::spawn(move || decode(&cut, Format::Jxl, 0, None).is_err());
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert!(!waiting.is_finished(), "it waits for the turn taken above");
         drop(turn);
         assert!(waiting.join().unwrap());
         // Asked rather than waiting, it gives up before decoding anything.
         let mut asked = Vec::new();
-        let not_now = decode_when(&fixture("flat45mp.jxl"), Format::Jxl, None, &mut |big| {
+        let not_now = decode_when(&fixture("flat45mp.jxl"), Format::Jxl, 0, None, &mut |big| {
             asked.push(big);
             Go::NotNow
         });
         assert!(matches!(not_now, Ok(None)) && asked == [true]);
         // A header that claims 8192x65535 fails at once, without asking.
-        assert!(decode_when(&fixture("huge.jxl"), Format::Jxl, None, &mut |_| panic!("asked")).is_err());
+        assert!(decode_when(&fixture("huge.jxl"), Format::Jxl, 0, None, &mut |_| panic!("asked")).is_err());
     }
 
     #[test]
@@ -790,7 +873,7 @@ pub(crate) mod tests {
     fn damaged_avif_fails_without_aborting() {
         // Three bits flipped in the AV1 data of a 64x64 RGBA AVIF: rav1d
         // 1.1.0 panicked inside its C API on this, which aborts.
-        assert!(decode(&fixture("damaged.avif"), Format::Avif, Some((1920, 1080))).is_err());
+        assert!(decode(&fixture("damaged.avif"), Format::Avif, 0, Some((1920, 1080))).is_err());
     }
 
     #[test]
@@ -818,9 +901,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn svg_render_size_stays_within_budget() {
-        assert_eq!(svg_render_size((24, 24), Some((1920, 1080))), (1080, 1080));
-        let (w, h) = svg_render_size((200_000, 100_000), None);
+    fn drawn_size_stays_within_budget() {
+        assert_eq!(drawn_size((24, 24), Some((1920, 1080))), (1080, 1080));
+        let (w, h) = drawn_size((200_000, 100_000), None);
         assert!(u64::from(w) * u64::from(h) * 4 <= MAX_ALLOC);
         assert_eq!(w / h, 2);
     }

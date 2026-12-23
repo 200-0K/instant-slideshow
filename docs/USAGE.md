@@ -163,12 +163,29 @@ playing as it was. So does switching Include subfolders on or off.
 
 | Kind | What plays |
 | --- | --- |
-| Pictures | JPEG, HEIC (HEIF, HIF), PNG, WebP, AVIF, JPEG XL, TIFF, BMP, TGA, PCX, ICO, QOI, PNM (PBM, PGM, PPM) and SVG |
+| Pictures | JPEG, HEIC (HEIF, HIF), PNG, WebP, AVIF, JPEG XL, JPEG 2000 (JP2, J2K, JPX, JPF, J2C, JPC), TIFF, BMP, SVG, TGA, PCX, ICO, ICNS, QOI, DDS, SGI, XBM, XPM and PNM (PBM, PGM, PPM) |
+| Artwork | Photoshop (PSD, PSB), Illustrator (AI), Krita (KRA), OpenRaster (ORA), OpenEXR (EXR) and Radiance (HDR) |
+| Documents | PDF |
 | Camera raw | 3FR, ARW, CR2, CR3, CRW, DCR, DNG, ERF, IIQ, KDC, MEF, MOS, MRW, NEF, NRW, ORF, PEF, RAF, RW2, RWL, SR2, SRF, SRW and X3F, through the preview stored in the file |
 | Animations | Animated GIF, WebP and APNG |
 | Video | MP4, M4V, MKV, WebM, MOV, AVI, WMV, ASF, FLV, MPG, MPEG, OGV, 3GP, 3G2, camcorder files (MTS, M2TS, M2T, TOD, DV) and DVD files (VOB), through libmpv with hardware decoding |
 
 Phone photos are shown upright.
+
+**PDF pages turn like slides.** Each page gets its slide time, and the next file
+follows the last page. Shift+Right skips the rest of a long one. A PDF that needs
+a password can't be shown.
+
+**Artwork shows as its program last saved it.** The layers themselves aren't
+read, so these need the finished picture in the file, which their programs store
+unless told not to:
+
+- Photoshop: "Maximize Compatibility". Without it you see the small preview, if
+  the file has one.
+- Illustrator: "Create PDF Compatible File".
+- OpenEXR: plain red, green and blue channels, not just named layers.
+
+GIMP's XCF files hold only layers, so they don't play. Export them as PNG.
 
 **Left out: camcorder `.MOD` and `.ts` files.** Go modules, tracker music and
 TypeScript share those names, and only opening every file would tell them apart.
@@ -181,8 +198,9 @@ Rename yours to `.mpg` and `.m2ts` and they play.
 | Right arrow, right click, wheel down | Next slide |
 | Left arrow, left click, wheel up | Previous slide (each click at once, however quick) |
 | Forward and Back buttons of a mouse | Next and previous slide |
+| Shift+Right / Shift+Left | Next / previous file, past the other pages of a PDF |
 | Space, middle click | Pause or resume |
-| Home / End | First / last slide |
+| Home / End | First / last slide (in a PDF, press again for its first / last page) |
 | Page Up / Page Down | 100 slides back / forward |
 | `[` / `]` | Shorter / longer slide time |
 | `G` | Scrubber: jump anywhere in the slideshow; `G` or Esc closes it |

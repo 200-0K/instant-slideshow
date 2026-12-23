@@ -1,0 +1,2 @@
+# Some samples are text (XPM, XBM): their line ends stay as they are.
+tests/fixtures/** -text

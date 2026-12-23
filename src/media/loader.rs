@@ -40,6 +40,8 @@ pub enum Want {
 #[derive(Clone, Debug)]
 pub struct Job {
     pub id: u32,
+    /// Which page of a document (from 0).
+    pub page: u32,
     pub path: PathBuf,
     pub format: Format,
     pub want: Want,
@@ -56,6 +58,7 @@ pub enum Output {
 
 pub struct Done {
     pub id: u32,
+    pub page: u32,
     pub want: Want,
     pub output: Output,
     pub elapsed: Duration,
@@ -63,11 +66,11 @@ pub struct Done {
 
 pub use super::anim::Wake;
 
-/// A decode: which file, at which size.
-type Key = (u32, Want);
+/// A decode: which file, which page of it, and at which size.
+type Key = ((u32, u32), Want);
 
 fn key(job: &Job) -> Key {
-    (job.id, job.want)
+    ((job.id, job.page), job.want)
 }
 
 #[derive(Default)]
@@ -158,7 +161,7 @@ impl Queues {
         // What the latest request wants of this file waited for it.
         for rank in 0..self.wanted.len() {
             let job = &self.wanted[rank];
-            if job.id == k.0 && !self.stills.iter().any(|s| key(s) == key(job)) {
+            if key(job).0 == k.0 && !self.stills.iter().any(|s| key(s) == key(job)) {
                 let at = self.stills.iter().take_while(|s| self.rank(key(s)).is_some_and(|r| r < rank)).count();
                 self.stills.insert(at, job.clone());
             }
@@ -200,8 +203,8 @@ impl Loader {
     }
 
     /// Replace everything still queued with `jobs`, most urgent first.
-    /// A file already being decoded in a lane is not queued there again,
-    /// at any size: a decode cannot be stopped, and two of one file (a zoom
+    /// A page already being decoded in a lane is not queued there again,
+    /// at any size: a decode cannot be stopped, and two of one page (a zoom
     /// step after another) would only add up in memory.  Such a wish is
     /// queued once the running decode is done.
     pub fn request(&self, jobs: impl IntoIterator<Item = Job>) {
@@ -214,7 +217,7 @@ impl Loader {
             if !thumb {
                 q.wanted.push(job.clone());
             }
-            if q.running.iter().any(|&(id, want)| id == job.id && (want == Want::Thumb) == thumb) {
+            if q.running.iter().any(|&(of, want)| of == key(&job).0 && (want == Want::Thumb) == thumb) {
                 continue;
             }
             if thumb {
@@ -322,7 +325,7 @@ fn worker(shared: &Shared, tx: &Sender<Done>, wake: &(dyn Fn() + Send + Sync), t
             q.finished(&job, output.is_some());
             // Sent under the lock, so that a decode started after this one
             // ended cannot send its result first.
-            output.map(|output| tx.send(Done { id: job.id, want: job.want, output, elapsed: t.elapsed() }).is_ok())
+            output.map(|output| tx.send(Done { id: job.id, page: job.page, want: job.want, output, elapsed: t.elapsed() }).is_ok())
         };
         shared.work.notify_all();
         match sent {
@@ -353,7 +356,7 @@ fn run(job: &Job, mut turn: Option<BigTurn>, shared: &Shared) -> Option<Output> 
     // the decode budget are refused up front: running out of memory aborts.)
     // The turn is only ever taken whole, and the queue is locked only
     // briefly, in `go`: a panic leaves both sound.
-    match std::panic::catch_unwind(AssertUnwindSafe(|| still::decode_when(&job.path, job.format, Some(bound), go))) {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| still::decode_when(&job.path, job.format, job.page, Some(bound), go))) {
         Ok(Ok(Some(mut s))) => {
             s.pixels.premultiply();
             Some(Output::Still(s))
@@ -398,7 +401,7 @@ mod tests {
         let p = dir.path().join("a.png");
         png(&p, 400, 200);
         let (l, wakes) = loader();
-        l.request([Job { id: 7, path: p, format: Format::Png, want: Want::Fit(100, 100) }]);
+        l.request([Job { id: 7, page: 0, path: p, format: Format::Png, want: Want::Fit(100, 100) }]);
         let d = l.wait(Duration::from_secs(10)).expect("a result");
         assert_eq!((d.id, d.want), (7, Want::Fit(100, 100)));
         let Output::Still(s) = d.output else { panic!("expected a still") };
@@ -424,8 +427,8 @@ mod tests {
         png(&bare, 4, 4);
         let (l, _) = loader();
         l.request([
-            Job { id: 1, path: p, format: Format::Jpeg, want: Want::Thumb },
-            Job { id: 2, path: bare, format: Format::Png, want: Want::Thumb },
+            Job { id: 1, page: 0, path: p, format: Format::Jpeg, want: Want::Thumb },
+            Job { id: 2, page: 0, path: bare, format: Format::Png, want: Want::Thumb },
         ]);
         let mut got = [l.wait(Duration::from_secs(10)).unwrap(), l.wait(Duration::from_secs(10)).unwrap()];
         got.sort_by_key(|d| d.id);
@@ -443,9 +446,9 @@ mod tests {
         png(&big, 3000, 3000);
         let (l, _) = loader();
         let want = Want::Fit(4000, 4000);
-        let many = (0..50).map(|i| Job { id: i, path: big.clone(), format: Format::Png, want });
+        let many = (0..50).map(|i| Job { id: i, page: 0, path: big.clone(), format: Format::Png, want });
         l.request(many);
-        l.request([Job { id: 99, path: bad.clone(), format: Format::Png, want }]);
+        l.request([Job { id: 99, page: 0, path: bad.clone(), format: Format::Png, want }]);
         let mut ids = Vec::new();
         while let Some(d) = l.wait(Duration::from_secs(5)) {
             if d.id == 99 {
@@ -464,8 +467,8 @@ mod tests {
     #[test]
     fn a_file_is_decoded_at_one_size_at_a_time() {
         let (l, _) = loader();
-        let job = |id, want| Job { id, path: PathBuf::from("/nonexistent/x.png"), format: Format::Png, want };
-        let running = (1, Want::Fit(100, 100));
+        let job = |id, want| Job { id, page: 0, path: PathBuf::from("/nonexistent/x.png"), format: Format::Png, want };
+        let running = ((1, 0), Want::Fit(100, 100));
         l.shared.q.lock().unwrap().running.insert(running);
         // A zoom step while file 1 decodes: not a second decode of it.  Its
         // thumbnail has a lane of its own.
@@ -497,7 +500,7 @@ mod tests {
         let small = dir.path().join("small.png");
         png(&small, 40, 20);
         let fit = Want::Fit(100, 100);
-        let job = |id, path: &PathBuf, format| Job { id, path: path.clone(), format, want: fit };
+        let job = |id, path: &PathBuf, format| Job { id, page: 0, path: path.clone(), format, want: fit };
         let (l, _) = loader();
         // The turn is held elsewhere, as by the web view in another process.
         let held = BigTurn::take();
@@ -505,12 +508,12 @@ mod tests {
         // behind them decodes at once.
         l.request([job(1, &big, Format::Jxl), job(2, &big, Format::Jxl), job(9, &small, Format::Png)]);
         assert_eq!(l.wait(Duration::from_secs(5)).map(|d| d.id), Some(9));
-        known_big(&l, (1, fit));
-        known_big(&l, (2, fit));
+        known_big(&l, ((1, 0), fit));
+        known_big(&l, ((2, 0), fit));
         // The slide on screen, asked for later, goes first once the turn
         // frees; prefetch 2, no longer wanted, never runs.
         l.request([job(0, &big, Format::Jxl), job(1, &big, Format::Jxl)]);
-        known_big(&l, (0, fit));
+        known_big(&l, ((0, 0), fit));
         drop(held);
         let order: Vec<u32> = std::iter::from_fn(|| l.wait(Duration::from_secs(1)).map(|d| d.id)).collect();
         assert_eq!(order, [0, 1]);
@@ -528,8 +531,8 @@ mod tests {
         // Another process holds the turn: the window waits first in line.
         let holder = lock_file(0);
         holder.lock().unwrap();
-        l.request([Job { id: 1, path: big, format: Format::Jxl, want: fit }]);
-        known_big(&l, (1, fit));
+        l.request([Job { id: 1, page: 0, path: big, format: Format::Jxl, want: fit }]);
+        known_big(&l, ((1, 0), fit));
         let first = lock_file(1);
         let until = Instant::now() + Duration::from_secs(5);
         while first.try_lock().is_ok() {
@@ -539,7 +542,7 @@ mod tests {
         }
         // The user moves on to a small picture: the place goes to the
         // processes behind.
-        l.request([Job { id: 9, path: small, format: Format::Png, want: fit }]);
+        l.request([Job { id: 9, page: 0, path: small, format: Format::Png, want: fit }]);
         assert_eq!(l.wait(Duration::from_secs(5)).map(|d| d.id), Some(9));
         while first.try_lock().is_err() {
             assert!(Instant::now() < until, "the window keeps its place");
@@ -555,7 +558,7 @@ mod tests {
         let l = Loader { shared: Arc::new(shared), rx: channel().1 };
         let sh = &l.shared;
         let start = || sh.q.lock().unwrap().next_still(&mut false);
-        let job = |id| Job { id, path: PathBuf::from("x.jxl"), format: Format::Jxl, want: Want::Fit(100, 100) };
+        let job = |id| Job { id, page: 0, path: PathBuf::from("x.jxl"), format: Format::Jxl, want: Want::Fit(100, 100) };
         l.request([job(0), job(1)]);
         let ((shown, _), (next, _)) = (start().unwrap(), start().unwrap());
         // The prefetch has read its header first: though the turn is free,
@@ -583,7 +586,7 @@ mod tests {
     fn animated_files_become_streams() {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/anim3.webp");
         let (l, _) = loader();
-        l.request([Job { id: 3, path: p, format: Format::Webp, want: Want::Fit(64, 64) }]);
+        l.request([Job { id: 3, page: 0, path: p, format: Format::Webp, want: Want::Fit(64, 64) }]);
         let d = l.wait(Duration::from_secs(10)).unwrap();
         let Output::Anim(s) = d.output else { panic!("expected an animation") };
         assert!(matches!(s.rx.recv_timeout(Duration::from_secs(5)), Ok(anim::Msg::Frame(_))));

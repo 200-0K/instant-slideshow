@@ -611,6 +611,7 @@ impl App {
         let Screen::Viewer(v) = &self.screen else { return };
         let mut s = v.session.clone();
         s.last_path = v.current().map(|id| v.src.coll.path(id));
+        s.last_page = v.slide().map_or(0, |s| s.page);
         s.set_recursive(on);
         self.replay(s);
     }
@@ -842,7 +843,7 @@ impl App {
             Screen::Viewer(v) => {
                 v.prepare(gfx);
                 let out = gfx.frame(|ui| v.ui(ui, &mut cmds, win));
-                picture = v.current().is_some_and(|id| v.shown_at.is_some() && v.has_picture(id));
+                picture = v.slide().is_some_and(|s| v.shown_at.is_some() && v.has_picture(s));
                 out
             }
             Screen::Picker => {
@@ -1011,6 +1012,7 @@ impl App {
             return;
         };
         let action = match key {
+            Key::Named(NamedKey::ArrowRight | NamedKey::ArrowLeft) if shift => Some(Action::File(*key == Key::Named(NamedKey::ArrowRight))),
             Key::Named(NamedKey::ArrowRight) => Some(Action::Next),
             Key::Named(NamedKey::ArrowLeft) => Some(Action::Prev),
             Key::Named(NamedKey::Space) if !repeat => Some(Action::TogglePause),

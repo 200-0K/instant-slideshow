@@ -29,6 +29,8 @@ pub enum Request {
     Copy {
         path: PathBuf,
         format: Format,
+        /// Which page of a document (from 0).
+        page: u32,
     },
     /// In the program the desktop opens such files with.
     Open(PathBuf),
@@ -126,7 +128,7 @@ fn handle(req: Request, clipboard: &mut Option<arboard::Clipboard>) -> Reply {
             Ok(()) => Reply::Restored { id, path },
             Err(error) => Reply::RestoreFailed { id, path, error },
         },
-        Request::Copy { path, format } => match copy(&path, format, clipboard) {
+        Request::Copy { path, format, page } => match copy(&path, format, page, clipboard) {
             Ok(what) => Reply::Info(what),
             Err(e) => Reply::Failed(format!("Copy failed: {e}")),
         },
@@ -561,7 +563,7 @@ pub(crate) fn restore(_: &Path) -> Result<(), RestoreError> {
 }
 
 /// Images go on the clipboard as pixels, at full size; videos as their path.
-fn copy(path: &Path, format: Format, clipboard: &mut Option<arboard::Clipboard>) -> Result<String, String> {
+fn copy(path: &Path, format: Format, page: u32, clipboard: &mut Option<arboard::Clipboard>) -> Result<String, String> {
     let cb = match clipboard {
         Some(c) => c,
         None => clipboard.insert(arboard::Clipboard::new().map_err(|e| e.to_string())?),
@@ -570,7 +572,7 @@ fn copy(path: &Path, format: Format, clipboard: &mut Option<arboard::Clipboard>)
         cb.set_text(path.to_string_lossy()).map_err(|e| e.to_string())?;
         return Ok("Copied the video's path".into());
     }
-    let s = still::decode(path, format, Some((16384, 16384))).map_err(|e| e.to_string())?;
+    let s = still::decode(path, format, page, Some((16384, 16384))).map_err(|e| e.to_string())?;
     let p = s.pixels;
     let rgba: Cow<[u8]> = match p.channels {
         4 => Cow::Owned(p.data),

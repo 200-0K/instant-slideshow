@@ -10,6 +10,20 @@ use crate::media::still::Pixels;
 use super::gfx::Gfx;
 use super::texture::{Graveyard, Texture};
 
+/// Something to show: a file, by its item number, and which of its pages
+/// (from 0).  Only documents have more than the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Slide {
+    pub id: u32,
+    pub page: u32,
+}
+
+impl From<u32> for Slide {
+    fn from(id: u32) -> Slide {
+        Slide { id, page: 0 }
+    }
+}
+
 /// Pixels on their way to the GPU.  Results can arrive before the window
 /// exists; they wait in memory until there is a GL context to upload to.
 pub enum Img {
@@ -59,7 +73,7 @@ pub struct Entry {
     used: u64,
 }
 
-/// All a cache knows of one file (see `Cache::take`): its picture, or what
+/// All a cache knows of one slide (see `Cache::take`): its picture, or what
 /// its decodes found instead.  It moves to another cache whole, with the
 /// list of decodes that came back: a slide that kept the list without what
 /// they found would wait for a picture never asked for again.
@@ -84,12 +98,13 @@ impl Known {
     }
 }
 
-/// Decoded stills by item id, least recently used dropped first.
+/// Decoded stills, least recently used dropped first.  Previews (`thumbs`)
+/// are by item id: files with pages have none.
 pub struct Cache {
-    map: HashMap<u32, Entry>,
+    map: HashMap<Slide, Entry>,
     pub thumbs: HashMap<u32, Img>,
     pub no_thumb: HashSet<u32>,
-    pub failed: HashMap<u32, String>,
+    pub failed: HashMap<Slide, String>,
     bytes: usize,
     budget: usize,
     tick: u64,
@@ -102,49 +117,49 @@ impl Cache {
         Cache { map: HashMap::new(), thumbs: HashMap::new(), no_thumb: HashSet::new(), failed: HashMap::new(), bytes: 0, budget, tick: 0 }
     }
 
-    /// Mark `id` as just used (shown), so it is evicted last.
-    pub fn touch(&mut self, id: u32) {
+    /// Mark `slide` as just used (shown), so it is evicted last.
+    pub fn touch(&mut self, slide: Slide) {
         self.tick += 1;
-        if let Some(e) = self.map.get_mut(&id) {
+        if let Some(e) = self.map.get_mut(&slide) {
             e.used = self.tick;
         }
     }
 
-    pub fn peek(&self, id: u32) -> Option<&Entry> {
-        self.map.get(&id)
+    pub fn peek(&self, slide: Slide) -> Option<&Entry> {
+        self.map.get(&slide)
     }
 
-    pub fn contains(&self, id: u32) -> bool {
-        self.map.contains_key(&id)
+    pub fn contains(&self, slide: Slide) -> bool {
+        self.map.contains_key(&slide)
     }
 
     /// Store a decoded still, then drop the least recently used entries
     /// (never those in `keep`) until the cache fits its budget again.
-    pub fn insert(&mut self, id: u32, img: Img, full_size: (u32, u32), keep: &[u32], g: &mut Graveyard) {
+    pub fn insert(&mut self, slide: Slide, img: Img, full_size: (u32, u32), keep: &[Slide], g: &mut Graveyard) {
         self.tick += 1;
         self.bytes += img.bytes();
-        if let Some(old) = self.map.insert(id, Entry { img, full_size, used: self.tick }) {
+        if let Some(old) = self.map.insert(slide, Entry { img, full_size, used: self.tick }) {
             self.bytes -= old.img.bytes();
             old.img.bury(g);
         }
-        if let Some(t) = self.thumbs.remove(&id) {
+        if let Some(t) = self.thumbs.remove(&slide.id) {
             t.bury(g);
         }
         while self.bytes > self.budget {
             let Some(victim) = self.map.iter().filter(|(k, _)| !keep.contains(k)).min_by_key(|(_, e)| e.used).map(|(&k, _)| k) else {
                 break;
             };
-            self.remove(victim, g);
+            self.drop_still(victim, g);
         }
     }
 
-    pub fn insert_thumb(&mut self, id: u32, img: Img, keep: &[u32], g: &mut Graveyard) {
-        if self.map.contains_key(&id) {
+    pub fn insert_thumb(&mut self, id: u32, img: Img, keep: &[Slide], g: &mut Graveyard) {
+        if self.map.contains_key(&id.into()) {
             img.bury(g);
             return;
         }
         if self.thumbs.len() >= MAX_THUMBS {
-            let stale: Vec<u32> = self.thumbs.keys().copied().filter(|k| !keep.contains(k)).collect();
+            let stale: Vec<u32> = self.thumbs.keys().copied().filter(|&k| !keep.contains(&k.into())).collect();
             for k in stale {
                 if let Some(t) = self.thumbs.remove(&k) {
                     t.bury(g);
@@ -154,19 +169,21 @@ impl Cache {
         self.thumbs.insert(id, img);
     }
 
-    /// Take out all that is known of `id`, to move it to another cache.
-    pub fn take(&mut self, id: u32) -> Known {
-        let still = self.map.remove(&id);
+    /// Take out all that is known of `slide`, to move it to another cache.
+    pub fn take(&mut self, slide: Slide) -> Known {
+        let id = slide.id;
+        let still = self.map.remove(&slide);
         if let Some(e) = &still {
             self.bytes -= e.img.bytes();
         }
-        Known { still, thumb: self.thumbs.remove(&id), no_thumb: self.no_thumb.remove(&id), failed: self.failed.remove(&id) }
+        Known { still, thumb: self.thumbs.remove(&id), no_thumb: self.no_thumb.remove(&id), failed: self.failed.remove(&slide) }
     }
 
-    /// Hold what `take` took out of another cache, as `id`.
-    pub fn put(&mut self, id: u32, k: Known, keep: &[u32], g: &mut Graveyard) {
+    /// Hold what `take` took out of another cache, as `slide`.
+    pub fn put(&mut self, slide: Slide, k: Known, keep: &[Slide], g: &mut Graveyard) {
+        let id = slide.id;
         if let Some(e) = k.still {
-            self.insert(id, e.img, e.full_size, keep, g);
+            self.insert(slide, e.img, e.full_size, keep, g);
         }
         if let Some(t) = k.thumb {
             self.insert_thumb(id, t, keep, g);
@@ -175,14 +192,22 @@ impl Cache {
             self.no_thumb.insert(id);
         }
         if let Some(e) = k.failed {
-            self.failed.insert(id, e);
+            self.failed.insert(slide, e);
         }
     }
 
-    pub fn remove(&mut self, id: u32, g: &mut Graveyard) {
-        if let Some(e) = self.map.remove(&id) {
+    fn drop_still(&mut self, slide: Slide, g: &mut Graveyard) {
+        if let Some(e) = self.map.remove(&slide) {
             self.bytes -= e.img.bytes();
             e.img.bury(g);
+        }
+    }
+
+    /// Forget a file that has left the slideshow.
+    pub fn remove(&mut self, id: u32, g: &mut Graveyard) {
+        let pages: Vec<Slide> = self.map.keys().copied().filter(|s| s.id == id).collect();
+        for slide in pages {
+            self.drop_still(slide, g);
         }
         if let Some(t) = self.thumbs.remove(&id) {
             t.bury(g);

@@ -102,8 +102,10 @@ The [full guide](docs/USAGE.md) has the rest, and there are a few
 ## Formats
 
 - **Photos:** JPEG, HEIC (iPhone), PNG, WebP, AVIF, JPEG XL, TIFF, BMP, SVG,
-  [some older ones](docs/USAGE.md#formats), and camera raw (through the preview in
+  [some rarer ones](docs/USAGE.md#formats), and camera raw (through the preview in
   the file)
+- **Artwork:** Photoshop (PSD, PSB), Illustrator, Krita, OpenRaster, OpenEXR
+- **Documents:** PDF, one page after another
 - **Animations:** GIF, WebP, APNG
 - **Videos:** MP4, MKV, WebM, MOV, AVI and more, through [mpv](https://mpv.io)
 

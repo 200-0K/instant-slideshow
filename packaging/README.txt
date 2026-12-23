@@ -17,6 +17,7 @@ UPDATES
 
 KEYS
   Right, Left     next and previous slide
+  Shift+Right     skip the rest of a PDF
   Space           pause, and play again
   [ and ]         shorter and longer slides
   1 2 3 0         only pictures, videos or animations; everything
