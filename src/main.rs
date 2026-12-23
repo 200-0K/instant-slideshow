@@ -80,9 +80,12 @@ fn main() {
 
 fn run(started: Instant) {
     let cli = Cli::try_parse().unwrap_or_else(|e| {
-        // Help, the version or a mistake.
+        // Help, the version or a mistake.  An update asks the new program
+        // for its version through a pipe (see `update`): no box then.
         let level = if e.use_stderr() { rfd::MessageLevel::Error } else { rfd::MessageLevel::Info };
-        message_box(level, &e.to_string());
+        if e.use_stderr() || !printed() {
+            message_box(level, &e.to_string());
+        }
         e.exit()
     });
     // Explorer's "Open with" on several files, or Enter on them, starts
@@ -191,6 +194,9 @@ fn run(started: Instant) {
     if let Some(e) = app.failure() {
         fatal(&format!("Instant Slideshow cannot start: {e}"));
     }
+    if let Err(e) = app.restart() {
+        fatal(&format!("The app was updated, but it cannot start again by itself ({e}). Please open it again."));
+    }
 }
 
 /// Whether the command line holds paths and nothing else, as Explorer's
@@ -229,6 +235,18 @@ fn message_box(level: rfd::MessageLevel, msg: &str) {
     if cfg!(windows) && !CONSOLE.load(Ordering::Relaxed) {
         rfd::MessageDialog::new().set_level(level).set_title("Instant Slideshow").set_description(msg).show();
     }
+}
+
+/// Whether what is printed goes anywhere: on Windows a program without a
+/// terminal has no output, unless whoever started it reads it.
+fn printed() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        !std::io::stdout().as_raw_handle().is_null()
+    }
+    #[cfg(not(windows))]
+    true
 }
 
 /// Windows looks for a DLL in the current folder too, after the system's:
@@ -323,12 +341,9 @@ fn end_on_signals(_: EventLoopProxy<app::UserEvent>) {}
 /// server.
 fn alloc_console() {
     #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        if std::io::stdout().as_raw_handle().is_null() {
-            // SAFETY: a plain call; the standard handles then lead to it.
-            let _ = unsafe { windows::Win32::System::Console::AllocConsole() };
-        }
+    if !printed() {
+        // SAFETY: a plain call; the standard handles then lead to it.
+        let _ = unsafe { windows::Win32::System::Console::AllocConsole() };
     }
 }
 

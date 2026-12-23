@@ -8,6 +8,7 @@ decoding and the settings store.
 src/
   main.rs            command line, log, errors; starts the window or server
   store.rs           settings + recent sessions (state.json), locked edits
+  update.rs          the newest release, and putting it in the program's place
   collection/        what a slideshow contains, in its order
     mod.rs           Collection: item arena, orders, filter, rank/select
     index.rs         OrderedIndex: blocked ordered list that grows in place
@@ -33,6 +34,7 @@ src/
     video.rs         a video slide: mpv renders into our texture
     chrome.rs        drawing: the slide, fading controls, seek bar, scrubber
     picker.rs        the start screen
+    updates.rs       updates as the start screen shows them
     place.rs         where the window opens; its place, saved
     source.rs        opening a folder, list or file as a session
     handoff.rs       Windows: one window for Explorer's several launches
@@ -227,6 +229,26 @@ load and play on Windows before a user tries. At start, `main` takes the
 current folder out of the DLL search (`SetDllDirectoryW("")`, which keeps
 PATH): "Open with" makes it the folder of the picture opened, where a
 planted `mpv-2.dll` would otherwise load with the user's rights.
+
+**Updates move files and overwrite none.** While the start screen is up, and
+at most once a day (`state.json` has the time and the answer), a thread asks
+GitHub's API for the newest release; a release whose package for this system
+is not there yet does not count. HTTPS is rustls, checked against the
+system's certificates, and the request holds nothing but the program's name.
+On Update, `update::install` makes a work folder next to the program, which
+shows that the folder can be written to and is on the same disk. Into it go
+the package, checked by the size and SHA-256 in GitHub's answer, and its
+files, by plain names only; then the new program is run with `--version`, so
+one that this system cannot run never takes the old one's place. Then files
+are renamed: the old ones into the work folder, the new ones into their
+places, the program last. Windows lets a program that runs and a DLL in use
+be renamed, but not deleted or overwritten. If a rename fails, those before
+it are undone. The texts (`README.txt`, the licences) are replaced only in a
+folder whose `README.txt` is the program's own: someone who keeps the exe
+among other files has theirs left alone. With the state saved and the window
+gone, `main` starts the new program (on Unix by `exec`). The next start
+removes the work folder once the old program has ended. One that holds the
+only copy of something, as nothing marks it as done, stays.
 
 "Open with" on several selected files, and Enter on them, start the
 program once for each file, all within a moment. A launch given paths and
@@ -482,6 +504,11 @@ common change has one place to start:
   letter case on Windows (`app/mod.rs`), the hand-over's message, its
   paths made absolute (`app/handoff.rs`), and why libmpv did not load
   (`media/mpv.rs`);
+- an update from a server of the test's own, in the place of a program that
+  runs (`tests/update.rs`): downloads that are damaged, cut short or not the
+  version they should be changing nothing, and cancelling; a swap that fails
+  put back, work folders removed or kept (`update.rs`), and what the start
+  screen says, which moves nothing on it (`app/updates.rs`, `app/picker.rs`);
 - where the window opens (`app/place.rs`) and which character a key
   stands for in shortcuts;
 - restoring from a trash on another filesystem or mount, with the file's

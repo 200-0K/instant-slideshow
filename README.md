@@ -36,6 +36,7 @@ about as fast as last weekend's photos.
 - Filters to only photos, only videos or only animations
 - Plays on [your phone](#on-your-phone) over Wi-Fi
 - Works as a [digital photo frame](docs/USAGE.md#as-a-digital-photo-frame)
+- Tells you when there is a new version, and installs it when you click Update
 - Needs no installer or account, and uploads nothing
 
 <p align="center">
@@ -56,6 +57,12 @@ Get the file for your system from the
 > The app isn't code-signed, so Windows may say **"Windows protected your PC"**.
 > Click **More info**, then **Run anyway**. If Smart App Control is on, Windows
 > may block it without offering that button.
+
+After that the app keeps itself current. Once a day it asks GitHub for the number
+of the newest version, and if there is one it shows an **Update** button on the
+start screen. Nothing installs without your click, and you can
+[turn the check off](docs/USAGE.md#updating). (Version 2.0.0 can't do this yet, so
+get the next one by hand.)
 
 On Linux, videos need libmpv: `apt install libmpv2` on Debian and Ubuntu
 (`libmpv1` on Ubuntu 22.04), `dnf install mpv-libs` on Fedora, `pacman -S mpv` on

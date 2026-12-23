@@ -91,9 +91,25 @@ executable.
 
 ## Publishing a release
 
-Push a tag such as `v2.0.0`. Once the tests pass, both packages, and the source
+Push a tag such as `v2.1.0`. Once the tests pass, both packages, and the source
 of the zip's libmpv (`libmpv-source.tar`), are attached to a GitHub release,
 which starts without notes: add them on its page.
+
+The app in people's hands updates itself from that release (`src/update.rs`), so:
+
+- The tag must be `v` and three numbers, and `Cargo.toml` must have the same
+  version: an update that says another version than its release is refused.
+- The packages must keep their names, the one folder in them, and the program's name
+  in it. `README.txt` must go on beginning with `INSTANT SLIDESHOW`, which is how an
+  update knows the app's own folder.
+- `instant-slideshow --version` must print the version last and exit without a
+  window.
+- A release that is a draft or marked as a pre-release is offered to nobody, and
+  neither is one whose package is still being built.
+
+To take a bad release back, delete it or mark it as a pre-release: the app then
+offers the one before it to those who are on an older one. Whoever has it already
+needs a release with a higher number.
 
 ## Third-party notices
 

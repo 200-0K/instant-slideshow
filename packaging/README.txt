@@ -11,6 +11,10 @@ START
 
   Then drop a folder on the window.
 
+UPDATES
+  When a new version is out, the start screen shows an Update button. To turn
+  the daily check off, use the menu at its top right.
+
 KEYS
   Right, Left     next and previous slide
   Space           pause, and play again

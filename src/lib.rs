@@ -5,3 +5,4 @@ pub mod collection;
 pub mod media;
 pub mod serve;
 pub mod store;
+pub mod update;
