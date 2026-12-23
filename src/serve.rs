@@ -42,6 +42,7 @@ use crate::app::ops;
 use crate::collection::{Collection, Sort};
 use crate::media::anim;
 use crate::media::format::Format;
+use crate::media::pdf;
 use crate::media::still::{self, Go};
 use crate::media::turn::BigTurn;
 use crate::store::{self, Session, Settings, SourceKind, Store};
@@ -269,6 +270,11 @@ impl Args {
     /// The slide position `i`.
     fn index(&self) -> Result<usize, ApiError> {
         self.number("i").and_then(|i| usize::try_from(i).ok()).ok_or_else(|| api(400, "missing or invalid \"i\""))
+    }
+
+    /// The page of a document (from 0).
+    fn page(&self) -> u32 {
+        self.number("page").and_then(|p| u32::try_from(p).ok()).unwrap_or(0)
     }
 
     /// A file of one playlist build, as `item` names it: the build `g`
@@ -814,7 +820,12 @@ fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // stays on that file rather than its position.
     let anchor = if args.0.contains_key("i") { on_screen(&s, args)? } else { s.clone() };
     look_for_returns(shared, &s, &settings)?;
-    let (total, index, version) = with_playlist(shared, &s, &settings, Refresh::Open, |p| Ok((p.total(), p.resume(&anchor), p.version())))?;
+    let (total, index, version, page) = with_playlist(shared, &s, &settings, Refresh::Open, |p| {
+        let i = p.resume(&anchor);
+        // Its page is of the file saved, not of one in its place.
+        let same = anchor.last_path.as_ref().is_some_and(|want| p.coll.at_rank(i, p.mask).is_some_and(p.is(want)));
+        Ok((p.total(), i, p.version(), if same { anchor.last_page } else { 0 }))
+    })?;
     Ok(json_reply(
         200,
         &json!({
@@ -825,6 +836,7 @@ fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
             "seed": s.seed,
             "total": total,
             "index": index,
+            "page": page,
             "version": version,
             "duration": s.duration,
             "meta": s.summary(),
@@ -833,9 +845,10 @@ fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
 }
 
 /// The slide a page has on screen, as session `s` resumed there: its
-/// position `i`, and its file `at`, which a delete elsewhere does not move.
+/// position `i`, its file `at`, which a delete elsewhere does not move, and
+/// the `page` of it.
 fn on_screen(s: &Session, args: &Args) -> Result<Session, ApiError> {
-    Ok(Session { last_path: args.str("at").map(PathBuf::from), last_index: Some(args.index()?), ..s.clone() })
+    Ok(Session { last_path: args.str("at").map(PathBuf::from), last_index: Some(args.index()?), last_page: args.page(), ..s.clone() })
 }
 
 fn item(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
@@ -861,6 +874,11 @@ fn item(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
         let _ = with_playlist(shared, &s, &settings, Refresh::No, |p| Ok(p.holds.insert(sl.id, ms)));
         ms
     });
+    // What keeps a document from opening is told in place of its picture.
+    let pages = match sl.format {
+        Format::Pdf => std::panic::catch_unwind(|| pdf::pages(&sl.path)).ok().and_then(Result::ok).unwrap_or(1),
+        _ => 1,
+    };
     Ok(json_reply(
         200,
         &json!({
@@ -869,6 +887,7 @@ fn item(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
             "path": sl.path.to_string_lossy(),
             "exists": exists,
             "hold_ms": hold,
+            "pages": pages,
             "kind": if sl.format.is_video() { "video" } else { "image" },
             // Where `media` finds its picture or video.
             "g": format!("{:x}", sl.generation),
@@ -900,7 +919,8 @@ fn native_type(path: &Path, format: Format) -> Option<&'static str> {
     })
 }
 
-/// A slide's picture or video, by build and file id (see `Playlist::file`).
+/// A slide's picture or video, by build and file id (see `Playlist::file`),
+/// and page.
 fn media(shared: &Shared, req: &Request, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
     let (generation, id) = args.file()?;
@@ -915,7 +935,9 @@ fn media(shared: &Shared, req: &Request, args: &Args) -> Result<Reply, ApiError>
     let meta = file.metadata().map_err(|e| api(500, e.to_string()))?;
     let len = meta.len();
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-    let etag = format!("\"{mtime:x}-{len:x}\"");
+    let page = args.page();
+    // Each page of a document is a picture of its own.
+    let etag = if page == 0 { format!("\"{mtime:x}-{len:x}\"") } else { format!("\"{mtime:x}-{len:x}-{page:x}\"") };
     // No max-age: the file may be edited on the PC under the same name, so
     // the browser revalidates (cheaply, with the ETag) every time.
     let cache = [
@@ -930,7 +952,7 @@ fn media(shared: &Shared, req: &Request, args: &Args) -> Result<Reply, ApiError>
         Some(ctype) => ranged(req, file, len, ctype)?,
         None => {
             let client = (req.remote_addr().map(|a| a.ip()), args.number("p"));
-            match converted(&path, format, &etag, client, request_header(req, "Range").is_some()) {
+            match converted(&path, format, page, &etag, client, request_header(req, "Range").is_some()) {
                 Some(Ok((body, ctype))) => {
                     let len = body.len() as u64;
                     ranged(req, Cursor::new(body), len, ctype)?
@@ -995,11 +1017,11 @@ const KEPT_BYTES: usize = 64 << 20;
 /// cannot share: they get it from here rather than decoding it again.
 static KEPT_CONVERSIONS: Mutex<VecDeque<(PathBuf, String, Converted)>> = Mutex::new(VecDeque::new());
 
-/// The picture of `path` as it is now (`etag`), converted (see `convert`)
+/// Page `page` of `path` as it is now (`etag`), converted (see `convert`)
 /// or kept from a recent conversion; `None` when its page moved on first.
 /// A failure kept answers only a page asking why it failed (`probe`): one
 /// asked for again is tried again, as it may have failed in passing.
-fn converted(path: &Path, format: Format, etag: &str, client: Client, probe: bool) -> Option<Converted> {
+fn converted(path: &Path, format: Format, page: u32, etag: &str, client: Client, probe: bool) -> Option<Converted> {
     let find = |failures: bool| {
         let kept = lock(&KEPT_CONVERSIONS);
         kept.iter().rev().find(|(p, e, c)| p == path && e == etag && (failures || c.is_ok())).map(|(_, _, c)| c.clone())
@@ -1013,7 +1035,7 @@ fn converted(path: &Path, format: Format, etag: &str, client: Client, probe: boo
     if let Some(c) = find(probe) {
         return Some(c);
     }
-    let c = match convert(path, format, client) {
+    let c = match convert(path, format, page, client) {
         Ok(Some((body, ctype))) => Ok((Arc::from(body), ctype)),
         // Its page moved on.
         Ok(None) => return None,
@@ -1061,7 +1083,7 @@ impl Drop for Converting {
 /// Decode a picture browsers cannot show and encode it as JPEG (or PNG when
 /// it has transparency).  `None` when it was too big to convert beside
 /// another and, before its turn came, `client` moved on (see `big_turn`).
-fn convert(path: &Path, format: Format, client: Client) -> Result<Option<(Vec<u8>, &'static str)>, String> {
+fn convert(path: &Path, format: Format, page: u32, client: Client) -> Result<Option<(Vec<u8>, &'static str)>, String> {
     let mut slot = Some(Turn::take());
     // A decode too big to run beside another waits for its turn without a
     // slot, so smaller pictures convert meanwhile, and then decodes in one.
@@ -1077,7 +1099,7 @@ fn convert(path: &Path, format: Format, client: Client) -> Result<Option<(Vec<u8
         Go::Now(Some(turn))
     };
     // A decoder bug must cost one picture, as in the window.
-    let decoded = std::panic::catch_unwind(AssertUnwindSafe(|| still::decode_when(path, format, Some(CONVERT_BOUND), go)))
+    let decoded = std::panic::catch_unwind(AssertUnwindSafe(|| still::decode_when(path, format, page, Some(CONVERT_BOUND), go)))
         .map_err(|_| "the decoder crashed on this file".to_owned())?
         .map_err(|e| e.0)?;
     let Some(still) = decoded else { return Ok(None) };
@@ -1351,12 +1373,14 @@ fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     // Nothing left to save a place in; the version tells the page.
     let Some(path) = path else { return Ok(json_reply(200, &json!({ "ok": false, "index": 0, "total": 0, "version": version }))) };
     let duration = args.0.get("duration").and_then(Value::as_f64).map(store::clamp_duration);
+    // Of the file that was on screen, not of the one that took its place.
+    let page = if anchor.last_path.as_ref() == Some(&path) { anchor.last_page } else { 0 };
     let mut found = false;
     shared.store.edit(|st| {
         let same = |x: &Session| {
             x.same_as(&s.source, s.sort)
                 && x.last_path.as_ref() == Some(&path)
-                && (x.last_index, x.total) == (Some(i), Some(total))
+                && (x.last_index, x.last_page, x.total) == (Some(i), page, Some(total))
                 && duration.is_none_or(|d| d == x.duration)
         };
         // A page in a short loop sends the same save every few seconds, for
@@ -1370,6 +1394,7 @@ fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
         if let Some(x) = st.touch(&s.source, s.sort) {
             x.last_path = Some(path);
             x.last_index = Some(i);
+            x.last_page = page;
             x.total = Some(total);
             if let Some(d) = duration {
                 x.duration = d;
@@ -1528,7 +1553,7 @@ mod tests {
         let big: Vec<_> = (0..CONVERSIONS)
             .map(|i| {
                 let path = crate::media::still::tests::big_header(dir.path(), &format!("{i}.jxl"));
-                std::thread::spawn(move || convert(&path, Format::Jxl, (None, None)).is_err())
+                std::thread::spawn(move || convert(&path, Format::Jxl, 0, (None, None)).is_err())
             })
             .collect();
         std::thread::sleep(Duration::from_millis(300));
@@ -1536,7 +1561,7 @@ mod tests {
         let small = dir.path().join("small.tiff");
         image::RgbImage::new(8, 8).save(&small).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(convert(&small, Format::Tiff, (None, None)).map(|c| c.map(|(_, ctype)| ctype))));
+        std::thread::spawn(move || tx.send(convert(&small, Format::Tiff, 0, (None, None)).map(|c| c.map(|(_, ctype)| ctype))));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok(Some("image/jpeg"))));
         drop(held);
         for b in big {
@@ -1607,18 +1632,18 @@ mod tests {
         let page = (Some(IpAddr::from([192, 168, 1, 42])), Some(1));
         let kind = |c: Option<Converted>| c.map(|c| c.map(|(_, ctype)| ctype));
         picture();
-        assert_eq!(kind(converted(&path, Format::Tiff, "\"1\"", page, false)), Some(Ok("image/jpeg")));
+        assert_eq!(kind(converted(&path, Format::Tiff, 0, "\"1\"", page, false)), Some(Ok("image/jpeg")));
         // Damaged since, under the same ETag: asked again, or asked why it
         // did not load, it is not decoded again.
         std::fs::write(&path, b"not a picture").unwrap();
-        assert_eq!(kind(converted(&path, Format::Tiff, "\"1\"", page, true)), Some(Ok("image/jpeg")));
-        assert_eq!(kind(converted(&path, Format::Tiff, "\"1\"", (None, None), false)), Some(Ok("image/jpeg")), "another page");
+        assert_eq!(kind(converted(&path, Format::Tiff, 0, "\"1\"", page, true)), Some(Ok("image/jpeg")));
+        assert_eq!(kind(converted(&path, Format::Tiff, 0, "\"1\"", (None, None), false)), Some(Ok("image/jpeg")), "another page");
         // A failure answers only the page asking why: asked for again, the
         // picture is tried again.
-        assert!(matches!(converted(&path, Format::Tiff, "\"2\"", page, false), Some(Err(_))));
+        assert!(matches!(converted(&path, Format::Tiff, 0, "\"2\"", page, false), Some(Err(_))));
         picture();
-        assert!(matches!(converted(&path, Format::Tiff, "\"2\"", page, true), Some(Err(_))));
-        assert_eq!(kind(converted(&path, Format::Tiff, "\"2\"", page, false)), Some(Ok("image/jpeg")));
+        assert!(matches!(converted(&path, Format::Tiff, 0, "\"2\"", page, true), Some(Err(_))));
+        assert_eq!(kind(converted(&path, Format::Tiff, 0, "\"2\"", page, false)), Some(Ok("image/jpeg")));
     }
 
     #[test]
@@ -1648,7 +1673,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let asked = path.clone();
         let page = (Some(IpAddr::from([192, 168, 1, 43])), Some(2));
-        std::thread::spawn(move || tx.send(converted(&asked, Format::Tiff, "\"1\"", page, false).map(|c| c.map(|(_, ctype)| ctype))));
+        std::thread::spawn(move || tx.send(converted(&asked, Format::Tiff, 0, "\"1\"", page, false).map(|c| c.map(|(_, ctype)| ctype))));
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "it waits for that conversion");
         // That one is kept as it ends: this page gets it, without a decode,
         // which would fail.
@@ -1660,8 +1685,8 @@ mod tests {
         let _other = Converting::start(&path, "\"1\"");
         let elsewhere = dir.path().join("other.tiff");
         image::RgbImage::new(8, 8).save(&elsewhere).unwrap();
-        assert_eq!(converted(&elsewhere, Format::Tiff, "\"1\"", page, false).map(|c| c.map(|(_, ctype)| ctype)), Some(Ok("image/jpeg")));
-        assert!(matches!(converted(&path, Format::Tiff, "\"2\"", page, false), Some(Err(_))));
+        assert_eq!(converted(&elsewhere, Format::Tiff, 0, "\"1\"", page, false).map(|c| c.map(|(_, ctype)| ctype)), Some(Ok("image/jpeg")));
+        assert!(matches!(converted(&path, Format::Tiff, 0, "\"2\"", page, false), Some(Err(_))));
     }
 
     #[test]
@@ -1676,7 +1701,7 @@ mod tests {
         for k in 0..4 {
             let path = crate::media::still::tests::big_header(dir.path(), &format!("{k}.jxl"));
             let tx = tx.clone();
-            std::thread::spawn(move || tx.send((k, convert(&path, Format::Jxl, phone).map(|c| c.is_some()))));
+            std::thread::spawn(move || tx.send((k, convert(&path, Format::Jxl, 0, phone).map(|c| c.is_some()))));
             std::thread::sleep(Duration::from_millis(100));
         }
         let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();

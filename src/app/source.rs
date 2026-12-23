@@ -246,6 +246,9 @@ pub fn session_for(target: &Target, state: &State, sort: Sort) -> Session {
     let st = &state.settings;
     let mut s = found.cloned().unwrap_or_else(|| Session::new(target.source.clone(), target.kind, sort, st.duration, st.recursive));
     if let Some(file) = &target.start_file {
+        if s.last_path.as_ref() != Some(file) {
+            s.last_page = 0;
+        }
         s.last_path = Some(file.clone());
         s.last_index = None;
     }

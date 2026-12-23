@@ -77,11 +77,18 @@ pub struct Session {
     /// fallback position if that file is gone).
     #[serde(default)]
     pub last_index: Option<usize>,
+    /// The page of `last_path` it was at (from 0), if that has pages.
+    #[serde(default, skip_serializing_if = "is_first")]
+    pub last_page: u32,
     #[serde(default)]
     pub total: Option<usize>,
     /// Unix seconds.
     #[serde(default)]
     pub last_used: i64,
+}
+
+fn is_first(page: &u32) -> bool {
+    *page == 0
 }
 
 fn yes() -> bool {
@@ -104,6 +111,7 @@ impl Session {
             filter: ALL_CATEGORIES,
             last_path: None,
             last_index: None,
+            last_page: 0,
             total: None,
             last_used: now(),
         }
@@ -126,6 +134,7 @@ impl Session {
         self.seed = fresh_seed();
         self.last_path = None;
         self.last_index = None;
+        self.last_page = 0;
     }
 
     /// Play a folder with or without its subfolders.  The position stays
@@ -363,9 +372,9 @@ impl State {
     pub fn merge(&mut self, base: &Session, s: Session) {
         let Some(at) = self.recents.iter().position(|x| x.same_as(&s.source, s.sort)) else { return };
         let mut x = self.recents.remove(at);
-        if x.seed == s.seed && (s.last_path != base.last_path || s.last_index != base.last_index) {
-            x.last_path = s.last_path;
-            x.last_index = s.last_index;
+        let place = |s: &Session| (s.last_path.clone(), s.last_index, s.last_page);
+        if x.seed == s.seed && place(&s) != place(base) {
+            (x.last_path, x.last_index, x.last_page) = place(&s);
         }
         if s.total != base.total {
             x.total = s.total;

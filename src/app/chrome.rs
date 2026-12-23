@@ -14,7 +14,7 @@ use crate::media::format::{Category, filter_label};
 use crate::store::{self, SourceKind};
 
 use super::Cmd;
-use super::slides::Img;
+use super::slides::{Img, Slide};
 use super::texture::Texture;
 use super::viewer::{Action, Viewer};
 
@@ -89,8 +89,9 @@ impl Viewer {
         });
     }
 
-    /// The texture to show for `id` and the size to lay it out at.
-    fn visual(&self, id: u32) -> Option<(egui::TextureId, (u32, u32))> {
+    /// The texture to show for `slide` and the size to lay it out at.
+    fn visual(&self, slide: Slide) -> Option<(egui::TextureId, (u32, u32))> {
+        let id = slide.id;
         if let Some(Ok(v)) = &self.video
             && let Some(t) = v.picture(id)
         {
@@ -101,7 +102,7 @@ impl Viewer {
         {
             return Some((t.id, t.size));
         }
-        if let Some(e) = self.cache.peek(id)
+        if let Some(e) = self.cache.peek(slide)
             && let Some(t) = e.img.texture()
         {
             return Some((t.id, e.full_size));
@@ -109,21 +110,21 @@ impl Viewer {
         self.cache.thumbs.get(&id).and_then(Img::texture).map(|t: &Texture| (t.id, t.size))
     }
 
-    /// What stays on screen of slide `id` while the next one opens: its
+    /// What stays on screen of `slide` while the next one opens: its
     /// picture or, for a video, its last frame.
-    fn held(&self, id: u32) -> Option<(egui::TextureId, (u32, u32))> {
+    fn held(&self, slide: Slide) -> Option<(egui::TextureId, (u32, u32))> {
         if let Some(Ok(v)) = &self.video
-            && let Some(t) = v.held(id)
+            && let Some(t) = v.held(slide.id)
         {
             return Some(t);
         }
-        self.visual(id)
+        self.visual(slide)
     }
 
     /// Draw the current slide (or, briefly, the previous one).  Returns
     /// false when there is nothing to draw.
     fn draw_media(&mut self, ui: &mut egui::Ui, rect: Rect, now: Instant) -> bool {
-        let Some(cur) = self.nav.current else { return false };
+        let Some(cur) = self.slide() else { return false };
         let (is_cur, (tex_id, size), view) = if let Some(v) = self.visual(cur) {
             (true, v, self.view)
         } else if !self.has_picture(cur)
@@ -173,10 +174,11 @@ impl Viewer {
     fn draw_message(&self, ui: &egui::Ui, rect: Rect, now: Instant) -> bool {
         let coll = &self.src.coll;
         let mut loading = false;
-        let (title, detail) = match self.nav.current {
-            Some(id) => {
+        let (title, detail) = match self.slide() {
+            Some(slide) => {
+                let id = slide.id;
                 let name = coll.name(id).to_owned();
-                if let Some(e) = self.cache.failed.get(&id).or_else(|| self.players.get(&id).and_then(|p| p.error.as_ref())) {
+                if let Some(e) = self.cache.failed.get(&slide).or_else(|| self.players.get(&id).and_then(|p| p.error.as_ref())) {
                     (format!("Cannot show {name}"), e.clone())
                 } else if let Some(e) = coll.format(id).is_video().then(|| self.video_error()).flatten() {
                     (format!("Cannot play {name}"), e.to_owned())
@@ -390,6 +392,10 @@ impl Viewer {
     fn menu_items(&self, ui: &mut egui::Ui, out: &mut Vec<Cmd>, compact: bool) {
         menu_item(ui, out, "Start screen", "Esc", Cmd::Picker);
         menu_item(ui, out, "Jump to…", "G", Cmd::View(Action::ToggleScrubber));
+        if self.page().is_some() {
+            menu_item(ui, out, "Next file", "Shift+Right", Cmd::View(Action::File(true)));
+            menu_item(ui, out, "Previous file", "Shift+Left", Cmd::View(Action::File(false)));
+        }
         ui.separator();
         if compact {
             ui.menu_button("Order", |ui| self.order_choices(ui, out));
@@ -435,6 +441,9 @@ impl Viewer {
             Some(p) => format!("{} / {}", store::group(p + 1), store::group(n)),
             None => store::group(n),
         };
+        if let Some((page, pages)) = self.page() {
+            s.push_str(&format!("   page {} of {}", store::group(page as usize), store::group(pages as usize)));
+        }
         if !coll.done {
             s.push_str(" …");
         }

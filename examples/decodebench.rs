@@ -14,7 +14,7 @@ fn main() {
         let mut info = String::new();
         for _ in 0..3 {
             let t = Instant::now();
-            match still::decode(path, fmt, Some((1536, 864))) {
+            match still::decode(path, fmt, 0, Some((1536, 864))) {
                 Ok(s) => {
                     info =
                         format!("{}x{}x{} (full {}x{})", s.pixels.width, s.pixels.height, s.pixels.channels, s.full_size.0, s.full_size.1)

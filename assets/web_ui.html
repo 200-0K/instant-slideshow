@@ -691,13 +691,14 @@
 
   const state = {
     id: null, sort: null, total: 0, index: 0, version: '',
+    page: 0,            // of the slide at index, when that is a document
     durationMs: 30000, paused: false, elapsed: 0, lastTick: 0,
     ready: false,       // the slide at index is on screen (or known to be broken)
     played: false,      // its video has played through once (pictures: at once)
     blocked: false,     // the browser refused to start its video: a tap starts it
     pressing: false,    // a header button is held: freeze, like the desktop
     durationDirty: false,   // changed here, so saves carry it (see flushSession)
-    items: new Map(),   // index -> {name, path, hold_ms, kind, g, f}
+    items: new Map(),   // index -> {name, path, hold_ms, pages, kind, g, f}
     shownAt: 0,         // when the slide at index appeared
   };
   const preloaded = new Set();
@@ -705,6 +706,20 @@
   let raf = null;
 
   const wrap = (i) => ((i % state.total) + state.total) % state.total;
+
+  // A slide is [index, page]: the pages of a document turn like slides.  A
+  // page past its last one stands for the last: how many there are is known
+  // once the details of the slide are.
+  const pagesAt = (i) => (state.items.get(i) || {}).pages || 1;
+  const lastOr = ([i, page]) => (state.items.has(i) ? Math.min(page, pagesAt(i) - 1) : page);
+  const slideKey = (slide) => slide[0] + ':' + lastOr(slide);
+
+  // The slide after (1) or before (-1) the one on screen.
+  function beside(dir) {
+    const page = state.page + dir;
+    if (page >= 0 && page < pagesAt(state.index)) return [state.index, page];
+    return [wrap(state.index + dir), dir < 0 ? Infinity : 0];
+  }
 
   // This page's own id, which the PC tells it apart by from other tabs and
   // devices on the same address: the pictures a page has moved on from are
@@ -718,41 +733,44 @@
   // positions, and a video playing here must keep its address for the byte
   // ranges still to come.  The address is unique per file and build, so the
   // browser cache never serves another file under it.
-  function mediaPath(item) {
+  function mediaPath(item, page) {
     return '/api/image?id=' + encodeURIComponent(state.id) +
            '&sort=' + encodeURIComponent(state.sort) +
            '&g=' + encodeURIComponent(item.g) + '&f=' + item.f +
+           (page ? '&page=' + page : '') +
            (item.converted ? '&p=' + pageId : '');
   }
-  const imageUrl = (item) => withK(mediaPath(item));
+  const imageUrl = (item, page) => withK(mediaPath(item, page));
 
   function playlistUrl(id, sort) {
     return '/api/playlist?id=' + encodeURIComponent(id) + '&sort=' + encodeURIComponent(sort);
   }
 
-  // Pictures being downloaded, by index.  Moving on cancels those no longer
+  // Pictures being downloaded, by slideKey.  Moving on cancels those no longer
   // next to the slide on screen, so a slow link carries only what will be
   // seen.
   const loading = new Map();
 
-  // Slide i's picture, downloading (or already downloaded: the browser
+  // A slide's picture, downloading (or already downloaded: the browser
   // keeps it).  A preload still under way is shared.
-  function loadImage(i, item) {
-    let im = loading.get(i);
+  function loadImage(slide, item) {
+    const key = slideKey(slide);
+    let im = loading.get(key);
     if (!im) {
       const fresh = im = new Image();
-      const done = () => { if (loading.get(i) === fresh) loading.delete(i); };
+      const done = () => { if (loading.get(key) === fresh) loading.delete(key); };
       im.addEventListener('load', done);
       im.addEventListener('error', done);
-      loading.set(i, im);
-      im.src = imageUrl(item);
+      loading.set(key, im);
+      im.src = imageUrl(item, lastOr(slide));
     }
     return im;
   }
 
   // Stop the downloads of slides not in `keep`, and forget that they were
   // preloaded, so each is preloaded again once it is a neighbour.
-  function cancelLoads(keep) {
+  function cancelLoads(slides) {
+    const keep = slides.map(slideKey);
     for (const [n, im] of loading) {
       if (keep.includes(n)) continue;
       loading.delete(n);
@@ -765,23 +783,18 @@
   // Neighbours' details, and their pictures (videos stream when shown).
   // Settles once the picture has loaded or failed, or at once when there is
   // none to load; never if the download is cancelled.
-  function preload(i) {
-    const n = wrap(i);
-    if (preloaded.has(n)) return Promise.resolve();
-    preloaded.add(n);
+  function preload(slide) {
     const version = state.version;
-    return fetchItem(n).then((item) => {
-      if (item.kind === 'video' || !preloaded.has(n) || state.version !== version) return;
+    return fetchItem(slide[0]).then((item) => {
+      const key = slideKey(slide);
+      if (item.kind === 'video' || preloaded.has(key) || state.version !== version) return;
       // Taps may have moved on while the details were on their way: a
       // slide no longer next to the one on screen would share the link
       // with it, and so would any while it is still loading.  The slide on
       // screen preloads its neighbours again once it is up.
-      const near = n === wrap(state.index + 1) || n === wrap(state.index - 1);
-      if (!near || !state.ready) {
-        preloaded.delete(n);
-        return;
-      }
-      const im = loadImage(n, item);
+      if (!state.ready || (key !== slideKey(beside(1)) && key !== slideKey(beside(-1)))) return;
+      preloaded.add(key);
+      const im = loadImage(slide, item);
       if (im.complete) return;
       return new Promise((done) => {
         im.addEventListener('load', done, { once: true });
@@ -790,16 +803,16 @@
     }, () => {});
   }
 
-  // Adopt a playlist mapping and show slide i of it.  Everything cached per
+  // Adopt a playlist mapping and show a slide of it.  Everything cached per
   // index described the old mapping, so it goes.  False if the list is empty.
-  function applyPlaylist(total, version, i, save) {
+  function applyPlaylist({ total, version, index, page }, save) {
     state.items.clear();
     cancelLoads([]);
     preloaded.clear();
     if (!total) return false;
     state.total = total;
     state.version = version || '';
-    show(i, save);
+    show([index, page || 0], save);
     return true;
   }
 
@@ -825,10 +838,10 @@
       const shown = state.items.get(state.index);
       if (state.ready) keepVideoPlace(shown);
       reloading = getJSON(playlistUrl(id, state.sort) + '&i=' + state.index +
-                          (shown ? '&at=' + encodeURIComponent(shown.path) : ''), { timeout: 0 })
+                          (shown ? '&at=' + encodeURIComponent(shown.path) + '&page=' + state.page : ''), { timeout: 0 })
         .then((data) => {
           if (!viewerOpen || state.id !== id) return;
-          if (applyPlaylist(data.total, data.version, data.index, false)) return;
+          if (applyPlaylist(data, false)) return;
           closeViewer();
           showBanner('This slideshow is empty now: its files were deleted or moved, or its list changed.', { info: true });
         })
@@ -886,7 +899,7 @@
       els.viewer.hidden = false;
       history.pushState({ viewer: true }, '');
       renderDuration();
-      applyPlaylist(data.total, data.version, data.index, false);
+      applyPlaylist(data, false);
       state.lastTick = performance.now();
       raf = requestAnimationFrame(tick);
     } catch (e) {
@@ -925,22 +938,25 @@
   // the phone's back gesture and the home button do the same thing.
   window.addEventListener('popstate', () => { if (viewerOpen) closeViewer(); });
 
-  function show(i, save = true) {
-    state.index = wrap(i);
+  function show(slide, save = true) {
+    state.index = wrap(slide[0]);
+    state.page = lastOr(slide);
     state.elapsed = 0;
-    cancelLoads([state.index, wrap(state.index + 1), wrap(state.index - 1)]);
+    cancelLoads([[state.index, state.page], beside(1), beside(-1)]);
     renderCaption();
-    loadMedia(state.index);
+    loadMedia();
     if (save) scheduleSessionSave();
   }
+  const step = (dir) => show(beside(dir));
 
   // The desktop keeps the previous slide on screen until the next one has
   // decoded, dimming it behind "Loading..." only if that takes a while.
   let loadSeq = 0;
   let loaderTimer = 0;
   let retryTimer = 0;
-  function loadMedia(i, again = false) {
+  function loadMedia(again = false) {
     const seq = ++loadSeq;
+    const i = state.index;
     state.ready = false;
     setBlocked(false);
     clearTimeout(loaderTimer);
@@ -968,7 +984,7 @@
       // would otherwise share it with this one.  The next first, and the
       // one before once it is done: a picture the PC converts slowly (a big
       // JPEG XL) would otherwise hold up the next, which a tap shows.
-      preload(i + 1).then(() => { if (seq === loadSeq) preload(i - 1); });
+      preload(beside(1)).then(() => { if (seq === loadSeq) preload(beside(-1)); });
       return true;
     };
     const failed = (e) => {
@@ -978,7 +994,7 @@
       // for two newer ones before its turn came (it came back to this
       // slide meanwhile).  Asked for again, it is the newest.
       if (e.status === 503) {
-        retryTimer = setTimeout(() => { if (seq === loadSeq) loadMedia(i, again); }, 1000);
+        retryTimer = setTimeout(() => { if (seq === loadSeq) loadMedia(again); }, 1000);
         return;
       }
       if (!e.offline) {
@@ -988,7 +1004,7 @@
       // The PC is off, asleep or off the network: keep the slide (and its
       // timer) where it is, and try again until it answers.
       unreachable();
-      retryTimer = setTimeout(() => { if (seq === loadSeq) loadMedia(i); }, 3000);
+      retryTimer = setTimeout(() => { if (seq === loadSeq) loadMedia(); }, 3000);
     };
     // The server's reason for a picture or video that did not load, or the
     // browser's lack of support for one it sent.  One the server sends
@@ -996,7 +1012,7 @@
     // picture the PC gave up converting, see failed): it loads again, once.
     const explain = (item, video) => mediaFailure(item).then((why) => {
       if (seq !== loadSeq) return;
-      if (why === null && !again) loadMedia(i, true);
+      if (why === null && !again) loadMedia(true);
       else settle(false, false, why || (video ? "This browser can't play this video's format" : "This browser can't show this picture's format"));
     }, failed);
     fetchItem(i).then((item) => {
@@ -1008,7 +1024,7 @@
           explain(item, true);
         });
       }
-      const im = loadImage(i, item);
+      const im = loadImage([i, state.page], item);
       im.onload = () => { if (settle(true, false)) els.slideImg.src = im.src; };
       // Only for the slide on screen: asking why converts a picture again.
       im.onerror = () => { if (seq === loadSeq) explain(item, false); };
@@ -1023,7 +1039,7 @@
   // which can be slow: no time limit.
   async function mediaFailure(item) {
     try {
-      await getJSON(mediaPath(item), { headers: { Range: 'bytes=0-0' }, timeout: 0 });
+      await getJSON(mediaPath(item, state.page), { headers: { Range: 'bytes=0-0' }, timeout: 0 });
     } catch (e) {
       if (e.offline || e.status === 409 || e.status === 410 || e.status === 503) throw e;
       return e.message;
@@ -1129,7 +1145,8 @@
 
   function renderCaption() {
     const item = state.items.get(state.index);
-    els.capCount.textContent = 'Slide ' + (state.index + 1) + '/' + state.total + ' - ';
+    els.capCount.textContent = 'Slide ' + (state.index + 1) + '/' + state.total +
+                               (pagesAt(state.index) > 1 ? ', page ' + (state.page + 1) + '/' + pagesAt(state.index) : '') + ' - ';
     // Forward slashes, as the desktop shows them.
     els.capPath.textContent = item ? item.path.replace(/\\/g, '/') : '';
     els.capPaused.textContent = state.paused ? ' [PAUSED]' : '';
@@ -1157,7 +1174,10 @@
                                '&v=' + encodeURIComponent(version));
     if (state.id === id && state.version === version) {
       state.items.set(i, data);
-      if (viewerOpen && state.index === i) renderCaption();
+      if (viewerOpen && state.index === i) {
+        state.page = lastOr([i, state.page]);
+        renderCaption();
+      }
     }
     return data;
   }
@@ -1215,7 +1235,7 @@
       const v = els.slideVid;
       const stuck = !v.hidden && v.paused && !v.ended && !v.error && state.elapsed >= state.durationMs + 2000;
       const played = (state.played || stuck) && state.elapsed >= (item ? item.hold_ms : 0);
-      if (played && state.elapsed >= state.durationMs) show(state.index + 1);
+      if (played && state.elapsed >= state.durationMs) step(1);
     }
     raf = requestAnimationFrame(tick);
   }
@@ -1286,7 +1306,7 @@
       if (!stillOpen()) return;
       // The new version also makes the next session save go out even though
       // the index is unchanged, so recents.json stops naming the trashed file.
-      if (!applyPlaylist(data.total, data.version, data.index, true)) closeViewer();
+      if (!applyPlaylist(data, true)) closeViewer();
     } catch (e) {
       if (e.status === 409 && stillOpen()) {
         await reloadPlaylist();    // already started by getJSON; this waits for it
@@ -1319,7 +1339,7 @@
         // Show it again; without its position (the list was rescanned
         // meanwhile) the reload keeps the slide on screen.
         if (data.index === null) reloadPlaylist();
-        else applyPlaylist(data.total, data.version, data.index, true);
+        else applyPlaylist(data, true);
       }
     } catch (e) {
       // The PC was not reached, or could not put the file back (the server
@@ -1388,19 +1408,19 @@
     if (!state.paused) keepAwake(true);     // if refused so far, a tap allows it
     if (e.pointerType === 'mouse') {
       // Left click: previous slide.  Middle: pause.  (Right: contextmenu.)
-      if (e.button === 0) show(state.index - 1);
+      if (e.button === 0) step(-1);
       else if (e.button === 1) togglePause();
       return;
     }
     const dx = e.clientX - p.x, dy = e.clientY - p.y, dt = performance.now() - p.t;
     const adx = Math.abs(dx), ady = Math.abs(dy);
     if (adx > ady * 1.4 && (adx > 42 || (dt < 260 && adx > 24))) {
-      show(state.index + (dx < 0 ? 1 : -1));          // swipe
+      step(dx < 0 ? 1 : -1);          // swipe
     } else if (adx < 12 && ady < 12 && dt < 500) {
       // Tap: left third back, right third forward, middle pauses.
       const third = els.stage.clientWidth / 3;
-      if (p.x < third) show(state.index - 1);
-      else if (p.x > third * 2) show(state.index + 1);
+      if (p.x < third) step(-1);
+      else if (p.x > third * 2) step(1);
       else togglePause();
     }
   });
@@ -1408,7 +1428,7 @@
   els.stage.addEventListener('contextmenu', (e) => {
     if (lastPointer !== 'mouse') return;
     e.preventDefault();
-    show(state.index + 1);
+    step(1);
   });
 
   // Wheel: previous/next, or the duration when over it.
@@ -1421,16 +1441,20 @@
     if (Math.abs(delta) < 8) return;
     lastWheel = now;
     if (els.durCtl.contains(e.target)) stepDuration(delta < 0 ? 1 : -1);
-    else show(state.index + (delta > 0 ? 1 : -1));
+    else step(delta > 0 ? 1 : -1);
   }, { passive: false });
 
-  // Keys: arrows, space and M, and Esc goes back to the list, as on the
-  // desktop.
+  // Keys: arrows (with Shift past the rest of a document), space and M, and
+  // Esc goes back to the list, as on the desktop.
   window.addEventListener('keydown', (e) => {
     if (!viewerOpen) return;
     if (!state.paused) keepAwake(true);     // if refused so far, a key allows it
-    if (e.key === 'ArrowRight') { e.preventDefault(); show(state.index + 1); }
-    else if (e.key === 'ArrowLeft') { e.preventDefault(); show(state.index - 1); }
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const dir = e.key === 'ArrowRight' ? 1 : -1;
+      if (e.shiftKey) show([state.index + dir, 0]);
+      else step(dir);
+    }
     else if (e.key === ' ' || e.key === 'Spacebar') { e.preventDefault(); togglePause(); }
     else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); toggleMute(); }
     else if (e.key === 'Escape') { e.preventDefault(); history.back(); }     // as the back button does
@@ -1463,7 +1487,7 @@
     sessionDue = 0;
     if (!state.id || !state.total) return null;
     const duration = state.durationMs / 1000;
-    const key = [state.id, state.sort, state.version, state.index, duration].join('|');
+    const key = [state.id, state.sort, state.version, state.index, state.page, duration].join('|');
     if (key === lastSent && keepalive) return null;
     lastSent = key;
     // No version: the save is kept even if the mapping just moved on (the
@@ -1474,7 +1498,7 @@
     // one this page loaded with.
     const id = state.id, version = state.version;
     const shown = state.items.get(state.index);
-    const body = { id, sort: state.sort, i: state.index };
+    const body = { id, sort: state.sort, i: state.index, page: state.page };
     if (shown) body.at = shown.path;
     if (state.durationDirty) body.duration = duration;
     return post('/api/session', body, { keepalive: !!keepalive }).then((data) => {

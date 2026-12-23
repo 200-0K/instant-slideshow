@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 use crate::collection::{Navigator, Sort};
 use crate::media::format::{ALL_CATEGORIES, Category, Format, filter_label};
 use crate::media::loader::{self, Job, Loader, Output, Wake, Want};
+use crate::media::pdf;
 use crate::media::still::fit;
 use crate::store::{self, Session, Settings};
 
 use super::gfx::Gfx;
 use super::ops::{self, Ops, Reply, Request};
-use super::slides::{AnimPlayer, Cache, Img, Known};
+use super::slides::{AnimPlayer, Cache, Img, Known, Slide};
 use super::source::{self, Source};
 use super::texture::Graveyard;
 use super::video::Video;
@@ -22,6 +23,9 @@ use super::video::Video;
 pub enum Action {
     Next,
     Prev,
+    /// The next file (`true`) or the one before, past the pages that are
+    /// left of a document.
+    File(bool),
     First,
     Last,
     Skip(i64),
@@ -81,8 +85,10 @@ pub struct Refusal {
 /// from the old one (see `Viewer::adopt`): the slide on screen, its clock
 /// and view, the pause, the video player, and which files failed.
 pub struct Carry {
-    /// The slide on screen, by its old item number and its file.
-    slide: Option<(u32, PathBuf)>,
+    /// The slide on screen, by its old item number, and its file.
+    slide: Option<(Slide, PathBuf)>,
+    /// How many pages that file has, if it is known.
+    pages: Option<u32>,
     /// Its picture, or why it has none.
     known: Known,
     player: Option<AnimPlayer>,
@@ -105,7 +111,7 @@ pub struct Carry {
 /// slideshow: its old item number, its file, and its picture (a video's
 /// last frame stays with the player).
 struct Held {
-    id: u32,
+    slide: Slide,
     path: PathBuf,
     known: Known,
     player: Option<AnimPlayer>,
@@ -141,6 +147,10 @@ pub struct Viewer {
     saved: Session,
     pub src: Source,
     pub nav: Navigator,
+    /// The page on screen of the current file (from 0).
+    page: u32,
+    /// How many pages the documents seen so far have.
+    pages: HashMap<u32, u32>,
     /// The resume file is gone: start at its old position instead.
     resume_rank: Option<usize>,
     loader: Loader,
@@ -152,7 +162,7 @@ pub struct Viewer {
     pub players: HashMap<u32, AnimPlayer>,
     pub graveyard: Graveyard,
     /// The current slide and the ones prefetched around it.
-    keep: Vec<u32>,
+    keep: Vec<Slide>,
     plan_needed: bool,
     planned_at: Instant,
     /// Decodes of the current slide that came back (or failed): asking for
@@ -164,7 +174,7 @@ pub struct Viewer {
     pub shown_at: Option<Instant>,
     pub nav_at: Instant,
     /// The slide whose picture is on screen, kept briefly while the next loads.
-    pub last_drawn: Option<u32>,
+    pub last_drawn: Option<Slide>,
     /// Since when nothing at all has been drawn (see `blank_until`).
     pub blank_since: Option<Instant>,
     pub paused: bool,
@@ -218,6 +228,8 @@ impl Viewer {
         let now = Instant::now();
         Viewer {
             nav: Navigator::new(mask),
+            page: 0,
+            pages: HashMap::new(),
             resume_rank,
             loader: Loader::new(Loader::default_workers(), settings.animation_budget_mb as usize * (1 << 20), wake.clone()),
             ops: Ops::new(wake.clone()),
@@ -267,20 +279,42 @@ impl Viewer {
         self.nav.current
     }
 
+    /// The current file, and its page on screen.
+    pub fn slide(&self) -> Option<Slide> {
+        self.nav.current.map(|id| Slide { id, page: self.page })
+    }
+
+    /// The page on screen of a document, counted from 1, and how many it
+    /// has.
+    pub fn page(&self) -> Option<(u32, u32)> {
+        self.nav.current.and_then(|id| self.pages.get(&id)).filter(|&&n| n > 1).map(|&n| (self.page + 1, n))
+    }
+
+    /// The last page of a file.  One past them all stands for that of a
+    /// document not seen yet, until `on_decoded` learns it.
+    fn last_page(&self, id: u32) -> u32 {
+        match self.pages.get(&id) {
+            Some(n) => n - 1,
+            None if self.src.coll.format(id) == Format::Pdf => u32::MAX,
+            None => 0,
+        }
+    }
+
     /// Hand the slide on screen over to the same slideshow rebuilt (see
     /// `adopt`); this one is about to be left.
     pub fn carry(&mut self) -> Carry {
-        let id = self.nav.current;
-        let known = id.map(|id| self.cache.take(id)).unwrap_or_default();
-        let player = id.and_then(|id| self.players.remove(&id));
-        let held = self.last_drawn.filter(|_| id.is_some_and(|id| !self.has_picture(id))).map(|h| Held {
-            id: h,
-            path: self.src.coll.path(h),
+        let slide = self.slide();
+        let known = slide.map(|s| self.cache.take(s)).unwrap_or_default();
+        let player = slide.and_then(|s| self.players.remove(&s.id));
+        let held = self.last_drawn.filter(|_| slide.is_some_and(|s| !self.has_picture(s))).map(|h| Held {
+            slide: h,
+            path: self.src.coll.path(h.id),
             known: self.cache.take(h),
-            player: self.players.remove(&h),
+            player: self.players.remove(&h.id),
         });
         Carry {
-            slide: id.map(|id| (id, self.src.coll.path(id))),
+            slide: slide.map(|s| (s, self.src.coll.path(s.id))),
+            pages: slide.and_then(|s| self.pages.get(&s.id).copied()),
             known,
             player,
             held,
@@ -336,8 +370,8 @@ impl Viewer {
         }
         self.video = c.video;
         if let Some(Ok(v)) = &mut self.video {
-            let item = same.filter(|&(_, old)| v.item == Some(old)).map(|(id, _)| id);
-            v.adopt(item, held.as_ref().map(|(id, h)| (h.id, *id)));
+            let item = same.filter(|&(_, old)| v.item == Some(old.id)).map(|(id, _)| id);
+            v.adopt(item, held.as_ref().map(|(id, h)| (h.slide.id, *id)));
         }
         if let Some(h) = gone {
             h.known.bury(&mut self.graveyard);
@@ -345,7 +379,7 @@ impl Viewer {
                 p.bury(&mut self.graveyard);
             }
         }
-        let Some((id, _)) = same else {
+        let Some((id, old)) = same else {
             // It starts elsewhere: what was on screen goes.
             c.known.bury(&mut self.graveyard);
             if let Some(p) = c.player {
@@ -353,15 +387,21 @@ impl Viewer {
             }
             return;
         };
-        self.cache.put(id, c.known, &[id], &mut self.graveyard);
+        self.page = old.page;
+        if let Some(n) = c.pages {
+            self.pages.insert(id, n);
+        }
+        let slide = Slide { id, page: old.page };
+        self.cache.put(slide, c.known, &[slide], &mut self.graveyard);
         if let Some(p) = c.player {
             self.players.insert(id, p);
         }
         if let Some((h, held)) = held {
-            self.cache.put(h, held.known, &[id, h], &mut self.graveyard);
             if let Some(p) = held.player {
                 self.players.insert(h, p);
             }
+            let h = Slide { id: h, page: held.slide.page };
+            self.cache.put(h, held.known, &[slide, h], &mut self.graveyard);
             self.last_drawn = Some(h);
         }
         self.shown_at = c.shown_at;
@@ -461,9 +501,9 @@ impl Viewer {
             }
         }
 
-        if let Some(id) = cur
+        if let Some(slide) = self.slide()
             && self.shown_at.is_none()
-            && self.has_picture(id)
+            && self.has_picture(slide)
         {
             self.shown_at = Some(now - self.paused_elapsed.min(self.duration()));
             self.paused_elapsed = Duration::ZERO;
@@ -503,7 +543,7 @@ impl Viewer {
         {
             at(t);
         }
-        if self.nav.current.is_some_and(|id| !self.has_picture(id)) {
+        if self.slide().is_some_and(|s| !self.has_picture(s)) {
             for t in [self.nav_at + self.hold(), self.blank_until()] {
                 if now < t {
                     at(t);
@@ -547,6 +587,7 @@ impl Viewer {
             self.nav.jump(id);
             self.nav.hint = self.session.last_index;
             self.went_to(Instant::now());
+            self.page = self.session.last_page;
             return;
         } else if let Some(rank) = self.resume_rank {
             let settled_order = matches!(coll.sort(), Sort::Name | Sort::Native);
@@ -565,8 +606,17 @@ impl Viewer {
         }
     }
 
-    /// Bookkeeping after the current slide changed.
+    /// Turn to another page of the file on screen, turned (`R`) as this one.
+    fn turn_to(&mut self, page: u32, now: Instant) {
+        let turns = self.view.turns;
+        self.went_to(now);
+        self.page = page;
+        self.view.turns = turns;
+    }
+
+    /// Bookkeeping after the current file changed: its first page shows.
     fn went_to(&mut self, now: Instant) {
+        self.page = 0;
         self.shown_at = None;
         self.seek_drag = None;
         self.nav_at = now;
@@ -580,7 +630,7 @@ impl Viewer {
         // A file that failed may be readable now (a cloud file finished
         // downloading): try it again when it comes round.
         if self.failed_files.get(&id).is_some_and(|t| now.duration_since(*t) > RETRY_FAILED) {
-            self.cache.failed.remove(&id);
+            self.cache.failed.retain(|s, _| s.id != id);
         }
         // An animation plays from its start each time it is shown.
         if self.players.get_mut(&id).is_some_and(|p| !p.rewind())
@@ -590,7 +640,8 @@ impl Viewer {
         }
     }
 
-    pub fn has_picture(&self, id: u32) -> bool {
+    pub fn has_picture(&self, slide: Slide) -> bool {
+        let id = slide.id;
         if self.src.coll.format(id).is_video() {
             return match &self.video {
                 Some(Ok(v)) => v.item == Some(id) && v.has_picture(),
@@ -598,8 +649,8 @@ impl Viewer {
                 None => false,
             };
         }
-        self.cache.contains(id)
-            || self.cache.failed.contains_key(&id)
+        self.cache.contains(slide)
+            || self.cache.failed.contains_key(&slide)
             || self.players.get(&id).is_some_and(|p| p.frame().is_some() || p.error.is_some())
     }
 
@@ -703,9 +754,13 @@ impl Viewer {
         if self.paused || self.scrub.is_some() || self.seek_drag.is_some() {
             return None;
         }
-        let id = self.nav.current?;
+        let slide = self.slide()?;
+        let id = slide.id;
         let at = self.shown_at?;
-        if self.cache.failed.contains_key(&id) || self.players.get(&id).is_some_and(|p| p.error.is_some()) || self.video_error().is_some() {
+        if self.cache.failed.contains_key(&slide)
+            || self.players.get(&id).is_some_and(|p| p.error.is_some())
+            || self.video_error().is_some()
+        {
             return Some(at + FAILED_SLIDE.min(self.duration()));
         }
         // Videos are always seen to their end.
@@ -723,8 +778,45 @@ impl Viewer {
         Some(at + self.duration())
     }
 
+    /// The slide after `slide`, or the one before: its file's next page, or
+    /// `file`, which is the next file.  Going back, a document shows its
+    /// last page.
+    fn beside(&self, slide: Slide, forward: bool, file: Option<u32>) -> Option<Slide> {
+        let Some(last) = self.pages.get(&slide.id).map(|n| n - 1) else {
+            return file.map(|id| Slide { id, page: if forward { 0 } else { self.last_page(id) } });
+        };
+        match (forward, file) {
+            (true, _) if slide.page < last => Some(Slide { page: slide.page + 1, ..slide }),
+            (false, _) if slide.page > 0 => Some(Slide { page: slide.page - 1, ..slide }),
+            (true, Some(id)) => Some(id.into()),
+            (false, Some(id)) => Some(Slide { id, page: self.last_page(id) }),
+            // A document on its own starts over.
+            (_, None) if self.nav.wrap && last > 0 => Some(Slide { page: if forward { 0 } else { last }, ..slide }),
+            (_, None) => None,
+        }
+    }
+
     /// Next/previous slide; returns whether it moved.
     fn step(&mut self, forward: bool, now: Instant) -> bool {
+        let coll = &self.src.coll;
+        let file = if forward { self.nav.peek_next(coll) } else { self.nav.peek_prev(coll) };
+        match self.slide().and_then(|s| self.beside(s, forward, file).filter(|to| to.id == s.id)) {
+            Some(to) => {
+                self.turn_to(to.page, now);
+                true
+            }
+            None => {
+                let moved = self.step_file(forward, now);
+                if let Some(id) = self.nav.current.filter(|_| moved && !forward) {
+                    self.page = self.last_page(id);
+                }
+                moved
+            }
+        }
+    }
+
+    /// Next/previous file, at its first page; returns whether it moved.
+    fn step_file(&mut self, forward: bool, now: Instant) -> bool {
         let moved = if forward { self.nav.next(&self.src.coll) } else { self.nav.prev(&self.src.coll) };
         if moved.is_some() {
             self.went_to(now);
@@ -773,49 +865,58 @@ impl Viewer {
         self.plan_needed = false;
         self.planned_at = now;
         let coll = &self.src.coll;
-        let Some(cur) = self.nav.current else {
+        let Some(slide) = self.slide() else {
             self.loader.request([]);
             return;
         };
-        let next = self.nav.peek_next(coll);
-        let after = next.and_then(|n| coll.neighbour(n, self.nav.mask, true, None, self.nav.wrap)).filter(|&a| a != cur);
-        let prev = self.nav.peek_prev(coll);
-        let mut keep = vec![cur];
-        for id in [next, after, prev].into_iter().flatten() {
-            if !keep.contains(&id) {
-                keep.push(id);
+        let cur = slide.id;
+        let file = self.nav.peek_next(coll);
+        let next = self.beside(slide, true, file);
+        let after = next.and_then(|n| {
+            // Past the last page of this file comes the one after it.
+            let file = if n.id == cur { file } else { coll.neighbour(n.id, self.nav.mask, true, None, self.nav.wrap) };
+            self.beside(n, true, file.filter(|&f| f != n.id))
+        });
+        let prev = self.beside(slide, false, self.nav.peek_prev(coll));
+        let mut keep = vec![slide];
+        for s in [next, after, prev].into_iter().flatten() {
+            if !keep.contains(&s) {
+                keep.push(s);
             }
         }
 
         let mut jobs = Vec::new();
-        let job = |id: u32, want: Want| Job { id, path: coll.path(id), format: coll.format(id), want };
+        let job = |s: Slide, want: Want| Job { id: s.id, page: s.page, path: coll.path(s.id), format: coll.format(s.id), want };
         let fmt = coll.format(cur);
-        if !fmt.is_video() && !self.players.contains_key(&cur) && !self.cache.failed.contains_key(&cur) {
+        if !fmt.is_video() && !self.players.contains_key(&cur) && !self.cache.failed.contains_key(&slide) {
             if matches!(fmt, Format::Jpeg | Format::Heic)
-                && !self.cache.contains(cur)
+                && !self.cache.contains(slide)
                 && !self.cache.thumbs.contains_key(&cur)
                 && !self.cache.no_thumb.contains(&cur)
             {
-                jobs.push(job(cur, Want::Thumb));
+                jobs.push(job(slide, Want::Thumb));
             }
-            if let Some(want) = self.wanted(cur) {
-                jobs.push(job(cur, want));
+            if let Some(want) = self.wanted(slide) {
+                jobs.push(job(slide, want));
             }
         }
-        for &id in &keep[1..] {
-            let f = coll.format(id);
-            if !f.is_video() && !self.cache.contains(id) && !self.players.contains_key(&id) && !self.cache.failed.contains_key(&id) {
-                jobs.push(job(id, Want::Fit(self.bound.0, self.bound.1)));
+        for &s in &keep[1..] {
+            let f = coll.format(s.id);
+            if !f.is_video() && !self.cache.contains(s) && !self.players.contains_key(&s.id) && !self.cache.failed.contains_key(&s) {
+                jobs.push(job(s, Want::Fit(self.bound.0, self.bound.1)));
             }
         }
         self.loader.request(jobs);
+        if !keep.iter().any(|s| coll.format(s.id) == Format::Pdf) {
+            pdf::let_go();
+        }
 
         // The slide held on screen while this one opens keeps its picture
         // or frames until this one has a picture (from wherever it was, see
         // `adopt`): stepping fast must not evict it and leave the screen
         // black.
-        keep.extend(self.last_drawn.filter(|_| !self.has_picture(cur)));
-        let stale: Vec<u32> = self.players.keys().copied().filter(|&id| !keep.contains(&id)).collect();
+        keep.extend(self.last_drawn.filter(|_| !self.has_picture(slide)));
+        let stale: Vec<u32> = self.players.keys().copied().filter(|&id| !keep.contains(&id.into())).collect();
         for id in stale {
             if let Some(p) = self.players.remove(&id) {
                 p.bury(&mut self.graveyard);
@@ -827,15 +928,16 @@ impl Viewer {
     /// What decode the current slide still needs at the current zoom and
     /// turn, if what is cached is not sharp enough and asking would give
     /// more.  Never more than a texture holds.
-    fn wanted(&self, id: u32) -> Option<Want> {
+    fn wanted(&self, slide: Slide) -> Option<Want> {
         let zoom = self.view.zoom.max(1.0);
         let max = self.max_texture;
         let bound = turned(self.bound, self.view.turns);
-        // Vector art is rendered at the size shown; pixels are never upscaled.
-        let vector = self.src.coll.format(id) == Format::Svg;
+        // Vector art and pages are drawn at the size shown; pixels are never
+        // upscaled.
+        let vector = matches!(self.src.coll.format(slide.id), Format::Svg | Format::Pdf);
         let scale = if vector { vector_scale(zoom, bound) } else { zoom };
         let target = (((bound.0 as f32 * scale) as u32).min(max), ((bound.1 as f32 * scale) as u32).min(max));
-        if let Some(e) = self.cache.peek(id) {
+        if let Some(e) = self.cache.peek(slide) {
             let need = fit(e.full_size, target, vector);
             let have = e.img.size();
             if have.0 + 2 >= need.0 && have.1 + 2 >= need.1 {
@@ -848,9 +950,36 @@ impl Viewer {
         (!self.tried.contains(&want)).then_some(want)
     }
 
+    /// Learn from a decode of `asked` how many pages its file has, and which
+    /// one it is of: the last one when it asked for one past that (see
+    /// `last_page`, or the document has fewer than when last open).
+    fn settle_page(&mut self, asked: Slide, output: &Output) -> Slide {
+        if let Output::Still(s) = output
+            && self.src.coll.format(asked.id) == Format::Pdf
+            && self.pages.insert(asked.id, s.pages) != Some(s.pages)
+        {
+            // What comes next may be another page, not another file.
+            self.plan_needed = true;
+        }
+        // One that did not open has only the page that says so.
+        let last = self.pages.get(&asked.id).map_or(0, |n| n - 1);
+        let slide = Slide { page: asked.page.min(last), ..asked };
+        if slide != asked {
+            if self.slide() == Some(asked) {
+                self.page = slide.page;
+            }
+            for k in self.keep.iter_mut().filter(|k| **k == asked) {
+                *k = slide;
+            }
+        }
+        slide
+    }
+
     fn on_decoded(&mut self, done: loader::Done, gfx: Option<&mut Gfx>) {
         let id = done.id;
-        let current = self.nav.current == Some(id);
+        let asked = Slide { id, page: done.page };
+        let current = self.slide() == Some(asked);
+        let slide = self.settle_page(asked, &done.output);
         log::debug!("decoded {id} {:?} in {:.1} ms", done.want, done.elapsed.as_secs_f64() * 1e3);
         if current && done.want != Want::Thumb {
             self.tried.push(done.want);
@@ -866,8 +995,8 @@ impl Viewer {
                 // A smaller one than is cached came too late to be of use, as
                 // did one of a slide passed meanwhile: kept, it would push
                 // out the pictures around the current slide.
-                if (!current && !self.keep.contains(&id))
-                    || self.cache.peek(id).is_some_and(|e| covers(e.img.size(), (s.pixels.width, s.pixels.height)))
+                if (!current && !self.keep.contains(&slide))
+                    || self.cache.peek(slide).is_some_and(|e| covers(e.img.size(), (s.pixels.width, s.pixels.height)))
                 {
                     return;
                 }
@@ -875,7 +1004,7 @@ impl Viewer {
                 if let Some(gfx) = gfx {
                     img.upload(gfx, true);
                 }
-                self.cache.insert(id, img, s.full_size, &self.keep, &mut self.graveyard);
+                self.cache.insert(slide, img, s.full_size, &self.keep, &mut self.graveyard);
                 if current {
                     self.dirty = true;
                 }
@@ -896,20 +1025,20 @@ impl Viewer {
             Output::Anim(stream) => {
                 self.failed_files.remove(&id);
                 self.dirty |= self.src.coll.set_category(id, Category::Animation);
-                if self.keep.contains(&id) && !self.players.contains_key(&id) {
+                if self.keep.contains(&slide) && !self.players.contains_key(&id) {
                     self.players.insert(id, AnimPlayer::new(stream));
                 }
             }
             // A sharper decode (zooming in) that failed leaves the picture
             // shown as it is: the file itself is fine.
-            Output::Failed(e) if done.want != Want::Thumb && self.cache.contains(id) => {
+            Output::Failed(e) if done.want != Want::Thumb && self.cache.contains(slide) => {
                 log::info!("{}: no sharper picture: {e}", self.src.coll.path(id).display());
             }
             Output::Failed(e) => {
                 log::info!("{}: {e}", self.src.coll.path(id).display());
                 if done.want != Want::Thumb {
                     self.failed_files.insert(id, Instant::now());
-                    self.cache.failed.insert(id, e);
+                    self.cache.failed.insert(slide, e);
                     if current {
                         self.dirty = true;
                     }
@@ -980,7 +1109,8 @@ impl Viewer {
         let mask = self.nav.mask;
         // A move the user makes shows the controls for a moment, with the
         // counter: where they are, and how many are left.
-        if matches!(a, Action::Next | Action::Prev | Action::First | Action::Last | Action::Skip(_) | Action::JumpRank(_)) {
+        if matches!(a, Action::Next | Action::Prev | Action::File(_) | Action::First | Action::Last | Action::Skip(_) | Action::JumpRank(_))
+        {
             self.activity = now;
         }
         match a {
@@ -991,8 +1121,21 @@ impl Viewer {
                     self.toast("Still looking for more…");
                 }
             }
+            Action::File(forward) => {
+                if !self.step_file(forward, now) && !self.src.coll.done {
+                    self.toast("Still looking for more…");
+                }
+            }
+            // In the first or the last file already, its first or last page.
+            Action::First if self.page > 0 && self.position() == Some(0) => self.turn_to(0, now),
             Action::First => self.jump_rank(0),
-            Action::Last => self.jump_rank(coll.count(mask).saturating_sub(1)),
+            Action::Last => {
+                let last = coll.count(mask).saturating_sub(1);
+                match self.nav.current.map(|id| self.last_page(id)) {
+                    Some(page) if self.page < page && self.position() == Some(last) => self.turn_to(page, now),
+                    _ => self.jump_rank(last),
+                }
+            }
             Action::Skip(n) => {
                 let at = self.position().unwrap_or(0) as i64 + n;
                 let last = coll.count(mask).saturating_sub(1) as i64;
@@ -1024,7 +1167,7 @@ impl Viewer {
             }
             Action::Copy => {
                 if let Some(id) = self.nav.current {
-                    self.ops.send(Request::Copy { path: coll.path(id), format: coll.format(id) });
+                    self.ops.send(Request::Copy { path: coll.path(id), format: coll.format(id), page: self.page });
                     self.toast("Copying…");
                 }
             }
@@ -1205,6 +1348,7 @@ impl Viewer {
         if let Some(id) = self.nav.current {
             self.session.last_path = Some(coll.path(id));
             self.session.last_index = self.position();
+            self.session.last_page = self.page;
         }
         let total = coll.count(self.nav.mask);
         if coll.done || self.session.total.is_none_or(|t| total > t) {
@@ -1246,7 +1390,7 @@ impl Viewer {
     }
 }
 
-/// Vector art is drawn this large at most (pixels: 256 MB), however far
+/// Vector art and pages are drawn this large at most (pixels: 256 MB), however far
 /// it is zoomed into.
 const VECTOR_PIXELS: f32 = 64e6;
 
@@ -1339,6 +1483,68 @@ pub mod tests {
         v.current().map(|id| file_name(&v.src.coll.path(id))).unwrap_or_default()
     }
 
+    /// A step, and the file and page then on screen.
+    fn then(v: &mut Viewer, a: Action) -> (String, Option<(u32, u32)>) {
+        v.apply(a);
+        shown(v);
+        (name(v), v.page())
+    }
+
+    #[test]
+    fn a_documents_pages_turn_like_slides() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.png", "d.png"] {
+            image::GrayImage::from_pixel(8, 8, image::Luma([9])).save(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("b.pdf"), pdf::tests::document(&[(100, 50); 3])).unwrap();
+        std::fs::write(dir.path().join("c.pdf"), "damaged").unwrap();
+        let at = |file: &str, page: u32| (file.to_owned(), (page > 0).then_some((page, 3)));
+        let mut v = viewer(dir.path(), Sort::Name, "a.png");
+        scanned(&mut v);
+        for want in [at("b.pdf", 1), at("b.pdf", 2), at("b.pdf", 3), at("c.pdf", 0), at("d.png", 0), at("a.png", 0), at("b.pdf", 1)] {
+            assert_eq!(then(&mut v, Action::Next), want);
+        }
+        assert!(v.counter().starts_with("2 / 4   page 1 of 3"), "{}", v.counter());
+        // Past the rest of it, and back to where it starts.
+        assert_eq!(then(&mut v, Action::File(true)), at("c.pdf", 0));
+        assert_eq!(then(&mut v, Action::File(false)), at("b.pdf", 1));
+        assert_eq!(then(&mut v, Action::Prev), at("a.png", 0));
+
+        // Back into one that was never open: its last page all the same.
+        let mut v = viewer(dir.path(), Sort::Name, "d.png");
+        scanned(&mut v);
+        shown(&mut v);
+        assert_eq!(then(&mut v, Action::Prev), at("c.pdf", 0));
+        assert_eq!(then(&mut v, Action::Prev), at("b.pdf", 3));
+        v.apply(Action::Rotate(1));
+        assert_eq!(then(&mut v, Action::Prev), at("b.pdf", 2));
+        assert_eq!(v.view.turns, 1);
+
+        // Another order keeps the page, and so does the next start.
+        let mut w = viewer(dir.path(), Sort::Random, "b.pdf");
+        w.adopt(v.carry());
+        assert_eq!((name(&w), w.page()), at("b.pdf", 2));
+        scanned(&mut w);
+        w.checkpoint();
+        assert_eq!(w.session.last_page, 1);
+        let start = source::start_file(&w.session);
+        let mut x = Viewer::new(w.session.clone(), start, &Settings::default(), Arc::new(|| {}), (64, 64));
+        shown(&mut x);
+        assert_eq!((name(&x), x.page()), at("b.pdf", 2));
+
+        // On its own it goes round.
+        for name in ["a.png", "c.pdf", "d.png"] {
+            std::fs::remove_file(dir.path().join(name)).unwrap();
+        }
+        let mut v = viewer(dir.path(), Sort::Name, "b.pdf");
+        scanned(&mut v);
+        shown(&mut v);
+        assert_eq!(then(&mut v, Action::Prev), at("b.pdf", 3));
+        assert_eq!(then(&mut v, Action::Next), at("b.pdf", 1));
+        assert_eq!(then(&mut v, Action::Last), at("b.pdf", 3));
+        assert_eq!(then(&mut v, Action::First), at("b.pdf", 1));
+    }
+
     #[test]
     fn a_rebuilt_slideshow_keeps_the_slide_on_screen_and_the_pause() {
         let dir = folder();
@@ -1353,7 +1559,7 @@ pub mod tests {
         w.adopt(v.carry());
         let id = w.current().expect("the same slide");
         assert_eq!(name(&w), "b.png");
-        assert!(w.cache.contains(id) && w.has_picture(id));
+        assert!(w.cache.contains(id.into()) && w.has_picture(id.into()));
         assert!(w.paused);
         assert_eq!((w.paused_elapsed(), w.shown_at), (elapsed, shown_at));
 
@@ -1361,7 +1567,7 @@ pub mod tests {
         let mut x = viewer(dir.path(), Sort::Name, "c.png");
         x.adopt(w.carry());
         assert_eq!(name(&x), "c.png");
-        assert!(x.paused && x.paused_elapsed() == Duration::ZERO && x.cache.peek(id).is_none());
+        assert!(x.paused && x.paused_elapsed() == Duration::ZERO && x.cache.peek(id.into()).is_none());
     }
 
     #[test]
@@ -1370,7 +1576,7 @@ pub mod tests {
         std::fs::write(dir.path().join("b.png"), [7u8; 2000]).unwrap();
         let mut v = viewer(dir.path(), Sort::Name, "b.png");
         let old = shown(&mut v);
-        assert!(v.cache.failed.contains_key(&old));
+        assert!(v.cache.failed.contains_key(&old.into()));
         v.apply(Action::TogglePause);
 
         let mut w = viewer(dir.path(), Sort::Random, "b.png");
@@ -1378,7 +1584,7 @@ pub mod tests {
         let id = w.current().expect("the same slide");
         // Its error stays on screen, rather than "Loading…" for a decode
         // never asked for again, and it still counts.
-        assert!(w.cache.failed.contains_key(&id) && w.has_picture(id));
+        assert!(w.cache.failed.contains_key(&id.into()) && w.has_picture(id.into()));
         assert!(w.counter().ends_with("1 file failed"));
         // Playing again, it is passed by as soon as any failed slide.
         w.apply(Action::TogglePause);
@@ -1421,16 +1627,16 @@ pub mod tests {
         let mut v = viewer(dir.path(), Sort::Name, "a.png");
         let id = shown(&mut v);
         v.apply(Action::Zoom(4.0, None));
-        let want = v.wanted(id).expect("a sharper decode");
-        v.on_decoded(loader::Done { id, want, output: Output::Failed("too large".into()), elapsed: Duration::ZERO }, None);
-        assert!(v.failed_files.is_empty() && v.cache.failed.is_empty() && v.has_picture(id));
+        let want = v.wanted(id.into()).expect("a sharper decode");
+        v.on_decoded(loader::Done { id, page: 0, want, output: Output::Failed("too large".into()), elapsed: Duration::ZERO }, None);
+        assert!(v.failed_files.is_empty() && v.cache.failed.is_empty() && v.has_picture(id.into()));
         assert_eq!(v.slide_due(), v.shown_at.map(|t| t + v.duration()));
-        assert_eq!(v.wanted(id), None);
+        assert_eq!(v.wanted(id.into()), None);
         // A late, smaller result does not replace the picture either.
-        let small = Still { pixels: Pixels { width: 8, height: 8, channels: 1, data: vec![0; 64] }, full_size: (256, 256) };
-        let done = loader::Done { id, want: Want::Fit(8, 8), output: Output::Still(small), elapsed: Duration::ZERO };
+        let small = Still::new(Pixels { width: 8, height: 8, channels: 1, data: vec![0; 64] }, (256, 256));
+        let done = loader::Done { id, page: 0, want: Want::Fit(8, 8), output: Output::Still(small), elapsed: Duration::ZERO };
         v.on_decoded(done, None);
-        assert_eq!(v.cache.peek(id).map(|e| e.img.size()), Some((64, 64)));
+        assert_eq!(v.cache.peek(id.into()).map(|e| e.img.size()), Some((64, 64)));
     }
 
     #[test]
@@ -1500,7 +1706,7 @@ pub mod tests {
         let mut v = viewer(dir.path(), Sort::Name, "c.png");
         let c = shown(&mut v);
         scanned(&mut v);
-        v.last_drawn = Some(c); // on screen
+        v.last_drawn = Some(c.into()); // on screen
         // A video comes next and opens (in a test it never does).
         v.apply(Action::Next);
         assert_eq!(name(&v), "d.mp4");
@@ -1511,7 +1717,7 @@ pub mod tests {
         let mut w = viewer(dir.path(), Sort::Random, "d.mp4");
         w.adopt(v.carry());
         let held = w.last_drawn.expect("a slide held");
-        assert_eq!(file_name(&w.src.coll.path(held)), "c.png");
+        assert_eq!(file_name(&w.src.coll.path(held.id)), "c.png");
         assert!(w.cache.contains(held) && w.nav_at == nav_at);
 
         // Starting elsewhere, nothing is held.
@@ -1538,7 +1744,7 @@ pub mod tests {
         let anim = shown(&mut v);
         scanned(&mut v);
         assert!(v.players.contains_key(&anim));
-        v.last_drawn = Some(anim); // on screen
+        v.last_drawn = Some(anim.into()); // on screen
         // Far from it, to a video: the animation is no neighbour of it, but
         // stays on screen while the video opens.
         v.apply(Action::JumpRank(4));
@@ -1550,13 +1756,13 @@ pub mod tests {
         let mut w = open(true, "d.mp4");
         w.adopt(v.carry());
         let held = w.last_drawn.expect("a slide held");
-        assert_eq!(file_name(&w.src.coll.path(held)), "0.webp");
+        assert_eq!(file_name(&w.src.coll.path(held.id)), "0.webp");
         scanned(&mut w);
-        assert!(w.players.contains_key(&held));
+        assert!(w.players.contains_key(&held.id));
         // Once the video shows (here: why it cannot), it lets go.
         w.video = Some(Err("libmpv was not found".into()));
         w.pump(None, Instant::now());
-        assert!(!w.players.contains_key(&held));
+        assert!(!w.players.contains_key(&held.id));
     }
 
     #[test]

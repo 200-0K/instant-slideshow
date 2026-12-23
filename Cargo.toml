@@ -21,15 +21,18 @@ egui_glow = { version = "0.38", features = ["winit"] }
 egui_system_font_provider = "0.38"
 encoding_rs = "0.8.44"
 fast_image_resize = "6.2.0"
+flate2 = "1.1"
 form_urlencoded = "1.2"
 percent-encoding = "2.3"
 getrandom = "0.4"
 glow = "0.17"
 glutin = "0.32.3"
 glutin-winit = "0.5.0"
+hayro = "0.10.0"
+hayro-jpeg2000 = "0.6.0"
 heifer = { version = "1.9.0", default-features = false, features = ["heic"] }
 if-addrs = "0.16"
-image = { version = "0.25.10", default-features = false, features = ["gif", "png", "webp", "bmp", "tiff", "tga", "ico", "qoi", "pnm", "jpeg"] }
+image = { version = "0.25.10", default-features = false, features = ["gif", "png", "webp", "bmp", "tiff", "tga", "ico", "qoi", "pnm", "jpeg", "exr", "hdr"] }
 image-extras = "0.1.1"
 jiff = "1.1.0"
 jpeg-decoder = "0.3.2"
@@ -37,6 +40,7 @@ jxl-oxide = { version = "0.12.6", features = ["image"] }
 libloading = "0.8"
 libwebp-sys = "0.14"
 log = "0.4.35"
+moxcms = "0.8.1"
 opener = { version = "0.9", features = ["reveal"] }
 raw-window-handle = "0.6"
 rawler = "0.8.0"
@@ -51,6 +55,7 @@ trash = "5.4"
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"] }
 winit = "0.30.13"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+zip = { version = "5.1", default-features = false, features = ["deflate-flate2"] }
 qrcode = { version = "0.15", default-features = false }
 
 [build-dependencies]
@@ -58,10 +63,8 @@ winresource = { version = "0.1.34", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-zip = { version = "5.1", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(unix)'.dependencies]
-flate2 = "1.1"
 libc = "0.2.191"
 tar = { version = "0.4", default-features = false }
 
