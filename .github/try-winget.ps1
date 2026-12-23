@@ -33,35 +33,37 @@ function SelfUpdate {
   Copy-Item "$t\new\instant-slideshow-windows-x86_64\*" "$root\Packages\${id}__DefaultSource\instant-slideshow-windows-x86_64" -Force
   Write-Host '  the app updated itself to 2.2.0'
 }
-Invoke-WebRequest https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z -OutFile "$t\mesa.7z"
-if ((Get-FileHash "$t\mesa.7z").Hash -ne '64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1') { throw 'mesa' }
-7z e "-o$t\mesa" "$t\mesa.7z" x64/opengl32.dll x64/libgallium_wgl.dll | Out-Null
-$env:GALLIUM_DRIVER = 'llvmpipe'
 Invoke-WebRequest https://github.com/200-0K/instant-slideshow/releases/download/v2.2.0/instant-slideshow-windows-x86_64.zip -OutFile "$t\new.zip"
 Expand-Archive "$t\new.zip" "$t\new"
 foreach ($v in '2.1.0', '2.2.0') { bash packaging/winget.sh $v m }
-Copy-Item -Recurse m\2.1.0 linked
-(Get-Content "linked\$id.installer.yaml") -notmatch 'ArchiveBinaries' | Set-Content "linked\$id.installer.yaml"
-$old = 'm\2.1.0'; $new = 'm\2.2.0'
-Say 'winget'; W --version; W settings --enable LocalManifestFiles
-W validate --manifest $new
+Copy-Item -Recurse m linked
+foreach ($v in '2.1.0', '2.2.0') { $f = "linked\$v\$id.installer.yaml"; (Get-Content $f) -notmatch 'ArchiveBinaries' | Set-Content $f }
+W settings --enable LocalManifestFiles
+W source remove msstore
 $yes = '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity'
-Say 'started through a link'
-W install --manifest linked @yes; Look $true
-W uninstall --id $id --disable-interactivity
-Say 'its folder on the PATH'
-W install --manifest $old @yes; Look $true; W list --id $id
-W uninstall --id $id --disable-interactivity; Look
-Say 'winget updates it'
-W install --manifest $old @yes; W upgrade --manifest $new @yes; Look; W list --id $id
-W uninstall --id $id --disable-interactivity; Look
-Say 'it updates itself, winget removes it'
-W install --manifest $old @yes; SelfUpdate; W list --id $id
-W uninstall --id $id --disable-interactivity; Look
-W uninstall --id $id --force --disable-interactivity; Look
-Say 'it updates itself, then winget updates it'
-W install --manifest $old @yes; SelfUpdate
-W upgrade --manifest $new @yes; Look; W list --id $id
-W upgrade --manifest $new --force @yes; Look
-W uninstall --id $id --force --disable-interactivity; Look
+$it = '--product-code', "${id}__DefaultSource", '--accept-source-agreements', '--disable-interactivity'
+function Clean {
+  winget uninstall @it --force --purge *> $null
+  Remove-Item -Recurse -Force "$root\Packages\$id*" -ErrorAction Ignore
+  Remove-Item "$root\Links\instant*" -ErrorAction Ignore
+  $path = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -and $_ -notmatch 'WinGet.Packages' }
+  [Environment]::SetEnvironmentVariable('Path', ($path -join ';'), 'User')
+  Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall | Where-Object { $_.Name -match 'Slideshow' } | ForEach-Object { Write-Host "  still registered: $($_.Name)"; Remove-Item $_.PSPath -Recurse }
+}
+foreach ($m in 'm', 'linked') {
+  Say "${m}: install, update by winget, remove"
+  Clean; W install --manifest $m\2.1.0 @yes; Look
+  W upgrade --manifest $m\2.2.0 @yes; Look
+  W uninstall @it; Look
+  Say "${m}: install 2.1.0, then 2.2.0 over it"
+  Clean; W install --manifest $m\2.1.0 @yes; W install --manifest $m\2.2.0 @yes; Look
+  Say "${m}: it updates itself, winget removes it"
+  Clean; W install --manifest $m\2.1.0 @yes; SelfUpdate; W uninstall @it; Look
+  W uninstall @it --force; Look
+  Say "${m}: it updates itself, then winget updates it"
+  Clean; W install --manifest $m\2.1.0 @yes; SelfUpdate
+  W upgrade --manifest $m\2.2.0 @yes; Look
+  W upgrade --manifest $m\2.2.0 @yes --force; Look
+}
+Clean
 exit 0
