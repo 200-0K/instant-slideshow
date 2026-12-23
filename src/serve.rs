@@ -2101,6 +2101,47 @@ mod tests {
     }
 
     #[test]
+    fn documents_have_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg", "b.pdf", "c.pdf"]);
+        let path = photos.join("b.pdf");
+        std::fs::write(&path, pdf::tests::document(&[(40, 20), (20, 40)])).unwrap();
+        let with = |more: Value| {
+            let mut args = json!({ "id": encode_id(&photos), "sort": "name" });
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            args
+        };
+        // One that does not open has a page, which says why.
+        for (i, pages) in [(0, 1), (1, 2), (2, 1)] {
+            let (_, it) = call(item, &shared, with(json!({ "i": i })));
+            assert_eq!((&it["pages"], &it["converted"]), (&json!(pages), &json!(i > 0)));
+        }
+        let size = |page: u32| {
+            let etag = format!("\"{page}\"");
+            let (body, ctype) = converted(&path, Format::Pdf, page, &etag, (None, None), false).unwrap().unwrap();
+            assert_eq!(ctype, "image/jpeg");
+            let px = image::load_from_memory(&body).unwrap();
+            px.width().cmp(&px.height())
+        };
+        assert_eq!([size(0), size(1)], [std::cmp::Ordering::Greater, std::cmp::Ordering::Less]);
+
+        // The page on screen is kept, for this file only.
+        call(save_position, &shared, with(json!({ "i": 1, "at": path, "page": 1 })));
+        let place = |args: Value| {
+            let (_, p) = call(playlist_info, &shared, args);
+            (p["index"].clone(), p["page"].clone())
+        };
+        assert_eq!(place(with(json!({}))), (json!(1), json!(1)));
+        assert_eq!(place(with(json!({ "i": 0, "at": path, "page": 1 }))), (json!(1), json!(1)));
+        // Gone, it leaves; the one in its place starts at its first page.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(call(item, &shared, with(json!({ "i": 1 }))).0, 409);
+        assert_eq!(place(with(json!({ "i": 1, "at": path, "page": 1 }))), (json!(1), json!(0)));
+        call(save_position, &shared, with(json!({ "i": 0, "at": photos.join("a.jpg") })));
+        assert_eq!(shared.store.load().recents[0].last_page, 0);
+    }
+
+    #[test]
     fn a_folder_that_is_not_there_keeps_its_files() {
         let dir = tempfile::tempdir().unwrap();
         let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg"]);
