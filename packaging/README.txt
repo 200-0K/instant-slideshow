@@ -2,14 +2,18 @@ INSTANT SLIDESHOW
 Plays the photos, GIFs and videos of any folder.
 
 START
-  Windows   Run instant-slideshow.exe. Keep the .dll files next to it: they
-            play your videos. If Windows says it protected your PC, click
+  Windows   Run instant-slideshow.exe. Keep libmpv-2.dll next to it: it plays
+            your videos. If Windows says it protected your PC, click
             "More info", then "Run anyway".
   Linux     Run ./instant-slideshow. Videos need libmpv from your
             distribution: libmpv2 (Debian, Ubuntu), mpv-libs (Fedora) or
             mpv (Arch).
 
   Then drop a folder on the window.
+
+UPDATES
+  When a new version is out, the start screen shows an Update button. To turn
+  the daily check off, use the menu at its top right.
 
 KEYS
   Right, Left     next and previous slide

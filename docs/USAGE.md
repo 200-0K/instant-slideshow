@@ -4,6 +4,7 @@ Everything the app does. For a short introduction, see the
 [README](../README.md).
 
 - [Installing](#installing)
+- [Updating](#updating)
 - [Opening something](#opening-something)
 - [Command line options](#command-line-options)
 - [What it can play from](#what-it-can-play-from)
@@ -29,8 +30,7 @@ Download a build from the
 There is no installer; the app runs from wherever you unpack it.
 
 **Windows 10 and 11, 64-bit.** Unzip `instant-slideshow-windows-x86_64.zip` and
-run `instant-slideshow.exe`. Next to it sits `libmpv-2.dll`, for video, with the
-`vulkan-1.dll` that it needs. Keep the three together.
+run `instant-slideshow.exe`. Keep `libmpv-2.dll` next to it: it plays the videos.
 
 **Linux, x86-64.** Unpack `instant-slideshow-linux-x86_64.tar.gz`. For video,
 install libmpv from your distribution:
@@ -46,6 +46,32 @@ Without libmpv everything else still works; video slides show a short message.
 
 The app draws with OpenGL, and needs a graphics driver with OpenGL 3.3 or
 OpenGL ES 3.0.
+
+## Updating
+
+When a newer version is out, the start screen says so next to its title. **What's
+new** opens that version's page in your browser. **Update** downloads it, puts it
+in the place of the one you have, and starts the app again. Your settings, your
+recent slideshows and where they stopped stay as they are.
+
+- **It leaves a slideshow alone.** If you start one while the update downloads, the
+  update finishes quietly, and the start screen has a **Restart now** button when
+  you come back.
+- **It checks before it changes anything.** The download must match the checksum
+  GitHub lists for it, and the new version must start on your computer. If either
+  fails, you keep the version you have and the app says why.
+- **It needs a folder it can write to.** If the app is somewhere it can't change,
+  such as Program Files, the button opens the download page instead.
+
+The app checks at most once a day, while the start screen is up. It asks GitHub for
+the newest version and sends nothing about you or your files, though GitHub sees
+your IP address, as any website does. To stop it, open the menu at the top right of
+the start screen and clear **Check for updates once a day**. **Check for updates
+now** is in the same menu, and so is the version you have. The
+[web view](WEB-VIEW.md) never checks.
+
+Version 2.0.0 and older can't update themselves: download the new version once, and
+unpack it over the old one.
 
 ## Opening something
 

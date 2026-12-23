@@ -5,13 +5,18 @@ use egui::{Align, Color32, CornerRadius, FontId, Layout, RichText, Sense, UiBuil
 
 use crate::collection::Sort;
 use crate::store::{self, Session, Settings, SourceKind, State};
+use crate::update::{self, Version};
 
 use super::Cmd;
 use super::chrome::{BAR_HEIGHT, Icon, double_clicked, icon_atom, icon_button, paint_icon};
+use super::updates::{Ask, Status};
 
 /// The height the help line at the foot of the start screen takes; where
 /// that leaves too little for the Recent list, the line is left out.
 const FOOTER: f32 = 44.0;
+/// Where the start screen is at least this wide, news of an update stands
+/// beside the title, and moves nothing when it comes; else it is below.
+const NOTICE_BESIDE: f32 = 600.0;
 /// The Recent list is at least this tall (two rows); in a window too short
 /// for that, the whole start screen scrolls instead.
 const MIN_LIST: f32 = 150.0;
@@ -28,7 +33,7 @@ pub struct Picker {
 }
 
 impl Picker {
-    pub fn ui(&mut self, ui: &mut egui::Ui, state: &mut State, out: &mut Vec<Cmd>, fullscreen: bool) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, state: &mut State, updates: &Status, out: &mut Vec<Cmd>, fullscreen: bool) {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_gray(18));
         // A title bar to move the window by (unless fullscreen), with the
@@ -45,6 +50,8 @@ impl Picker {
             egui::UiBuilder::new().max_rect(bar.shrink2(vec2(10.0, 0.0))).layout(Layout::right_to_left(Align::Center)),
             |ui| {
                 super::chrome::window_buttons(ui, out, fullscreen);
+                ui.add_space(8.0);
+                menu(ui, &mut state.settings, updates, out);
             },
         );
 
@@ -66,7 +73,7 @@ impl Picker {
                 // The height left below what is laid out so far, less the
                 // spacing that follows the next item.
                 let below = |ui: &egui::Ui| room - (ui.cursor().top() - top) - ui.spacing().item_spacing.y;
-                self.header(ui, state, out);
+                self.header(ui, state, updates, out);
                 if state.recents.is_empty() {
                     ui.label(
                         RichText::new("Slideshows you open appear here, and continue where you left off.").color(Color32::from_gray(120)),
@@ -117,9 +124,20 @@ impl Picker {
     }
 
     /// The title, the Open buttons and the settings for what they open.
-    fn header(&mut self, ui: &mut egui::Ui, state: &mut State, out: &mut Vec<Cmd>) {
+    fn header(&mut self, ui: &mut egui::Ui, state: &mut State, updates: &Status, out: &mut Vec<Cmd>) {
         ui.add_space(8.0);
-        ui.label(RichText::new("Instant Slideshow").size(26.0).color(Color32::from_gray(240)));
+        let title = RichText::new("Instant Slideshow").size(26.0).color(Color32::from_gray(240));
+        if ui.available_width() >= NOTICE_BESIDE {
+            ui.horizontal(|ui| {
+                ui.label(title);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| notice(ui, updates, true, out));
+            });
+        } else {
+            ui.label(title);
+            if *updates != Status::Nothing {
+                ui.horizontal_wrapped(|ui| notice(ui, updates, false, out));
+            }
+        }
         ui.label(
             RichText::new("Open a folder, a picture, or a list of files — or drop one on this window.").color(Color32::from_gray(150)),
         );
@@ -180,6 +198,69 @@ impl Picker {
         if !dragging && let Some(base) = self.unsaved.take() {
             out.push(Cmd::SaveSettings(base));
         }
+    }
+}
+
+/// The menu in the title bar: which version this is, and its updates.
+fn menu(ui: &mut egui::Ui, settings: &mut Settings, updates: &Status, out: &mut Vec<Cmd>) {
+    let r = icon_button(ui, Icon::Menu, "Menu");
+    egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        let current = Version::current();
+        ui.label(RichText::new(format!("Version {current}")).color(Color32::from_gray(150)));
+        if ui.button("What's new in this version").clicked() {
+            out.push(Cmd::Update(Ask::Page(current)));
+            ui.close();
+        }
+        ui.separator();
+        let busy = matches!(updates, Status::Asking | Status::Downloading(..) | Status::Installing(_) | Status::Ready(_));
+        if ui.add_enabled(!busy, egui::Button::new("Check for updates now")).clicked() {
+            out.push(Cmd::Update(Ask::Look));
+            ui.close();
+        }
+        let before = settings.clone();
+        let tip = "Asks GitHub for the number of the newest version. Nothing about you or your files is sent, and nothing is \
+                   installed unless you say so.";
+        if ui.checkbox(&mut settings.check_for_updates, "Check for updates once a day").on_hover_text(tip).changed() {
+            out.push(Cmd::SaveSettings(before));
+        }
+    });
+}
+
+/// News of an update, with its buttons.  `beside` the title it is laid out
+/// from the right.
+fn notice(ui: &mut egui::Ui, updates: &Status, beside: bool, out: &mut Vec<Cmd>) {
+    let current = Version::current();
+    let page = |label, version| (label, Ask::Page(version));
+    let (text, buttons) = match *updates {
+        Status::Nothing => return,
+        Status::Asking => ("Checking for updates…".into(), vec![]),
+        Status::Newest => (format!("Version {current} is the newest"), vec![]),
+        Status::Out { version, .. } if !update::packaged() => {
+            (format!("Version {version} is available"), vec![page("Download page", version)])
+        }
+        Status::Out { version, failed: false } => {
+            (format!("Version {version} is available"), vec![("Update", Ask::Install), page("What's new", version)])
+        }
+        Status::Out { version, failed: true } => {
+            (format!("Version {version} is available"), vec![("Try again", Ask::Install), page("Download page", version)])
+        }
+        Status::Downloading(version, percent) => (format!("Downloading version {version}… {percent}%"), vec![("Cancel", Ask::Cancel)]),
+        Status::Installing(version) => (format!("Installing version {version}…"), vec![]),
+        Status::Ready(version) => (format!("Version {version} is installed"), vec![("Restart now", Ask::Restart)]),
+        Status::Updated => (format!("Updated to version {current}"), vec![page("What's new", current)]),
+    };
+    let text = RichText::new(text).color(Color32::from_gray(200));
+    let mut button = |ui: &mut egui::Ui, (label, ask): (&str, Ask)| {
+        if reveal(ui.button(label)).clicked() {
+            out.push(Cmd::Update(ask));
+        }
+    };
+    if beside {
+        buttons.into_iter().rev().for_each(|b| button(ui, b));
+        ui.label(text);
+    } else {
+        ui.label(text);
+        buttons.into_iter().for_each(|b| button(ui, b));
     }
 }
 
@@ -293,7 +374,7 @@ mod tests {
         let mut shapes = Vec::new();
         for _ in 0..3 {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
-            shapes = ctx.run_ui(input, |ui| picker.ui(ui, &mut state, &mut Vec::new(), false)).shapes;
+            shapes = ctx.run_ui(input, |ui| picker.ui(ui, &mut state, &Status::Nothing, &mut Vec::new(), false)).shapes;
         }
         shapes.iter().any(|c| match &c.shape {
             egui::Shape::Text(t) => t.galley.text().contains("Esc returns here") && c.clip_rect.contains_rect(t.visual_bounding_rect()),
@@ -310,6 +391,50 @@ mod tests {
         }
         // Too short for it and two rows of the list, it is left out.
         assert!(!help_shown(egui::vec2(1088.0, 360.0), 5));
+    }
+
+    /// The start screen's texts, as laid out in a window of `size`.
+    fn texts(size: egui::Vec2, updates: &Status) -> Vec<(String, egui::Rect)> {
+        let (ctx, mut picker, mut state) = (egui::Context::default(), Picker::default(), State::default());
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
+            shapes = ctx.run_ui(input, |ui| picker.ui(ui, &mut state, updates, &mut Vec::new(), false)).shapes;
+        }
+        let text = |c: egui::epaint::ClippedShape| match c.shape {
+            egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+            _ => None,
+        };
+        shapes.into_iter().filter_map(text).collect()
+    }
+
+    #[test]
+    fn news_of_an_update_fits_beside_the_title_and_moves_nothing() {
+        let version = Version::parse("12.10.10").unwrap();
+        let all = [
+            Status::Asking,
+            Status::Newest,
+            Status::Out { version, failed: false },
+            Status::Out { version, failed: true },
+            Status::Downloading(version, 100),
+            Status::Installing(version),
+            Status::Ready(version),
+            Status::Updated,
+        ];
+        for width in [660.0, 1280.0] {
+            let size = egui::vec2(width, 700.0);
+            let quiet = texts(size, &Status::Nothing);
+            let title = quiet.iter().find(|(t, _)| t == "Instant Slideshow").unwrap().1;
+            for status in &all {
+                let shown = texts(size, status);
+                let (same, news): (Vec<_>, Vec<_>) = shown.into_iter().partition(|t| quiet.contains(t));
+                assert_eq!(same, quiet, "{status:?} at {width}");
+                assert!(!news.is_empty());
+                for (text, at) in news {
+                    assert!(at.left() > title.right() && at.right() < width && title.y_range().contains(at.center().y), "{text} at {at:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -329,7 +454,7 @@ mod tests {
             let mut out = Vec::new();
             let _ = ctx.run_ui(input, |ui| {
                 if picker_shown {
-                    picker.ui(ui, &mut state, &mut out, false);
+                    picker.ui(ui, &mut state, &Status::Nothing, &mut out, false);
                 } else {
                     ui.put(egui::Rect::from_center_size(at, egui::vec2(32.0, 28.0)), egui::Button::new("Home"));
                 }

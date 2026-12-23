@@ -244,6 +244,8 @@ pub struct Settings {
     pub recursive: bool,
     pub include_cloud_files: bool,
     pub include_hidden: bool,
+    /// Ask GitHub for the newest version now and then (see `update`).
+    pub check_for_updates: bool,
     /// Video volume 0-100, and mute.
     pub volume: f64,
     pub muted: bool,
@@ -280,6 +282,7 @@ impl Default for Settings {
             recursive: true,
             include_cloud_files: false,
             include_hidden: false,
+            check_for_updates: true,
             volume: 100.0,
             muted: false,
             cache_mb: 384,
@@ -318,6 +321,18 @@ pub struct State {
     pub settings: Settings,
     /// Most recently used first.
     pub recents: Vec<Session>,
+    pub updates: Updates,
+}
+
+/// The newest version as last heard, so that the start screen shows it
+/// without asking again.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Updates {
+    /// "2.1.0", if that was newer.
+    pub newest: Option<String>,
+    /// Ask again from this time on.
+    pub ask_after: i64,
 }
 
 impl State {

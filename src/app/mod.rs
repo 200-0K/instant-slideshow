@@ -17,6 +17,7 @@ mod place;
 mod slides;
 pub mod source;
 mod texture;
+mod updates;
 mod video;
 mod viewer;
 
@@ -42,6 +43,7 @@ use bench::Bench;
 use chrome::WinState;
 use gfx::Gfx;
 use picker::Picker;
+use updates::Updates;
 use viewer::{Action, Deleted, MAX_UNDO, Viewer};
 
 /// What the UI asked the app to do.
@@ -76,6 +78,7 @@ pub enum Cmd {
     Reorder(Sort),
     /// Play the folder on screen with or without its subfolders.
     Subfolders(bool),
+    Update(updates::Ask),
 }
 
 /// How the app was asked to start.
@@ -176,6 +179,9 @@ pub struct App {
     awake: awake::Awake,
     screen: Screen,
     picker: Picker,
+    updates: Updates,
+    /// Start the program again after this: it was updated.
+    restart: bool,
     modifiers: ModifiersState,
     cursor: Option<PhysicalPosition<f64>>,
     /// Left button held on the picture while zoomed: panning from here.
@@ -333,6 +339,10 @@ impl App {
                 let _ = proxy.send_event(UserEvent::Wake);
             }
         });
+        let updates = Updates::new(&state.updates, wake.clone());
+        if opts.bench.is_none() {
+            updates.tidy_up();
+        }
         App {
             started,
             bench: opts.bench.map(|m| Bench::new(m, started)),
@@ -351,6 +361,8 @@ impl App {
             awake: awake::Awake::default(),
             screen: Screen::Picker,
             picker: Picker::default(),
+            updates,
+            restart: false,
             modifiers: ModifiersState::empty(),
             cursor: None,
             panning: None,
@@ -399,6 +411,12 @@ impl App {
     /// Why the window could not be made, if it could not.
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
+    }
+
+    /// Start the new version, if the window closed to do that.  Returns
+    /// only if there is none, or on Windows.
+    pub fn restart(&self) -> std::io::Result<()> {
+        if self.restart { self.updates.restart() } else { Ok(()) }
     }
 
     fn bound(&self) -> (u32, u32) {
@@ -684,6 +702,24 @@ impl App {
         self.last_save = Instant::now();
     }
 
+    /// What came of an update, or of looking for one.
+    fn updated(&mut self, news: updates::News, event_loop: &ActiveEventLoop) {
+        if let Some(heard) = news.heard {
+            self.state.updates = heard.clone();
+            self.saver.save(move |st| st.updates = heard);
+        }
+        if news.error.is_some() {
+            self.picker.error = news.error;
+        }
+        // A slideshow goes on, and so does a dialog: the start screen offers
+        // the new version then.
+        if news.installed && matches!(self.screen, Screen::Picker) && !self.asking {
+            self.run(Cmd::Update(updates::Ask::Restart), event_loop);
+        } else if matches!(self.screen, Screen::Picker) {
+            self.redraw();
+        }
+    }
+
     /// Save a slideshow's progress over what is saved (see `State::merge`).
     fn save_progress(&mut self, base: Session, s: Session) {
         self.state.merge(&base, s.clone());
@@ -698,6 +734,7 @@ impl App {
 
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
         self.leave_viewer();
+        self.updates.stop();
         self.track_place();
         if let Some(g) = &self.gfx {
             let place = self.place;
@@ -809,8 +846,8 @@ impl App {
                 out
             }
             Screen::Picker => {
-                let (picker, state) = (&mut self.picker, &mut self.state);
-                gfx.frame(|ui| picker.ui(ui, state, &mut cmds, win.fullscreen))
+                let (picker, state, updates) = (&mut self.picker, &mut self.state, &self.updates.status);
+                gfx.frame(|ui| picker.ui(ui, state, updates, &mut cmds, win.fullscreen))
             }
         };
         // A click closed the menu or list that was open.
@@ -925,6 +962,15 @@ impl App {
             }
             Cmd::Reorder(sort) => self.reorder(sort),
             Cmd::Subfolders(on) => self.subfolders(on),
+            Cmd::Update(updates::Ask::Restart) => {
+                self.restart = true;
+                self.quit(event_loop);
+            }
+            Cmd::Update(ask) => {
+                self.picker.error = None;
+                self.updates.ask(ask);
+                self.redraw();
+            }
         }
     }
 
@@ -1285,7 +1331,8 @@ fn tap_action(x: f32, width: f32, chrome: bool) -> Option<Action> {
 /// pointer: another screen, fullscreen, the row taken off the list (the
 /// next moves up into its place), the slide deleted (the next comes up
 /// under the Delete button), the file opened in another app (once is
-/// enough), or the scrubber shown or closed.  A button
+/// enough), the scrubber shown or closed, or an update begun (its Cancel
+/// button is where Update was).  A button
 /// that stays where it is keeps its burst: a double-click on Pause pauses
 /// and plays again.
 fn takes_away(cmd: &Cmd) -> Option<bool> {
@@ -1295,6 +1342,7 @@ fn takes_away(cmd: &Cmd) -> Option<bool> {
         | Cmd::Resume(_)
         | Cmd::Restart(_)
         | Cmd::Forget(_)
+        | Cmd::Update(_)
         | Cmd::View(Action::ToggleScrubber | Action::Delete | Action::OpenDefault) => Some(false),
         _ => None,
     }
@@ -1573,6 +1621,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.state.recents = recents;
             self.redraw();
         }
+        while let Some(news) = self.updates.news() {
+            self.updated(news, event_loop);
+        }
         let now = Instant::now();
         // A deadline passed: something on screen changes with time.  Drawn
         // after the pump below, which brings it up to date (an animation's
@@ -1616,6 +1667,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.save_place();
             }
             wake = Some(self.refreshed_at + RECENTS_REFRESH);
+            if self.bench.is_none() {
+                self.updates.look_if_due(&self.state.settings, &self.state.updates);
+            }
         }
         // After the replies the pump brought in; one question at a time.
         if !self.asking
@@ -1660,6 +1714,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn exiting(&mut self, _: &ActiveEventLoop) {
         log::debug!("event loop exiting");
         self.leave_viewer();
+        self.updates.stop();
         self.saver.finish();
     }
 }
