@@ -34,7 +34,8 @@ DefaultLocale: en-US
 END
 
 # Started through a link elsewhere, the program would not find the libmpv
-# beside it: its folder goes on the PATH instead.
+# beside it: its folder goes on the PATH instead.  An update over an older
+# version takes it off the PATH again (winget 1.11), so that goes first.
 file .installer installer << END
 InstallerType: zip
 NestedInstallerType: portable
@@ -42,6 +43,7 @@ NestedInstallerFiles:
 - RelativeFilePath: $package\\instant-slideshow.exe
   PortableCommandAlias: instant-slideshow
 ArchiveBinariesDependOnPath: true
+UpgradeBehavior: uninstallPrevious
 Installers:
 - Architecture: x64
   InstallerUrl: $url
@@ -60,7 +62,7 @@ LicenseUrl: $repo/blob/v$version/LICENSE
 ShortDescription: Plays the photos, GIFs and videos of any folder as a slideshow
 Description: |-
   Point it at a folder and it plays: photos, GIFs, videos and PDFs in one slideshow, shuffled without repeats or in order. It shows the first picture while a big folder is still being read, remembers where you stopped, deletes to the Recycle Bin with undo, and plays on your phone over Wi-Fi.
-  Start it with "instant-slideshow" in a new terminal, or from the Run dialog.
+  Start it with "instant-slideshow" in a new terminal.
 Moniker: instant-slideshow
 Tags:
 - gif

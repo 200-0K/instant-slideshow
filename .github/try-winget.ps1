@@ -16,29 +16,25 @@ function Look {
   if ($c) { "  command: $($c.Source.Substring($root.Length)) $(& $c.Source --version | Out-String)".Trim() } else { '  no command' }
   "  files left: $((Get-ChildItem "$root\Packages\$id*" -Recurse -File -ErrorAction Ignore | Measure-Object).Count)"
 }
-if (!$as) {
-  foreach ($v in '2.1.0', '2.2.0') { bash packaging/winget.sh $v path; if ($LASTEXITCODE) { exit 1 } }
-  Copy-Item -Recurse path linked; Copy-Item -Recurse path fresh
-  foreach ($v in '2.1.0', '2.2.0') {
-    $f = "linked\$v\$id.installer.yaml"; (Get-Content $f) -notmatch 'ArchiveBinaries' | Set-Content $f
-    $f = "fresh\$v\$id.installer.yaml"; (Get-Content $f) -replace '^(ArchiveBinaries.*)$', "`$1`nUpgradeBehavior: uninstallPrevious" | Set-Content $f
-  }
-  W settings --enable LocalManifestFiles
-  W validate --manifest fresh\2.2.0
-}
-$who = if ($as) { $as } else { 'admin' }
-whoami /priv | Select-String 'SymbolicLink' | ForEach-Object { "  $_" }
+foreach ($v in '2.1.0', '2.2.0') { bash packaging/winget.sh $v m; if ($LASTEXITCODE) { exit 1 } }
+Get-Content m\2.2.0\*
+W settings --enable LocalManifestFiles
+W validate --manifest m\2.2.0
 winget list --accept-source-agreements --disable-interactivity | Out-Null
-foreach ($m in 'path', 'fresh', 'linked') {
-  Say "($who) ${m}: install, update by winget, remove"
-  W install --manifest $m\2.1.0 @yes; Look
-  W upgrade --manifest $m\2.2.0 @yes; Look
-  W uninstall @it; Look
-}
-if (!$as) {
-  $out = "$env:RUNNER_TEMP\user.txt"
-  runas /trustlevel:0x20000 "pwsh -NoProfile -Command cd '$PWD'; .github\try-winget.ps1 -as user *> '$out'; Set-Content '$out.done' 1"
-  for ($i = 0; $i -lt 150 -and !(Test-Path "$out.done"); $i++) { Start-Sleep 2 }
-  Get-Content $out
-}
+Say 'install'
+W install --manifest m\2.2.0 @yes; Look
+W uninstall @it; Look
+Say 'the app updates itself, then winget updates it'
+W install --manifest m\2.1.0 @yes; Look
+Invoke-WebRequest https://github.com/200-0K/instant-slideshow/releases/download/v2.2.0/instant-slideshow-windows-x86_64.zip -OutFile new.zip
+Expand-Archive new.zip new
+Copy-Item new\instant-slideshow-windows-x86_64\* "$root\Packages\${id}__DefaultSource\instant-slideshow-windows-x86_64" -Force
+Look
+W upgrade --manifest m\2.2.0 @yes; Look
+W uninstall @it; Look
+Get-ChildItem "$root\Packages" -Recurse | ForEach-Object { "  left: $($_.FullName)" }
+Say 'how to submit'
+W install --id Microsoft.WingetCreate -e --source winget @yes
+$env:Path += ";$env:LOCALAPPDATA\Microsoft\WindowsApps;$root\Links"
+wingetcreate submit --help 2>&1 | ForEach-Object { "  $_" }
 exit 0
