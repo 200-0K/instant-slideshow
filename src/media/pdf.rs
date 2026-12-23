@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use hayro::hayro_interpret::InterpreterSettings;
@@ -13,6 +13,7 @@ use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use resvg::usvg::fontdb;
+use skrifa::{FontRef, MetadataProvider};
 
 use super::still::{Pixels, Result, Still, check_alloc, drawn_size, err};
 
@@ -94,82 +95,89 @@ fn font(query: &FontQuery) -> Option<(FontData, u32)> {
 }
 
 fn installed(f: &FallbackFontQuery) -> Option<(FontData, u32)> {
-    static FONTS: OnceLock<fontdb::Database> = OnceLock::new();
-    static LOADED: Mutex<Option<HashMap<fontdb::ID, (FontData, u32)>>> = Mutex::new(None);
-    let fonts = FONTS.get_or_init(|| {
+    /// What tells one missing font from another.
+    type Asked = ([Option<String>; 3], Option<char>, bool, bool);
+    #[derive(Default)]
+    struct Found {
+        ids: HashMap<Asked, Option<fontdb::ID>>,
+        data: HashMap<fontdb::ID, (FontData, u32)>,
+    }
+    static FONTS: LazyLock<fontdb::Database> = LazyLock::new(|| {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
         db
     });
-    let named = |name: &String| fonts.faces().find(|face| face.post_script_name == *name).map(|face| face.id);
-    let id = [&f.post_script_name, &f.font_name].into_iter().flatten().find_map(named).or_else(|| {
-        let own = f.font_family.as_deref();
-        let script = f.character_collection.as_ref().map_or(&[][..], |c| for_script(&c.family));
-        let families: Vec<_> = own.into_iter().chain(script.iter().copied()).map(fontdb::Family::Name).collect();
-        fonts.query(&fontdb::Query {
-            families: &families,
-            weight: if f.is_bold { fontdb::Weight::BOLD } else { fontdb::Weight::NORMAL },
-            style: if f.is_italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
-            ..fontdb::Query::default()
-        })
-    })?;
-    let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
-    let loaded = loaded.get_or_insert_default();
-    if let Some(font) = loaded.get(&id) {
+    static FOUND: LazyLock<Mutex<Found>> = LazyLock::new(Mutex::default);
+
+    let script = f.character_collection.as_ref().and_then(|c| script(&c.family));
+    let names = [&f.post_script_name, &f.font_name, &f.font_family].map(Clone::clone);
+    // Each page asks for its fonts again.
+    let mut found = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
+    let asked = (names, script.map(|(letter, _)| letter), f.is_bold, f.is_italic);
+    let id = match found.ids.get(&asked) {
+        Some(&id) => id,
+        None => {
+            let id = pick(&FONTS, &asked.0, script, f.is_bold, f.is_italic);
+            found.ids.insert(asked, id);
+            id
+        }
+    }?;
+    if let Some(font) = found.data.get(&id) {
         return Some(font.clone());
     }
-    let font: (FontData, u32) = fonts.with_face_data(id, |data, index| (Arc::new(data.to_vec()) as FontData, index))?;
-    loaded.insert(id, font.clone());
+    let font: (FontData, u32) = FONTS.with_face_data(id, |data, index| (Arc::new(data.to_vec()) as FontData, index))?;
+    found.data.insert(id, font.clone());
     Some(font)
 }
 
-/// Fonts that Windows, macOS and Linux have for the scripts whose fonts
-/// PDFs most often leave out.
-fn for_script(family: &CidFamily) -> &'static [&'static str] {
-    match family {
-        CidFamily::AdobeJapan1 => &[
-            "Yu Gothic",
-            "Meiryo",
-            "MS Gothic",
-            "Hiragino Sans",
-            "Noto Sans CJK JP",
-            "Noto Sans JP",
-            "IPAGothic",
-            "VL Gothic",
-            "Droid Sans Fallback",
-        ],
-        CidFamily::AdobeGB1 => &[
-            "Microsoft YaHei",
-            "SimSun",
-            "PingFang SC",
-            "Noto Sans CJK SC",
-            "Noto Sans SC",
-            "WenQuanYi Micro Hei",
-            "WenQuanYi Zen Hei",
-            "Droid Sans Fallback",
-        ],
-        CidFamily::AdobeCNS1 => &[
-            "Microsoft JhengHei",
-            "MingLiU",
-            "PingFang TC",
-            "Noto Sans CJK TC",
-            "Noto Sans TC",
-            "WenQuanYi Micro Hei",
-            "WenQuanYi Zen Hei",
-            "Droid Sans Fallback",
-        ],
-        CidFamily::AdobeKorea1 => &[
-            "Malgun Gothic",
-            "Gulim",
-            "Apple SD Gothic Neo",
-            "Noto Sans CJK KR",
-            "Noto Sans KR",
-            "NanumGothic",
-            "UnDotum",
-            "Droid Sans Fallback",
-        ],
-        _ => &[],
-    }
+/// The font of one of `names`, or for `script` (see there): one of its
+/// families, or whichever has its letters.
+fn pick(
+    fonts: &fontdb::Database,
+    names: &[Option<String>; 3],
+    script: Option<(char, &[&str])>,
+    bold: bool,
+    italic: bool,
+) -> Option<fontdb::ID> {
+    let own = || names.iter().flatten().find_map(|name| fonts.faces().find(|face| face.post_script_name == *name)).map(|face| face.id);
+    let family = |name: &str| {
+        fonts.query(&fontdb::Query {
+            families: &[fontdb::Family::Name(name)],
+            weight: if bold { fontdb::Weight::BOLD } else { fontdb::Weight::NORMAL },
+            style: if italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
+            ..fontdb::Query::default()
+        })
+    };
+    own().or_else(|| names.iter().flatten().find_map(|name| family(name))).or_else(|| {
+        let (letter, families) = script?;
+        let has_it = |id: &fontdb::ID| {
+            let look = |data: &[u8], index| FontRef::from_index(data, index).is_ok_and(|f| f.charmap().map(letter).is_some());
+            fonts.with_face_data(*id, look).unwrap_or(false)
+        };
+        let usual = families.iter().filter_map(|name| family(name)).find(has_it);
+        usual.or_else(|| fonts.faces().map(|face| face.id).find(has_it))
+    })
+}
+
+/// For the scripts whose fonts PDFs most often leave out: a letter that a
+/// font for it must have, and the families that Windows, macOS and Linux
+/// have for it.
+fn script(family: &CidFamily) -> Option<(char, &'static [&'static str])> {
+    Some(match family {
+        CidFamily::AdobeJapan1 => {
+            ('の', &["Yu Gothic", "Meiryo", "MS Gothic", "Hiragino Sans", "Noto Sans CJK JP", "Noto Sans JP", "IPAGothic"])
+        }
+        CidFamily::AdobeGB1 => {
+            ('测', &["Microsoft YaHei", "SimSun", "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Zen Hei"])
+        }
+        CidFamily::AdobeCNS1 => {
+            ('測', &["Microsoft JhengHei", "MingLiU", "PingFang TC", "Noto Sans CJK TC", "Noto Sans TC", "WenQuanYi Zen Hei"])
+        }
+        CidFamily::AdobeKorea1 => {
+            ('한', &["Malgun Gothic", "Gulim", "Apple SD Gothic Neo", "Noto Sans CJK KR", "Noto Sans KR", "NanumGothic"])
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -227,6 +235,30 @@ pub mod tests {
         // Saved again meanwhile: read again.
         std::fs::write(&path, document(&[(50, 50)])).unwrap();
         assert_eq!(pages(&path).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_missing_font_is_replaced_by_one_with_its_letters() {
+        let mut fonts = fontdb::Database::new();
+        fonts.load_system_fonts();
+        let has = |id, letter: char| {
+            fonts.with_face_data(id, |data, index| FontRef::from_index(data, index).unwrap().charmap().map(letter).is_some()).unwrap()
+        };
+        let missing = [Some("NoSuchFont-Bold".to_owned()), None, Some("No Such Font".to_owned())];
+        for family in [CidFamily::AdobeJapan1, CidFamily::AdobeGB1, CidFamily::AdobeCNS1, CidFamily::AdobeKorea1] {
+            let (letter, _) = script(&family).unwrap();
+            // Whether this computer has one at all.
+            let any = fonts.faces().any(|face| has(face.id, letter));
+            let picked = pick(&fonts, &missing, script(&family), true, false);
+            assert_eq!(picked.map(|id| has(id, letter)), any.then_some(true), "{letter}");
+        }
+        assert_eq!(pick(&fonts, &missing, None, false, false), None);
+        // The font itself, when it is installed.
+        if let Some(face) = fonts.faces().last() {
+            let names = [Some(face.post_script_name.clone()), None, None];
+            let picked = pick(&fonts, &names, None, false, false).and_then(|id| fonts.face(id));
+            assert_eq!(picked.map(|f| &f.post_script_name), Some(&face.post_script_name));
+        }
     }
 
     #[test]

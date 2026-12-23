@@ -14,7 +14,7 @@ body:
     attributes:
       label: Version
       description: "From `instant-slideshow --version`, or the release you downloaded."
-      placeholder: "2.1.0"
+      placeholder: "2.2.0"
     validations:
       required: true
   - type: input

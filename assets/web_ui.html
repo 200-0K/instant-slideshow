@@ -1388,7 +1388,7 @@
   });
   els.mediaBtn.addEventListener('click', () => {
     const item = state.items.get(state.index);
-    if (state.ready && item) window.open(imageUrl(item), '_blank', 'noopener');
+    if (state.ready && item) window.open(imageUrl(item, state.page), '_blank', 'noopener');
   });
 
   // -- the image area: the desktop's mouse mapping, plus touch --

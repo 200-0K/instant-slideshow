@@ -2199,7 +2199,7 @@ dependencies = [
 
 [[package]]
 name = "instant-slideshow"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "arboard",
  "avif-decode",
@@ -2244,6 +2244,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "skrifa 0.50.0",
  "tar",
  "tempfile",
  "tiny_http",

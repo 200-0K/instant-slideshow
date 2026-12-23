@@ -90,7 +90,7 @@ list, so share it only with devices you trust.
   in the app or a file manager. It comes back under its new name, and under its
   own name once put back, by an undo in the app, say. A list file written again
   is read again as soon.
-- **Pictures browsers cannot show** (TIFF, PCX, JPEG XL, raw, and so on) are
+- **Pictures browsers cannot show** (Photoshop, PDF pages, TIFF, JPEG XL, raw, and so on) are
   converted on the fly.
 - **Videos play in the browser** if it supports their format: MP4 and WebM almost
   always do.
