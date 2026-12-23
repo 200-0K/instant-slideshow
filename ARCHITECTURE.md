@@ -52,8 +52,8 @@ build.rs             the Windows exe's icon and name (assets/icon.ico)
 assets/logo/         the logo's drawings; icon.ico and icon.png are made from
                      mark-small.svg (up to 32 px) and mark.svg (larger)
 packaging/           what the packages hold besides the program (README.txt,
-                     the third-party notices), and release.sh, which publishes
-                     a version (see docs/BUILDING.md)
+                     the third-party notices), release.sh, which publishes a
+                     version, and winget.sh (see docs/BUILDING.md)
 docs/                the guides: using, web view, settings, building
 ```
 

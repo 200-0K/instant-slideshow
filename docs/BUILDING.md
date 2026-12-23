@@ -6,6 +6,7 @@
 - [What CI does](#what-ci-does)
 - [Trying a commit](#trying-a-commit)
 - [Publishing a release](#publishing-a-release)
+- [Putting a version on winget](#putting-a-version-on-winget)
 - [Third-party notices](#third-party-notices)
 - [Moving to newer versions](#moving-to-newer-versions)
 
@@ -122,6 +123,31 @@ The app in people's hands updates itself from that release (`src/update.rs`), so
 To take a bad release back, delete it or mark it as a pre-release: the app then
 offers the one before it to those who are on an older one. Whoever has it already
 needs a release with a higher number.
+
+## Putting a version on winget
+
+[winget](https://learn.microsoft.com/windows/package-manager/) installs programs on
+Windows with one command. It knows a program by three small files in Microsoft's
+public list, and each version needs its own. Once a version is published:
+
+1. `packaging/winget.sh 2.2.0 out` writes them to `out/2.2.0`.
+2. On Windows, get Microsoft's tool with `winget install Microsoft.WingetCreate`, and
+   run `wingetcreate submit out\2.2.0`. It asks you to sign in to GitHub and opens the
+   pull request in your name. Microsoft's checks and a reviewer do the rest.
+
+To try the files first, run `winget settings --enable LocalManifestFiles` as an
+administrator, then `winget install --manifest out\2.2.0`.
+
+They were tried on Windows with winget 1.11, as an administrator and as an ordinary
+user. What to know before changing them:
+
+- Without `ArchiveBinariesDependOnPath`, winget starts the program through a link in
+  another folder. It then finds no `libmpv-2.dll`, and videos do not play.
+- With it, installing over an older version takes the program's folder off the `PATH`,
+  and the command is gone. `UpgradeBehavior: uninstallPrevious` avoids that.
+- The app's own Update button works in a winget installation too. winget goes on
+  showing the version it installed, and still updates and removes the program.
+- There is no Start menu entry: winget makes none for a program in a zip.
 
 ## Third-party notices
 
