@@ -1,3 +1,4 @@
+$ErrorActionPreference = 'Continue'
 $PSNativeCommandUseErrorActionPreference = $false
 $id = '200-0K.InstantSlideshow'
 $t = $env:RUNNER_TEMP
@@ -48,7 +49,7 @@ function Clean {
   Remove-Item "$root\Links\instant*" -ErrorAction Ignore
   $path = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -and $_ -notmatch 'WinGet.Packages' }
   [Environment]::SetEnvironmentVariable('Path', ($path -join ';'), 'User')
-  Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall | Where-Object { $_.Name -match 'Slideshow' } | ForEach-Object { Write-Host "  still registered: $($_.Name)"; Remove-Item $_.PSPath -Recurse }
+  Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall -ErrorAction Ignore | Where-Object { $_.Name -match 'Slideshow' } | ForEach-Object { Write-Host "  still registered: $($_.Name)"; Remove-Item $_.PSPath -Recurse }
 }
 foreach ($m in 'm', 'linked') {
   Say "${m}: install, update by winget, remove"
