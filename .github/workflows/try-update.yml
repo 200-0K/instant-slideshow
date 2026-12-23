@@ -1,0 +1,115 @@
+# Temporary: presses the Update button on Windows.  Not for master.
+name: Try the update
+on:
+  push:
+    branches: [ccr-5dc815a6-oy0am7]
+    paths: [.github/workflows/try-update.yml]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      GALLIUM_DRIVER: llvmpipe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+      - name: Build this version, and two old ones
+        shell: bash
+        run: |
+          mkdir built
+          cargo build --release --locked
+          cp target/release/instant-slideshow.exe built/new.exe
+          sed -i 's/^version = "2.1.0"/version = "1.9.0"/' Cargo.toml
+          sed -i 's/\r$//' Cargo.lock
+          sed -i '/^name = "instant-slideshow"$/{n;s/2.1.0/1.9.0/}' Cargo.lock
+          cargo build --release --locked
+          cp target/release/instant-slideshow.exe built/old-github.exe
+          sed -i 's|^const NEWEST: .*|const NEWEST: \&str = "http://127.0.0.1:8123/latest.json";|; s|Server::new(NEWEST.into(), true)|Server::new(NEWEST.into(), false)|' src/update.rs
+          git diff src/update.rs
+          cargo build --release --locked
+          cp target/release/instant-slideshow.exe built/old-local.exe
+      - name: Packages and Mesa
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 -o mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z
+          echo "64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1  mesa.7z" | sha256sum -c -
+          7z e -omesa mesa.7z x64/opengl32.dll x64/libgallium_wgl.dll
+          d=instant-slideshow-windows-x86_64
+          mkdir -p srv $d shots
+          cp built/new.exe $d/instant-slideshow.exe
+          cp packaging/README.txt LICENSE $d/
+          echo "the new one" > $d/libmpv-2.dll
+          7z a srv/$d.zip $d
+          printf '{"tag_name":"v2.1.0","assets":[{"name":"%s.zip","state":"uploaded","size":%s,"digest":"sha256:%s","browser_download_url":"http://127.0.0.1:8123/%s.zip"}]}' \
+            $d "$(stat -c %s srv/$d.zip)" "$(sha256sum srv/$d.zip | cut -d' ' -f1)" $d > srv/latest.json
+          cat srv/latest.json
+      - name: Press Update
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type @"
+          using System; using System.Runtime.InteropServices; using System.Text;
+          public static class U {
+            public struct R { public int L, T, Rt, B; }
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+          }
+          "@
+          function Shot($name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $i.Save("$PWD\shots\$name.png")
+          }
+          function Click-Update {
+            $h = [U]::FindWindow([NullString]::Value, "Instant Slideshow")
+            $r = New-Object U+R; [void][U]::GetWindowRect($h, [ref]$r)
+            "window $h at $($r.L),$($r.T) to $($r.Rt),$($r.B)"
+            [void][U]::SetForegroundWindow($h); Start-Sleep 1
+            [void][U]::SetCursorPos([int](($r.L + $r.Rt) / 2) + 209, $r.T + 78); Start-Sleep 1
+            [U]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [U]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+          }
+          function App($old) {
+            $dir = "$env:RUNNER_TEMP\My photos $old"; [void](mkdir $dir)
+            copy "built\$old.exe" "$dir\My slides.exe"; copy mesa\*.dll $dir; copy packaging\README.txt $dir
+            "the old one" > "$dir\libmpv-2.dll"; "my own" > "$dir\holiday.txt"
+            $dir
+          }
+          function Look($dir) {
+            Get-Process | Where-Object Path -like "$dir*" | Format-Table Id, Path, StartTime | Out-String -Width 200
+            Get-ChildItem $dir -Recurse | Format-Table Length, FullName | Out-String -Width 200
+            Get-Content "$dir\libmpv-2.dll"
+          }
+          $state = "$env:APPDATA\InstantSlideshow"
+          Start-Process python -ArgumentList '-m','http.server','8123','--directory','srv','--bind','127.0.0.1' -WindowStyle Hidden
+          "=== from a server here to this version"
+          $dir = App old-local
+          $first = Start-Process "$dir\My slides.exe" -PassThru; Start-Sleep 8; Shot a1; Click-Update
+          foreach ($i in 1..60) { Start-Sleep -Milliseconds 250; if ($i -in 2, 4, 8) { Shot "a2-$i" }; if ($first.HasExited) { break } }
+          "the first ended: $($first.HasExited) after $($i * 250) ms"
+          Start-Sleep 6; Shot a3; Look $dir
+          Get-Content "$state\state.json" -Tail 6; Get-Content "$state\log.txt" -ErrorAction Ignore
+          & "$dir\My slides.exe" --version | Out-String
+          Get-Process "My slides" -ErrorAction Ignore | Stop-Process; Start-Sleep 1
+          "=== from GitHub to 2.0.0, whose --version waits for a click: must give up and stay"
+          Remove-Item -Recurse $state
+          $dir = App old-github
+          $first = Start-Process "$dir\My slides.exe" -PassThru; Start-Sleep 8; Shot b1; Click-Update
+          Start-Sleep 6; Shot b2; Look $dir
+          Start-Sleep 60; Shot b3; Look $dir
+          "still running: $(-not $first.HasExited)"
+          Get-Content "$state\state.json" -Tail 6; Get-Content "$state\log.txt" -ErrorAction Ignore
+          Get-Process "My slides" -ErrorAction Ignore | Stop-Process
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: shots
