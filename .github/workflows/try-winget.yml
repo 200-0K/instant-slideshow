@@ -8,7 +8,7 @@ permissions:
 jobs:
   try:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - shell: pwsh

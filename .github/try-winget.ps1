@@ -1,62 +1,67 @@
 $PSNativeCommandUseErrorActionPreference = $false
 $id = '200-0K.InstantSlideshow'
-$env:WINGET_DISABLE_INTERACTIVITY = '1'
-function Say($t) { Write-Host "`n=== $t" }
+$t = $env:RUNNER_TEMP
+$root = "$env:LOCALAPPDATA\Microsoft\WinGet"
+function Say($x) { Write-Host "`n=== $x" }
 function W { Write-Host "> winget $args"; & winget @args 2>&1 | Where-Object { "$_" -match '\w' -and "$_" -notmatch '█|▒' } | ForEach-Object { Write-Host "  $_" }; Write-Host ("  exit 0x{0:X8}" -f $LASTEXITCODE) }
-function Manifest($version, $sha, $schema, $depends) {
-  $d = "$env:RUNNER_TEMP\m\$schema-$depends\$version"; New-Item -ItemType Directory -Force $d | Out-Null
-  $extra = if ($depends) { "ArchiveBinariesDependOnPath: true`n" } else { '' }
-  Set-Content "$d\$id.yaml" "PackageIdentifier: $id`nPackageVersion: $version`nDefaultLocale: en-US`nManifestType: version`nManifestVersion: $schema`n"
-  Set-Content "$d\$id.locale.en-US.yaml" "PackageIdentifier: $id`nPackageVersion: $version`nPackageLocale: en-US`nPublisher: 200-0K`nPackageName: Instant Slideshow`nLicense: GPL-3.0-or-later`nShortDescription: Plays the photos, GIFs and videos of any folder`nManifestType: defaultLocale`nManifestVersion: $schema`n"
-  Set-Content "$d\$id.installer.yaml" "PackageIdentifier: $id`nPackageVersion: $version`nInstallerType: zip`nNestedInstallerType: portable`nNestedInstallerFiles:`n- RelativeFilePath: instant-slideshow-windows-x86_64\instant-slideshow.exe`n  PortableCommandAlias: instant-slideshow`n${extra}Installers:`n- Architecture: x64`n  InstallerUrl: https://github.com/200-0K/instant-slideshow/releases/download/v$version/instant-slideshow-windows-x86_64.zip`n  InstallerSha256: $sha`nManifestType: installer`nManifestVersion: $schema`n"
-  $d
+function Run($exe, $a, $s) {
+  $p = Start-Process $exe $a -PassThru -NoNewWindow -RedirectStandardOutput "$t\o.txt" -RedirectStandardError "$t\e.txt"
+  if (!$p.WaitForExit($s * 1000)) { $p.Kill(); Write-Host "  still running after $s s: ended" }
+  Get-Content "$t\o.txt", "$t\e.txt" | Where-Object { $_ -match '\S' } | ForEach-Object { Write-Host "  | $_" }
 }
-$shas = @{}
-foreach ($v in '2.0.0', '2.1.0') {
-  Invoke-WebRequest "https://github.com/200-0K/instant-slideshow/releases/download/v$v/instant-slideshow-windows-x86_64.zip" -OutFile "$env:RUNNER_TEMP\$v.zip"
-  $shas[$v] = (Get-FileHash "$env:RUNNER_TEMP\$v.zip").Hash
-}
-function Look {
-  $root = "$env:LOCALAPPDATA\Microsoft\WinGet"
-  foreach ($r in $root, "$env:ProgramFiles\WinGet") {
-    Get-ChildItem "$r\Links" -Force -ErrorAction Ignore | ForEach-Object { Write-Host "  link $($_.FullName) -> $($_.Target)" }
-    Get-ChildItem "$r\Packages" -Recurse -ErrorAction Ignore | Where-Object { !$_.PSIsContainer } | ForEach-Object { Write-Host "  file $($_.FullName) $($_.Length)" }
-  }
+function Look($video) {
+  Get-ChildItem "$root\Links" -Force -ErrorAction Ignore | ForEach-Object { Write-Host "  link $($_.Name) -> $($_.Target)" }
+  Get-ChildItem "$root\Packages" -Recurse -ErrorAction Ignore | Where-Object { !$_.PSIsContainer } | ForEach-Object { Write-Host "  file $($_.FullName.Substring($root.Length)) $($_.Length)" }
   $path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
   $path -split ';' | Where-Object { $_ -match 'WinGet' } | ForEach-Object { Write-Host "  PATH $_" }
   Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu", "$env:ProgramData\Microsoft\Windows\Start Menu" -Recurse -Filter '*lideshow*' | ForEach-Object { Write-Host "  start menu $($_.FullName)" }
   $env:Path = $path
   $c = Get-Command instant-slideshow -ErrorAction Ignore
   Write-Host "  command: $($c.Source)"
-  if ($c) { Write-Host "  says: $(& $c.Source --version | Out-String)" }
+  if (!$c) { return }
+  Run $c.Source '--version' 20
+  if ($video) {
+    # Software OpenGL beside the program, however it is started.
+    $dirs = @((Split-Path $c.Source), "$root\Packages\${id}__DefaultSource\instant-slideshow-windows-x86_64") | Select-Object -Unique
+    $dirs | ForEach-Object { Copy-Item "$t\mesa\*.dll" $_ }
+    $env:RUST_LOG = 'info'
+    Run $c.Source "--bench startup `"$PWD\tests\fixtures\video\b_1280x720.mp4`"" 60
+    $dirs | ForEach-Object { Remove-Item "$_\opengl32.dll", "$_\libgallium_wgl.dll" }
+  }
 }
-function Exe { Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages", "$env:ProgramFiles\WinGet\Packages" -Recurse -Filter instant-slideshow.exe -ErrorAction Ignore | Select-Object -First 1 }
-# What the app's own update does: the new files in the old ones' places.
-function SelfUpdate($v) {
-  $x = "$env:RUNNER_TEMP\new-$v"; Expand-Archive "$env:RUNNER_TEMP\$v.zip" $x -Force
-  Copy-Item "$x\instant-slideshow-windows-x86_64\*" (Exe).Directory.FullName -Force
-  Write-Host "  the app updated itself to $v"
+function SelfUpdate {
+  Copy-Item "$t\new\instant-slideshow-windows-x86_64\*" "$root\Packages\${id}__DefaultSource\instant-slideshow-windows-x86_64" -Force
+  Write-Host '  the app updated itself to 2.2.0'
 }
+Invoke-WebRequest https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z -OutFile "$t\mesa.7z"
+if ((Get-FileHash "$t\mesa.7z").Hash -ne '64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1') { throw 'mesa' }
+7z e "-o$t\mesa" "$t\mesa.7z" x64/opengl32.dll x64/libgallium_wgl.dll | Out-Null
+$env:GALLIUM_DRIVER = 'llvmpipe'
+Invoke-WebRequest https://github.com/200-0K/instant-slideshow/releases/download/v2.2.0/instant-slideshow-windows-x86_64.zip -OutFile "$t\new.zip"
+Expand-Archive "$t\new.zip" "$t\new"
+foreach ($v in '2.1.0', '2.2.0') { bash packaging/winget.sh $v m }
+Copy-Item -Recurse m\2.1.0 linked
+(Get-Content "linked\$id.installer.yaml") -notmatch 'ArchiveBinaries' | Set-Content "linked\$id.installer.yaml"
+$old = 'm\2.1.0'; $new = 'm\2.2.0'
 Say 'winget'; W --version; W settings --enable LocalManifestFiles
-Say 'schema versions'
-foreach ($s in '1.9.0', '1.10.0', '1.12.0', '1.28.0') { Write-Host "-- $s"; W validate --manifest (Manifest '2.1.0' $shas['2.1.0'] $s $true) }
+W validate --manifest $new
 $yes = '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity'
-foreach ($depends in $false, $true) {
-  $old = Manifest '2.0.0' $shas['2.0.0'] '1.10.0' $depends; $new = Manifest '2.1.0' $shas['2.1.0'] '1.10.0' $depends
-  Say "ArchiveBinariesDependOnPath ${depends}: install, then remove"
-  W install --manifest $old @yes; Look
-  W list --id $id
-  W uninstall --id $id --disable-interactivity; Look
-  Say "ArchiveBinariesDependOnPath ${depends}: an update by winget"
-  W install --manifest $old @yes; W upgrade --manifest $new @yes; Look
-  W uninstall --id $id --disable-interactivity
-  Say "ArchiveBinariesDependOnPath ${depends}: the app updates itself, then winget removes it"
-  W install --manifest $old @yes; SelfUpdate '2.1.0'; W list --id $id
-  W uninstall --id $id --disable-interactivity; Look
-  W uninstall --id $id --force --disable-interactivity; Look
-  Say "ArchiveBinariesDependOnPath ${depends}: the app updates itself, then winget updates it"
-  W install --manifest $old @yes; SelfUpdate '2.1.0'
-  W upgrade --manifest $new @yes; Look
-  W uninstall --id $id --force --disable-interactivity
-}
+Say 'started through a link'
+W install --manifest linked @yes; Look $true
+W uninstall --id $id --disable-interactivity
+Say 'its folder on the PATH'
+W install --manifest $old @yes; Look $true; W list --id $id
+W uninstall --id $id --disable-interactivity; Look
+Say 'winget updates it'
+W install --manifest $old @yes; W upgrade --manifest $new @yes; Look; W list --id $id
+W uninstall --id $id --disable-interactivity; Look
+Say 'it updates itself, winget removes it'
+W install --manifest $old @yes; SelfUpdate; W list --id $id
+W uninstall --id $id --disable-interactivity; Look
+W uninstall --id $id --force --disable-interactivity; Look
+Say 'it updates itself, then winget updates it'
+W install --manifest $old @yes; SelfUpdate
+W upgrade --manifest $new @yes; Look; W list --id $id
+W upgrade --manifest $new --force @yes; Look
+W uninstall --id $id --force --disable-interactivity; Look
 exit 0
