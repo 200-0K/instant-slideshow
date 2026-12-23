@@ -29,8 +29,7 @@ Download a build from the
 There is no installer; the app runs from wherever you unpack it.
 
 **Windows 10 and 11, 64-bit.** Unzip `instant-slideshow-windows-x86_64.zip` and
-run `instant-slideshow.exe`. Next to it sits `libmpv-2.dll`, for video, with the
-`vulkan-1.dll` that it needs. Keep the three together.
+run `instant-slideshow.exe`. Keep `libmpv-2.dll` next to it: it plays the videos.
 
 **Linux, x86-64.** Unpack `instant-slideshow-linux-x86_64.tar.gz`. For video,
 install libmpv from your distribution:
