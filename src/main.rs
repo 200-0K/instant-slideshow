@@ -516,7 +516,7 @@ mod tests {
         std::fs::create_dir_all(at("docs/sub")).unwrap();
         std::fs::create_dir_all(at("deep/2024/05")).unwrap();
         std::fs::create_dir_all(at("hidden/.thumbnails")).unwrap();
-        for name in ["b.jpg", "docs/readme.md", "docs/sub/notes.pdf", "deep/2024/05/c.png", "hidden/.thumbnails/t.png", "hidden/.x.jpg"] {
+        for name in ["b.jpg", "docs/readme.md", "docs/sub/notes.docx", "deep/2024/05/c.png", "hidden/.thumbnails/t.png", "hidden/.x.jpg"] {
             std::fs::write(at(name), b"").unwrap();
         }
         let lists = [
