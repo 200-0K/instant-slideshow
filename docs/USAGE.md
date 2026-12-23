@@ -183,6 +183,7 @@ unless told not to:
 - Photoshop: "Maximize Compatibility". Without it you see the small preview, if
   the file has one.
 - Illustrator: "Create PDF Compatible File".
+- OpenEXR: plain red, green and blue channels, not just named layers.
 
 GIMP's XCF files hold only layers, so they don't play. Export them as PNG.
 

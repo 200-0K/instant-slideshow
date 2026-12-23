@@ -2212,6 +2212,7 @@ dependencies = [
  "egui_glow",
  "egui_system_font_provider",
  "encoding_rs",
+ "exr",
  "fast_image_resize",
  "flate2",
  "form_urlencoded",

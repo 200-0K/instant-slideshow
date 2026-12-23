@@ -21,6 +21,8 @@ src/
     still.rs         still decoders, decoded near screen size
     psd.rs           Photoshop: the finished picture, averaged down as read
     pdf.rs           PDF and Illustrator pages, drawn by hayro
+    jp2.rs           JPEG 2000, refused when its headers claim too much
+    hdr.rs           OpenEXR and Radiance, checked in the same way
     color.rs         ICC profiles, Lab and linear light to sRGB
     exif.rs          orientation + embedded JPEG thumbnail
     heif.rs          AVIF rotation and mirroring (irot / imir)

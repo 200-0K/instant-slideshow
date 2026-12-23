@@ -18,7 +18,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
 use super::format::Format;
 use super::turn::BigTurn;
-use super::{color, exif, heif, pdf, psd};
+use super::{exif, hdr, heif, jp2, pdf, psd};
 
 /// Decoded pixels, rows packed: 1 (gray), 3 (RGB) or 4 (RGBA, straight
 /// alpha) bytes per pixel.  Fewer channels mean less memory and faster
@@ -211,8 +211,8 @@ pub fn decode_when(
         Format::Psd => psd::decode(std::fs::File::open(path).map_err(err)?, bound),
         Format::Pdf => pdf::decode(path, page, bound),
         Format::Krita => decode_krita(path, bound),
-        Format::Jp2 => decode_jp2(path, bound),
-        Format::Hdr => decode_hdr(path, bound),
+        Format::Jp2 => jp2::decode(path, bound),
+        Format::Hdr => hdr::decode(path, bound),
         Format::Svg => decode_svg(path, bound),
         Format::Avif => decode_avif(path, bound),
         Format::Jxl => return decode_jxl(path, bound, go),
@@ -260,7 +260,7 @@ fn generic_from_reader<R: std::io::BufRead + std::io::Seek>(mut reader: ImageRea
 }
 
 /// Decode the whole image, then fit it and apply the EXIF `orientation`.
-fn from_decoder(dec: impl ImageDecoder, bound: Option<(u32, u32)>, orientation: u16) -> Result<Still> {
+pub(super) fn from_decoder(dec: impl ImageDecoder, bound: Option<(u32, u32)>, orientation: u16) -> Result<Still> {
     // image's decoders only check the dimensions against the limits; the
     // pixel buffer itself is allocated without asking.
     let stored = dec.dimensions();
@@ -272,7 +272,7 @@ fn from_decoder(dec: impl ImageDecoder, bound: Option<(u32, u32)>, orientation: 
 /// Fit pixels into `bound`, then turn them upright by applying the EXIF
 /// orientations `steps` in order.  `stored` is the full size as stored,
 /// which `px` may already be smaller than (a scaled JPEG decode).
-fn upright(px: Pixels, stored: (u32, u32), bound: Option<(u32, u32)>, steps: &[u16]) -> Result<Still> {
+pub(super) fn upright(px: Pixels, stored: (u32, u32), bound: Option<(u32, u32)>, steps: &[u16]) -> Result<Still> {
     let turned = steps.iter().filter(|o| (5..=8).contains(*o)).count() % 2 == 1;
     let swap = |(w, h): (u32, u32)| if turned { (h, w) } else { (w, h) };
     let px = resize(px, bound.map(swap))?;
@@ -543,48 +543,6 @@ fn decode_krita(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
     generic_from_bytes(&png, bound)
 }
 
-/// JPEG 2000, which holds its picture at a half, a quarter and so on of its
-/// size as well.
-fn decode_jp2(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
-    use hayro_jpeg2000::{DecodeSettings, Image};
-    let data = std::fs::read(path).map_err(err)?;
-    let whole = Image::new(&data, &DecodeSettings::default()).map_err(err)?;
-    let full_size = (whole.width(), whole.height());
-    // Twice the size leaves the sharper resize something to work with.
-    let target_resolution = bound.map(|b| fit(full_size, (b.0.saturating_mul(2), b.1.saturating_mul(2)), false));
-    let sized = Image::new(&data, &DecodeSettings { target_resolution, ..DecodeSettings::default() }).map_err(err)?;
-    // It works in 32-bit samples.
-    let size = (sized.width(), sized.height());
-    check_alloc(u64::from(size.0) * u64::from(size.1) * 4 * u64::from(sized.color_space().num_channels()), full_size)?;
-    Ok(Still { full_size, ..from_decoder(sized, bound, 1)? })
-}
-
-/// OpenEXR and Radiance pictures, in linear light with shades brighter than
-/// white.
-fn decode_hdr(path: &Path, bound: Option<(u32, u32)>) -> Result<Still> {
-    let mut reader = ImageReader::open(path).map_err(err)?.with_guessed_format().map_err(err)?;
-    reader.limits(limits());
-    let dec = reader.into_decoder().map_err(err)?;
-    let stored = dec.dimensions();
-    check_alloc(dec.total_bytes(), stored)?;
-    let img = DynamicImage::from_decoder(dec).map_err(err)?;
-    let data = if img.color().has_alpha() {
-        // Colours are stored multiplied by their alpha.
-        let px = img.into_rgba32f();
-        px.pixels()
-            .flat_map(|p| {
-                let [r, g, b, a] = p.0;
-                let whole = |v: f32| color::from_linear(if a > 0.0 { v / a } else { v });
-                [whole(r), whole(g), whole(b), (a * 255.0).round() as u8]
-            })
-            .collect()
-    } else {
-        img.into_rgb32f().into_raw().into_iter().map(color::from_linear).collect::<Vec<_>>()
-    };
-    let channels = (data.len() / (stored.0 as usize * stored.1 as usize).max(1)) as u8;
-    upright(Pixels { width: stored.0, height: stored.1, channels, data }, stored, bound, &[1])
-}
-
 /// Camera raw, through the preview JPEG it embeds (or, without one, the
 /// developed sensor data).  Neither is upright: the orientation is in the
 /// raw file's own tags.
@@ -778,33 +736,6 @@ pub(crate) mod tests {
         assert_eq!(width(), Ok(3));
         write(&[("maindoc.xml", 3)]);
         assert_eq!(width(), Err("it has no finished picture inside".to_owned()));
-    }
-
-    #[test]
-    fn high_dynamic_range() {
-        let dir = tempfile::tempdir().unwrap();
-        let (exr, hdr) = (dir.path().join("a.exr"), dir.path().join("a.hdr"));
-        // Black, mid-grey, near white, five times as bright; and half clear
-        // red, stored multiplied by its alpha.
-        let px = image::Rgba32FImage::from_fn(5, 1, |x, _| {
-            image::Rgba(
-                [
-                    [0.0, 0.0, 0.0, 1.0],
-                    [0.2159, 0.2159, 0.2159, 1.0],
-                    [0.8, 0.8, 0.8, 1.0],
-                    [5.0, 5.0, 5.0, 1.0],
-                    [0.107_95, 0.0, 0.0, 0.5],
-                ][x as usize],
-            )
-        });
-        px.save(&exr).unwrap();
-        let s = decode(&exr, Format::Hdr, 0, None).unwrap();
-        assert_eq!((s.full_size, s.pixels.channels), ((5, 1), 4));
-        assert_eq!(s.pixels.data, [0, 0, 0, 255, 128, 128, 128, 255, 231, 231, 231, 255, 255, 255, 255, 255, 128, 0, 0, 128]);
-        image::Rgb32FImage::from_pixel(8, 8, image::Rgb([0.25, 0.25, 0.25])).save(&hdr).unwrap();
-        let s = decode(&hdr, Format::Hdr, 0, Some((4, 4))).unwrap();
-        assert_eq!((s.full_size, s.pixels.width, s.pixels.channels), ((8, 8), 4, 3));
-        assert!(s.pixels.data.iter().all(|&v| v.abs_diff(137) < 2), "{:?}", s.pixels.data);
     }
 
     /// A JPEG XL file `name` in `dir` whose header claims 8256x5504, cut
