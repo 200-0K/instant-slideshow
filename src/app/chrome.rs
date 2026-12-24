@@ -14,6 +14,7 @@ use crate::media::format::{Category, filter_label};
 use crate::store::{self, SourceKind};
 
 use super::Cmd;
+use super::phone::Ask;
 use super::slides::{Img, Slide};
 use super::texture::Texture;
 use super::viewer::{Action, Viewer};
@@ -21,12 +22,12 @@ use super::viewer::{Action, Viewer};
 pub const BAR_HEIGHT: f32 = 38.0;
 const VIDEO_BAR_HEIGHT: f32 = 44.0;
 const SCRUBBER_HEIGHT: f32 = 64.0;
-const ACCENT: Color32 = Color32::from_rgb(90, 160, 255);
+pub const ACCENT: Color32 = Color32::from_rgb(90, 160, 255);
 /// A top bar narrower than this leaves the order and filter to the menu.
 const COMPACT_BAR: f32 = 800.0;
-/// Below this width (points) the top bar has no Previous, Next, Open, Delete
-/// and Undo buttons: the keys do all five, and the menu the last three.
-const BUTTONS_BAR: f32 = 520.0;
+/// Below this width (points) the top bar has no Previous, Next, Open, Phone,
+/// Delete and Undo buttons: the keys do them all, and the menu the last four.
+const BUTTONS_BAR: f32 = 556.0;
 /// Room kept between a message and the window's sides and foot.
 const MESSAGE_MARGIN: f32 = 12.0;
 
@@ -34,6 +35,8 @@ const MESSAGE_MARGIN: f32 = 12.0;
 #[derive(Clone, Copy, Default)]
 pub struct WinState {
     pub fullscreen: bool,
+    /// The phone view is on.
+    pub phone: bool,
 }
 
 impl Viewer {
@@ -258,6 +261,7 @@ impl Viewer {
                     self.duration_control(ui, out);
                     // Buttons for what the keys do, where there is room.
                     let buttons = inner.width() >= BUTTONS_BAR;
+                    let mut phone = false;
                     let mut act = |ui: &mut egui::Ui, icon, tip, enabled, action| {
                         if icon_button_enabled(ui, icon, tip, enabled) {
                             out.push(Cmd::View(action));
@@ -274,6 +278,9 @@ impl Viewer {
                         let tip = if cfg!(windows) { "Move to the Recycle Bin (Del)" } else { "Move to the Trash (Del)" };
                         act(ui, Icon::Delete, tip, self.nav.current.is_some(), Action::Delete);
                         ui.add_space(6.0);
+                        if icon_button(ui, Icon::Phone { on: win.phone }, "Play on phone (P)").clicked() {
+                            phone = true;
+                        }
                         act(ui, Icon::Open, "Open in the default app (O)", self.nav.current.is_some(), Action::OpenDefault);
                         ui.add_space(6.0);
                         act(ui, Icon::Next, "Next (Right arrow)", true, Action::Next);
@@ -282,6 +289,9 @@ impl Viewer {
                     act(ui, play, tip, true, Action::TogglePause);
                     if buttons {
                         act(ui, Icon::Prev, "Previous (Left arrow)", true, Action::Prev);
+                    }
+                    if phone {
+                        out.push(Cmd::Phone(Ask::Show));
                     }
                     ui.add_space(12.0);
                     self.title(ui);
@@ -412,6 +422,7 @@ impl Viewer {
         menu_item(ui, out, "Copy picture", "Ctrl+C", Cmd::View(Action::Copy));
         menu_item(ui, out, "Open in the default app", "O", Cmd::View(Action::OpenDefault));
         menu_item(ui, out, "Show in folder", "", Cmd::View(Action::Reveal));
+        menu_item(ui, out, "Play on phone…", "P", Cmd::Phone(Ask::Show));
         menu_item(ui, out, "Rotate", "R", Cmd::View(Action::Rotate(1)));
         ui.separator();
         menu_item(ui, out, "Delete", "Del", Cmd::View(Action::Delete));
@@ -667,6 +678,10 @@ pub enum Icon {
     Open,
     Delete,
     Undo,
+    /// A phone, with a dot while the phone view is on.
+    Phone {
+        on: bool,
+    },
 }
 
 /// A flat button with a drawn icon (crisp at any scale, no font needed).
@@ -811,6 +826,14 @@ pub fn paint_icon(p: &egui::Painter, icon: Icon, m: Pos2, c: Color32) {
             }));
             arc.push(m + vec2(-3.5, 6.0));
             p.line(arc, st);
+        }
+        Icon::Phone { on } => {
+            let body = Rect::from_min_max(m + vec2(-4.5, -7.5), m + vec2(4.5, 7.5));
+            p.rect_stroke(body, CornerRadius::same(2), st, egui::StrokeKind::Middle);
+            p.line_segment([m + vec2(-1.5, 5.0), m + vec2(1.5, 5.0)], st);
+            if on {
+                p.circle_filled(m + vec2(5.5, -6.5), 3.0, ACCENT);
+            }
         }
     }
 }

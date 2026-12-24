@@ -404,7 +404,8 @@
   // copied image addresses, where the token would hand out full access.
   // The page's own address keeps ?k=, as bookmarks and home-screen icons
   // need it.
-  const K = new URLSearchParams(location.search).get('k');
+  const params = new URLSearchParams(location.search);
+  const K = params.get('k');
   let tokenInUrls = !!K;
   const withK = (url) => (tokenInUrls ? url + (url.includes('?') ? '&' : '?') + 'k=' + encodeURIComponent(K) : url);
   const $ = (id) => document.getElementById(id);
@@ -470,9 +471,9 @@
   }
 
   // Said once, and taken back by the next request that gets through.
-  function unreachable() {
+  function unreachable(e) {
     if (bannerOffline) return;
-    showBanner("Can't reach the PC - retrying...", { sticky: true });
+    showBanner(e.off ? 'The phone view was turned off on the PC.' : "Can't reach the PC - retrying...", { sticky: true });
     bannerOffline = true;
   }
 
@@ -489,6 +490,13 @@
     } catch (e) {
       const err = new Error(e.name === 'TimeoutError' ? 'The PC did not answer' : "Can't reach the PC");
       err.offline = true;
+      throw err;
+    }
+    // Turned off in the app's window: as good as unreachable, until it is on
+    // again.
+    if (res.status === 423) {
+      const err = new Error('The phone view is off');
+      err.offline = err.off = true;
       throw err;
     }
     if (bannerOffline) {
@@ -643,12 +651,14 @@
   let recentsFailed = false;     // the banner shows a failed refresh
   async function loadRecents() {
     try {
-      renderRecents((await getJSON('/api/recents')).items || []);
+      const items = (await getJSON('/api/recents')).items || [];
+      renderRecents(items);
       if (recentsFailed) els.banner.hidden = true;
       recentsFailed = false;
+      return items;
     } catch (e) {
       if (e.offline) {
-        unreachable();
+        unreachable(e);
         return;
       }
       showBanner('Could not load recents: ' + e.message, { sticky: true });
@@ -1003,7 +1013,7 @@
       }
       // The PC is off, asleep or off the network: keep the slide (and its
       // timer) where it is, and try again until it answers.
-      unreachable();
+      unreachable(e);
       retryTimer = setTimeout(() => { if (seq === loadSeq) loadMedia(); }, 3000);
     };
     // The server's reason for a picture or video that did not load, or the
@@ -1532,7 +1542,13 @@
         tokenInUrls = !(await fetch('/api/recents', { cache: 'no-store' })).ok;
       } catch (e) { /* unreachable for now: keep it */ }
     }
-    loadRecents();
+    const items = await loadRecents();
+    // The link of the app's "Play on phone": straight to the slideshow that
+    // was on screen there.  Once: a reload or a bookmark shows the list.
+    if (!params.has('play') || !items) return;
+    history.replaceState(null, '', K ? '/?k=' + encodeURIComponent(K) : '/');
+    const item = items.find((i) => i.play);
+    if (item) openViewer(item);
   }
 
   setPathBar([HINT]);

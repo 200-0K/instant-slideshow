@@ -27,11 +27,8 @@ KEYS
   Esc             back
 
 ON YOUR PHONE
-  Play a folder on the computer once. Then open a terminal in this folder and
-  run
-      .\instant-slideshow.exe --serve      (Windows)
-      ./instant-slideshow --serve          (Linux)
-  and scan the code it shows, with the phone on the same Wi-Fi.
+  Press P in a slideshow, or "Play on phone" on the start screen, and scan the
+  code with the phone on the same Wi-Fi. Keep the app open while you watch.
 
 MORE
   Guide      https://github.com/200-0K/instant-slideshow/blob/HEAD/docs/USAGE.md

@@ -3,6 +3,16 @@
 What is new in each version. The files are on the
 [releases page](https://github.com/200-0K/instant-slideshow/releases).
 
+## 2.3.0
+
+Watch on your phone with one click.
+
+- **Play on phone.** Press the new phone button, or P, and scan the code on the screen with your phone's camera. The slideshow you were watching opens on the phone, at the same picture. No terminal needed: the start screen has the button too.
+- The phone and the computer must be on the same Wi-Fi, and the app must stay open while you watch. The computer stays awake meanwhile.
+- **Turn off** in the same panel shuts the phones out. Nothing is on the network until you press the button.
+
+Starting it from a terminal with `--serve` works as before.
+
 ## 2.2.0
 
 The app now opens Photoshop files, PDFs and more.

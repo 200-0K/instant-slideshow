@@ -74,10 +74,9 @@ Arch. Everything else works without it.
   <img src="docs/images/phone.png" width="80%" alt="Two phones showing the web view: the list of slideshows, and a mountain photo playing with buttons for slide time, sound, home and delete">
 </p>
 
-1. Play a folder on the computer once, so it is in the recent list.
-2. Open a terminal in the app's folder and run `.\instant-slideshow.exe --serve`
-   (on Linux, `./instant-slideshow --serve`).
-3. Scan the QR code with a phone on the same Wi-Fi, and pick a slideshow.
+1. While a slideshow plays, press the phone button in the top bar (or `P`).
+2. Scan the QR code with a phone on the same Wi-Fi. The slideshow opens there, at
+   the same picture.
 
 Anyone with that link can watch your recent slideshows and delete files from
 them, so only share it with people you trust.

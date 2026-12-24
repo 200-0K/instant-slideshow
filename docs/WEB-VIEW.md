@@ -5,7 +5,7 @@ tablet or computer on the same network. There is nothing to install on the
 phone, and nothing is uploaded: the pictures come straight from your computer.
 
 - [Start it](#start-it)
-- [Options](#options)
+- [Without the window](#without-the-window)
 - [On the phone](#on-the-phone)
 - [Who can see it](#who-can-see-it)
 - [What it shows, and how](#what-it-shows-and-how)
@@ -13,8 +13,34 @@ phone, and nothing is uploaded: the pictures come straight from your computer.
 
 ## Start it
 
-The page offers the slideshows in the app's Recent list, so play a folder on the
-computer once first. Then, in a terminal:
+1. In a slideshow, press the phone button in the top bar, or `P`. On the start
+   screen, press **Play on phone…**.
+2. With the phone on the same network, point its camera at the QR code and open
+   the link. Or type the link that is shown beside it.
+
+<p align="center">
+  <img src="images/play-on-phone.png" width="80%" alt="The app's Play on your phone panel: a QR code, the link, and buttons to copy the link and to turn the phone view off">
+</p>
+
+The slideshow opens on the phone at the picture that was on the screen, and the
+computer stays paused there. If no phone comes, it goes on when you close the
+panel. From the start screen, pick one of your recent slideshows on the phone.
+(Of two with the same name, each shows the folder it is in.)
+
+The phone view stays on, with a blue dot on the button, until you press **Turn
+off** in the panel or close the app. The computer does not go to sleep while a
+phone is watching. Nothing listens on the network before you first press the
+button.
+
+If your computer is on several networks, the panel lets you choose one. The home
+network (Wi-Fi or Ethernet) comes first, even when a VPN holds the default route.
+Tailscale and ZeroTier addresses follow. VPN tunnels and virtual adapters (WSL,
+Hyper-V, Docker) are left out.
+
+## Without the window
+
+The web view also runs by itself, on a computer without a screen, say. In a
+terminal:
 
 ```
 instant-slideshow --serve
@@ -26,16 +52,9 @@ at the end of its target: it then opens a console window for the server, and
 closing that window stops it. In a terminal, Ctrl+C stops it.
 
 The server prints a link such as `http://192.168.1.20:8765/?k=…` and, in a
-terminal, a QR code of it. Scan the code with the phone's camera, or type the
-link, with the phone on the same network. Then pick a slideshow. (Of two with
-the same name, each shows the folder it is in.)
-
-If your computer is on several networks, there are several links. The home
-network (Wi-Fi or Ethernet) comes first, even when a VPN holds the default
-route. Tailscale and ZeroTier addresses follow. VPN tunnels and virtual adapters
-(WSL, Hyper-V, Docker) are only named.
-
-## Options
+terminal, a QR code of it. On several networks there are several links. The page
+offers the slideshows in the app's Recent list, so play a folder in the app once
+first.
 
 ```
 instant-slideshow --serve [--port 8765] [--host 0.0.0.0] [--token SECRET]
@@ -75,11 +94,12 @@ list, so share it only with devices you trust.
 
 - The secret in the link (its token) is created once and kept in `web_token.txt`
   next to the [settings](SETTINGS.md), so bookmarks keep working. To lock out
-  everyone who has the old link, delete that file and start the server again.
+  everyone who has the old link, delete that file and start the app, or the
+  server, again.
 - The addresses of pictures opened from the page do not contain the token.
 - The link is plain `http`, not encrypted. That is fine on your own network;
   don't use it on a café's Wi-Fi, and don't open the port to the internet.
-- `--host 127.0.0.1` keeps the web view to this computer.
+- With `--serve`, `--host 127.0.0.1` keeps the web view to this computer.
 
 ## What it shows, and how
 
@@ -99,9 +119,12 @@ list, so share it only with devices you trust.
 
 - Check that both are on the same network. Guest Wi-Fi often keeps devices apart,
   and so does mobile data.
+- Keep the app open on the computer, and the computer awake.
 - Let the app through the computer's firewall. Windows may ask the first time:
-  allow private networks.
-- "Could not listen" means that the port is taken, perhaps by another copy that
+  choose Allow. If you chose Cancel, search the Start menu for "Allow an app
+  through Windows Firewall" and tick Instant Slideshow there, for private and
+  public networks: Windows counts many home networks as public.
+- "Could not listen" (with `--serve`) means that the port is taken, perhaps by another copy that
   is already serving. Close it, or choose another with `--port`.
-- "Forbidden" means that the link lost its token. Open the whole link the server
-  printed, with the part after `?k=`.
+- "Forbidden" means that the link lost its token. Open the whole link shown on
+  the computer, with the part after `?k=`.

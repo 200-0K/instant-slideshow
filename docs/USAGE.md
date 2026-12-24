@@ -111,7 +111,7 @@ continues the most recent slideshow.
 | `--no-recursive`, `--recursive` | Only the folder itself, or its subfolders too. |
 | `--last` | Continue the most recent slideshow (in another order with `-s`). |
 | `--import FILE` | Import sessions from the old Python version's `recents.json`. |
-| `--serve` | Start the web view instead of the window. It has its own options, `--port`, `--host` and `--token`: see [the web view](WEB-VIEW.md). |
+| `--serve` | Start the web view without the window. It has its own options, `--port`, `--host` and `--token`: see [the web view](WEB-VIEW.md). |
 | `-h, --help` and `-V, --version` | Help, and the version. |
 
 ## What it can play from
@@ -211,8 +211,9 @@ Rename yours to `.mpg` and `.m2ts` and they play.
 | Delete, Ctrl+Z | Move to the Recycle Bin or Trash; undo |
 | Ctrl+C | Copy the picture (for a video, its path) |
 | `O` | Open the file in its default app (Photos, say); the slideshow pauses |
+| `P` | [Play on a phone](WEB-VIEW.md): shows a code to scan |
 | `F`, F11, double-click on the top bar | Fullscreen, and leave it; the slide stays as it was, a video included |
-| Esc | Close the scrubber or a menu, leave fullscreen, or go back to the start screen |
+| Esc | Close the scrubber, a menu or the phone's code, leave fullscreen, or go back to the start screen |
 | Ctrl+O | Start screen |
 | Ctrl+Q, Ctrl+W | Quit |
 
@@ -235,12 +236,13 @@ On the bar are:
 - a button back to the start screen;
 - Previous, Play or Pause, and Next;
 - open the file in its default app;
+- play on a phone, with a blue dot while [the phone view](WEB-VIEW.md) is on;
 - Delete (to the Recycle Bin or Trash), and Undo, which lights up when there is
   a delete to undo;
 - the slide time: click it for a choice, or scroll over it;
 - the order, and what to show;
 - a menu: Start screen, Jump to, Include subfolders, Copy picture, Open in the
-  default app, Show in folder, Rotate, Delete and Undo.
+  default app, Show in folder, Play on phone, Rotate, Delete and Undo.
 
 In a window too narrow for all of them, Previous and Next make way (the keys
 still work), and the order and what to show move into the menu.

@@ -32,7 +32,8 @@ src/
     mpv.rs           libmpv bindings, loaded at run time
   app/               the desktop window (winit + glutin + glow + egui)
     mod.rs           event loop: sleeps until input, a result or a deadline
-    awake.rs         keeps the display on while a slideshow plays
+    awake.rs         keeps the display on while a slideshow plays, and the
+                     computer while a phone watches
     gfx.rs           window, GL context, egui integration
     viewer.rs        the slideshow: navigation, prefetch, timer, actions
     slides.rs        byte-budgeted cache of decoded stills; animation players
@@ -40,13 +41,14 @@ src/
     chrome.rs        drawing: the slide, fading controls, seek bar, scrubber
     picker.rs        the start screen
     updates.rs       updates as the start screen shows them
+    phone.rs         "Play on phone": the web view in the app, its QR code
     place.rs         where the window opens; its place, saved
     source.rs        opening a folder, list or file as a session
     handoff.rs       Windows: one window for Explorer's several launches
     ops.rs           blocking file operations on their own thread
     texture.rs       GPU textures, freed only between frames
     bench.rs         scripted runs for BENCHMARKS.md (hidden --bench)
-  serve.rs           --serve: tiny_http server for assets/web_ui.html
+  serve.rs           the web view: tiny_http server for assets/web_ui.html
   serve/banner.rs    what --serve prints: links by reach, QR code
 build.rs             the Windows exe's icon and name (assets/icon.ico)
 assets/logo/         the logo's drawings; icon.ico and icon.png are made from
@@ -322,6 +324,14 @@ request, so a client that stops reading (a paused video, a phone that left
 the network) or a decoder that panics holds up only its own request. It
 builds each session's playlist with the same collection code as the window,
 so positions mean the same file in both.
+
+`--serve` runs it alone. "Play on phone" runs it inside the app
+(`serve::PhoneView`, `app/phone.rs`): started by the first press, on the first
+free port from 8765, and kept until the app ends. Turned off, it answers
+everything with 423, which the page shows and waits out: tiny_http leaves
+requests on open connections hanging once its server is gone. The link's `play`
+opens what was on screen, which the recent list marks, so the QR code holds no
+path. The page then drops it from its address, so a bookmark shows the list.
 
 - **Addressing.** Slides are addressed as session + position, and their
   pictures and videos as session + build + file id, never by path, so a URL

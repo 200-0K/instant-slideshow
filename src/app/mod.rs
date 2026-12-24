@@ -12,6 +12,7 @@ pub mod chrome;
 mod gfx;
 pub mod handoff;
 pub(crate) mod ops;
+mod phone;
 mod picker;
 mod place;
 mod slides;
@@ -39,9 +40,11 @@ use crate::collection::Sort;
 use crate::media::loader::Wake;
 use crate::store::{Session, Settings, State, Store, WindowPlace};
 
+use awake::Need;
 use bench::Bench;
 use chrome::WinState;
 use gfx::Gfx;
+use phone::Phone;
 use picker::Picker;
 use updates::Updates;
 use viewer::{Action, Deleted, MAX_UNDO, Viewer};
@@ -79,6 +82,7 @@ pub enum Cmd {
     /// Play the folder on screen with or without its subfolders.
     Subfolders(bool),
     Update(updates::Ask),
+    Phone(phone::Ask),
 }
 
 /// How the app was asked to start.
@@ -180,6 +184,7 @@ pub struct App {
     screen: Screen,
     picker: Picker,
     updates: Updates,
+    phone: Phone,
     /// Start the program again after this: it was updated.
     restart: bool,
     modifiers: ModifiersState,
@@ -362,6 +367,7 @@ impl App {
             screen: Screen::Picker,
             picker: Picker::default(),
             updates,
+            phone: Phone::default(),
             restart: false,
             modifiers: ModifiersState::empty(),
             cursor: None,
@@ -528,6 +534,7 @@ impl App {
 
     /// Save the slideshow's position and free its textures.
     fn leave_viewer(&mut self) {
+        self.phone.close();
         if let Screen::Viewer(mut v) = std::mem::replace(&mut self.screen, Screen::Picker) {
             v.session_dirty = true;
             self.checkpoint(&mut v);
@@ -836,19 +843,26 @@ impl App {
     fn draw(&mut self, event_loop: &ActiveEventLoop) {
         let Some(gfx) = &mut self.gfx else { return };
         let mut cmds = Vec::new();
-        let win = WinState { fullscreen: gfx.window.fullscreen().is_some() };
+        let win = WinState { fullscreen: gfx.window.fullscreen().is_some(), phone: self.phone.is_on() };
         let mut picture = false;
         let menu = egui::Popup::is_any_open(&gfx.egui);
+        let phone = &mut self.phone;
         let out = match &mut self.screen {
             Screen::Viewer(v) => {
                 v.prepare(gfx);
-                let out = gfx.frame(|ui| v.ui(ui, &mut cmds, win));
+                let out = gfx.frame(|ui| {
+                    v.ui(ui, &mut cmds, win);
+                    phone.ui(ui.ctx(), &mut cmds);
+                });
                 picture = v.slide().is_some_and(|s| v.shown_at.is_some() && v.has_picture(s));
                 out
             }
             Screen::Picker => {
                 let (picker, state, updates) = (&mut self.picker, &mut self.state, &self.updates.status);
-                gfx.frame(|ui| picker.ui(ui, state, updates, &mut cmds, win.fullscreen))
+                gfx.frame(|ui| {
+                    picker.ui(ui, state, updates, &mut cmds, win);
+                    phone.ui(ui.ctx(), &mut cmds);
+                })
             }
         };
         // A click closed the menu or list that was open.
@@ -972,7 +986,49 @@ impl App {
                 self.updates.ask(ask);
                 self.redraw();
             }
+            Cmd::Phone(ask) => {
+                self.ask_phone(ask);
+                self.redraw();
+            }
         }
+    }
+
+    fn ask_phone(&mut self, ask: phone::Ask) {
+        let go_on = match ask {
+            phone::Ask::Show => return self.play_on_phone(),
+            phone::Ask::Network(at) => return self.phone.network(at),
+            phone::Ask::CopyLink => return self.phone.copy_link(),
+            phone::Ask::Close => self.phone.close(),
+            phone::Ask::TurnOff => {
+                let go_on = self.phone.close();
+                self.phone.turn_off();
+                go_on
+            }
+        };
+        if go_on && let Screen::Viewer(v) = &mut self.screen {
+            v.set_paused(false, Instant::now());
+        }
+    }
+
+    /// Show the link that plays the slideshow on screen on a phone, from the
+    /// same picture.  It pauses here, and goes on if no phone takes over.
+    fn play_on_phone(&mut self) {
+        if self.phone.panel_open() {
+            return;
+        }
+        let mut playing = None;
+        let mut save = None;
+        if let Screen::Viewer(v) = &mut self.screen {
+            let paused = !v.paused;
+            v.set_paused(true, Instant::now());
+            save = v.checkpoint();
+            let s = &v.session;
+            playing = Some(phone::Playing { name: s.name(), source: s.source.clone(), sort: s.sort, paused });
+        }
+        if let Some((base, s)) = save {
+            self.save_progress(base, s);
+        }
+        self.phone.show(self.store.as_ref(), playing, self.wake.clone());
     }
 
     fn on_key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
@@ -997,6 +1053,10 @@ impl App {
             if !repeat {
                 self.run(c, event_loop);
             }
+            return;
+        }
+        // Over a panel the keys are the panel's: Tab and Enter, in egui.
+        if self.phone.panel_open() {
             return;
         }
         let Screen::Viewer(_) = self.screen else {
@@ -1034,6 +1094,10 @@ impl App {
                 (Some('r'), false) => Some(Action::Rotate(if shift { -1 } else { 1 })),
                 (Some('m'), false) => Some(Action::Mute),
                 (Some('o'), false) if !repeat => Some(Action::OpenDefault),
+                (Some('p'), false) if !repeat => {
+                    self.run(Cmd::Phone(phone::Ask::Show), event_loop);
+                    None
+                }
                 (Some('['), false) => Some(Action::Duration(-1)),
                 (Some(']'), false) => Some(Action::Duration(1)),
                 (Some('g'), false) if !repeat => Some(Action::ToggleScrubber),
@@ -1050,7 +1114,7 @@ impl App {
     }
 
     /// What Esc does: it steps back one level.  An open menu closes first
-    /// (egui does that), then the scrubber, then fullscreen, and then the
+    /// (egui does that), then the phone's panel, the scrubber, then fullscreen, and then the
     /// slideshow, back to the start screen.
     fn escape(&self) -> Option<Cmd> {
         let g = self.gfx.as_ref()?;
@@ -1060,6 +1124,8 @@ impl App {
         };
         if egui::Popup::is_any_open(&g.egui) {
             None
+        } else if self.phone.panel_open() {
+            Some(Cmd::Phone(phone::Ask::Close))
         } else if viewer.is_some_and(|v| v.scrubber) {
             Some(Cmd::View(Action::ToggleScrubber))
         } else if g.window.fullscreen().is_some() {
@@ -1106,8 +1172,10 @@ impl App {
 
     /// The viewer's keys work whatever egui thinks: it has no text fields,
     /// and Tab or an arrow key in a menu would otherwise take the keyboard.
+    /// So does Esc in the phone's panel, wherever it is open.
     fn keys_are_ours(&self) -> bool {
-        matches!(self.screen, Screen::Viewer(_)) && !self.gfx.as_ref().is_some_and(|g| g.egui.text_edit_focused())
+        (matches!(self.screen, Screen::Viewer(_)) || self.phone.panel_open())
+            && !self.gfx.as_ref().is_some_and(|g| g.egui.text_edit_focused())
     }
 
     fn viewer(&mut self) -> Option<&mut Viewer> {
@@ -1333,7 +1401,7 @@ fn tap_action(x: f32, width: f32, chrome: bool) -> Option<Action> {
 /// pointer: another screen, fullscreen, the row taken off the list (the
 /// next moves up into its place), the slide deleted (the next comes up
 /// under the Delete button), the file opened in another app (once is
-/// enough), the scrubber shown or closed, or an update begun (its Cancel
+/// enough), the scrubber or the phone's panel shown or closed, or an update begun (its Cancel
 /// button is where Update was).  A button
 /// that stays where it is keeps its burst: a double-click on Pause pauses
 /// and plays again.
@@ -1345,6 +1413,7 @@ fn takes_away(cmd: &Cmd) -> Option<bool> {
         | Cmd::Restart(_)
         | Cmd::Forget(_)
         | Cmd::Update(_)
+        | Cmd::Phone(phone::Ask::Show | phone::Ask::Close | phone::Ask::TurnOff)
         | Cmd::View(Action::ToggleScrubber | Action::Delete | Action::OpenDefault) => Some(false),
         _ => None,
     }
@@ -1505,7 +1574,13 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Wake => self.woken.store(false, Ordering::Release),
+            UserEvent::Wake => {
+                self.woken.store(false, Ordering::Release);
+                // Its panel says when a phone has come.
+                if self.phone.panel_open() {
+                    self.redraw();
+                }
+            }
             UserEvent::Quit => {
                 log::info!("asked to quit");
                 self.quit(event_loop);
@@ -1649,7 +1724,7 @@ impl ApplicationHandler<UserEvent> for App {
                 deadline = Some(deadline.map_or(d, |x| x.min(d)));
             }
             // Hide the pointer with the chrome, over the picture.
-            let hide = v.chrome_alpha(now) == 0.0 && self.cursor.is_some() && self.panning.is_none();
+            let hide = v.chrome_alpha(now) == 0.0 && !self.phone.panel_open() && self.cursor.is_some() && self.panning.is_none();
             if hide != self.cursor_hidden
                 && let Some(g) = &self.gfx
             {
@@ -1701,7 +1776,14 @@ impl ApplicationHandler<UserEvent> for App {
                 self.run(Cmd::View(a), event_loop);
             }
         }
-        self.awake.set(matches!(&self.screen, Screen::Viewer(v) if !v.paused) && !self.minimized);
+        // What is played here needs the display, and a phone only the computer.
+        self.awake.set(if matches!(&self.screen, Screen::Viewer(v) if !v.paused) && !self.minimized {
+            Need::Display
+        } else if self.phone.watched() {
+            Need::System
+        } else {
+            Need::Nothing
+        });
         self.deadline = deadline;
         // A deadline already passed wakes the loop at once, and `due` draws.
         event_loop.set_control_flow(match deadline.into_iter().chain(wake).min() {

@@ -1,5 +1,6 @@
-//! LAN web view (`--serve`): browse and play the desktop's slideshows from a
-//! phone or tablet on the same network.
+//! LAN web view: browse and play the desktop's slideshows from a phone or
+//! tablet on the same network.  `--serve` runs it by itself, and the
+//! window's "Play on phone" inside the app (`PhoneView`).
 //!
 //! - Every data request needs the secret token (from `?k=`, the
 //!   `X-Auth-Token` header, or the cookie the page sets).  It is generated
@@ -27,7 +28,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::net::IpAddr;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -42,6 +43,7 @@ use crate::app::ops;
 use crate::collection::{Collection, Sort};
 use crate::media::anim;
 use crate::media::format::Format;
+use crate::media::loader::Wake;
 use crate::media::pdf;
 use crate::media::still::{self, Go};
 use crate::media::turn::BigTurn;
@@ -50,6 +52,9 @@ use crate::store::{self, Session, Settings, SourceKind, Store};
 mod banner;
 
 pub const DEFAULT_PORT: u16 = 8765;
+/// The window tries this many ports from there: a `--serve` may have the
+/// first.
+const PORTS: u16 = 10;
 const COOKIE: &str = "istk";
 const MAX_BODY: usize = 1 << 20;
 const MAX_PLAYLISTS: usize = 8;
@@ -81,6 +86,9 @@ const FILES: [(&str, &[u8], &str); 3] = [
     ("/keepawake.mp4", include_bytes!("../assets/keepawake.mp4"), "video/mp4"),
     ("/keepawake.webm", include_bytes!("../assets/keepawake.webm"), "video/webm"),
 ];
+/// The answer to everything while the window has the phone view off.  The
+/// page knows its status, 423, and goes on once it is on again.
+const TURNED_OFF: &str = "The phone view is off. In Instant Slideshow on the computer, press \"Play on phone\".";
 const FORBIDDEN: &str = "forbidden - open the full URL printed by the server (it contains your token)";
 /// The answer to a request made against an older playlist (409).
 const CHANGED: &str = "the slideshow changed since it was loaded; reload it and try again";
@@ -117,7 +125,7 @@ pub struct Options {
 
 /// Serve until the process is stopped.
 pub fn run(store: Store, opts: Options) -> Result<(), String> {
-    let key_file = store.path().with_file_name("web_token.txt");
+    let key_file = key_file(&store);
     let (token, token_file) = match opts.token {
         Some(t) if valid_token(&t) => (t, None),
         Some(_) => return Err("--token may only use the characters A-Z a-z 0-9 - _ . ~".into()),
@@ -126,17 +134,118 @@ pub fn run(store: Store, opts: Options) -> Result<(), String> {
     let server = Server::http((opts.host.as_str(), opts.port))
         .map_err(|e| format!("Could not listen on {}:{}: {e} (is another copy already serving?)", opts.host, opts.port))?;
     banner::print(&banner::Facts { host: &opts.host, port: opts.port, token: &token, state: store.path(), token_file });
+    Err(answer(&server, &Arc::new(Shared::new(store, token))))
+}
 
-    let shared = Arc::new(Shared { store, token, playlists: Mutex::new(VecDeque::new()), deleted: Mutex::new(VecDeque::new()) });
+/// Answer requests until the server fails, and say why it did.
+fn answer(server: &Server, shared: &Arc<Shared>) -> String {
     // tiny_http already runs a thread per connection, so this at most
     // doubles them.  A panic ends only its own request, which tiny_http then
     // answers with a 500.
     loop {
-        let req = server.recv().map_err(|e| format!("The server stopped: {e}"))?;
+        let req = match server.recv() {
+            Ok(req) => req,
+            Err(e) => return format!("The server stopped: {e}"),
+        };
         let shared = shared.clone();
         if let Err(e) = std::thread::Builder::new().name("http".into()).spawn(move || handle(&shared, req)) {
             log::error!("could not start a thread for a request: {e}");
         }
+    }
+}
+
+/// Where the link's secret is kept.
+fn key_file(store: &Store) -> PathBuf {
+    store.path().with_file_name("web_token.txt")
+}
+
+/// The web view inside the app, for the window's "Play on phone".  Once
+/// started it keeps its port until the app ends; turned off, it only says
+/// so to who asks.
+pub struct PhoneView {
+    shared: Arc<Shared>,
+    port: u16,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// A link to the web view, and the network a phone must be on to open it
+/// (its adapter's name).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub url: String,
+    pub network: String,
+}
+
+impl PhoneView {
+    pub fn start(store: Store) -> Result<PhoneView, String> {
+        PhoneView::start_on(store, "0.0.0.0", DEFAULT_PORT..DEFAULT_PORT + PORTS)
+    }
+
+    /// Listen on the first of `ports` that is free.
+    fn start_on(store: Store, host: &str, ports: std::ops::Range<u16>) -> Result<PhoneView, String> {
+        let mut why = String::new();
+        let bound = ports.into_iter().find_map(|port| match Server::http((host, port)) {
+            Ok(server) => Some((server, port)),
+            Err(e) => {
+                log::info!("port {port}: {e}");
+                why = e.to_string();
+                None
+            }
+        });
+        let (server, port) = bound.ok_or_else(|| format!("Could not start the phone view: {why}"))?;
+        let token = token_from(&key_file(&store));
+        let shared = Arc::new(Shared::new(store, token));
+        let run = {
+            let shared = shared.clone();
+            move || {
+                let why = answer(&server, &shared);
+                log::error!("phone view: {why}");
+            }
+        };
+        let thread =
+            std::thread::Builder::new().name("phone-view".into()).spawn(run).map_err(|e| format!("Could not start the phone view: {e}"))?;
+        log::info!("phone view on port {port}");
+        Ok(PhoneView { shared, port, thread })
+    }
+
+    /// It answers phones.
+    pub fn is_on(&self) -> bool {
+        !self.failed() && !self.shared.window.off.load(Ordering::Acquire)
+    }
+
+    /// Its server ended by itself: only a new one helps.
+    pub fn failed(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    /// Turn it on, for links that open the slideshow `play` (its source and
+    /// order), or the list.  `news` is called once, when a phone comes.
+    pub fn turn_on(&self, play: Option<(PathBuf, Sort)>, news: Wake) {
+        let w = &self.shared.window;
+        *lock(&w.play) = play;
+        *lock(&w.news) = Some(news);
+        w.off.store(false, Ordering::Release);
+    }
+
+    pub fn turn_off(&self) {
+        self.shared.window.off.store(true, Ordering::Release);
+        log::info!("phone view off");
+    }
+
+    /// When a phone last asked for something.
+    pub fn asked(&self) -> Option<Instant> {
+        *lock(&self.shared.window.asked)
+    }
+
+    /// The links to it, the likeliest network's first; none while the
+    /// computer is on no network.
+    pub fn links(&self) -> Vec<Link> {
+        let play = lock(&self.shared.window.play).is_some();
+        let link = |n: banner::Network| {
+            let url = banner::link(&n.address, self.port, &self.shared.token) + if play { "&play" } else { "" };
+            Link { url, network: n.name }
+        };
+        banner::networks().shown.into_iter().map(link).collect()
     }
 }
 
@@ -149,6 +258,35 @@ struct Shared {
     playlists: Mutex<VecDeque<(PlaylistKey, Slot)>>,
     /// The latest deletes, oldest first, for undo.
     deleted: Mutex<VecDeque<Deleted>>,
+    window: Window,
+}
+
+impl Shared {
+    fn new(store: Store, token: String) -> Shared {
+        Shared { store, token, playlists: Mutex::default(), deleted: Mutex::default(), window: Window::default() }
+    }
+}
+
+/// What the window and the web view it runs tell each other (see
+/// `PhoneView`).  `--serve` leaves it as it is.
+#[derive(Default)]
+struct Window {
+    off: AtomicBool,
+    /// What a link with `play` opens: the slideshow that was on screen.
+    play: Mutex<Option<(PathBuf, Sort)>>,
+    /// When a phone last asked for something.
+    asked: Mutex<Option<Instant>>,
+    /// Tells the window of the next phone that does.
+    news: Mutex<Option<Wake>>,
+}
+
+impl Window {
+    fn note_request(&self) {
+        *lock(&self.asked) = Some(Instant::now());
+        if let Some(news) = lock(&self.news).take() {
+            news();
+        }
+    }
 }
 
 type Slot = Arc<Mutex<Option<Playlist>>>;
@@ -200,6 +338,9 @@ fn handle(shared: &Shared, mut req: Request) {
 }
 
 fn route(shared: &Shared, req: &mut Request, path: &str, query: &Args) -> Result<Reply, ApiError> {
+    if shared.window.off.load(Ordering::Acquire) {
+        return if path == "/" { Ok(bytes_reply(423, TURNED_OFF.into(), "text/plain; charset=utf-8")) } else { Err(api(423, TURNED_OFF)) };
+    }
     match (req.method(), path) {
         (Method::Get, "/") => Ok(page(shared, query)),
         (Method::Get, p) if p.starts_with("/api/") => {
@@ -312,7 +453,11 @@ fn authorize(shared: &Shared, req: &Request, query: &Args) -> Result<(), ApiErro
             candidates.extend(h.value.as_str().split(';').filter_map(|part| part.trim().strip_prefix(COOKIE)?.strip_prefix('=')));
         }
     }
-    if candidates.iter().any(|c| same_token(c, &shared.token)) { Ok(()) } else { Err(api(403, FORBIDDEN)) }
+    if !candidates.iter().any(|c| same_token(c, &shared.token)) {
+        return Err(api(403, FORBIDDEN));
+    }
+    shared.window.note_request();
+    Ok(())
 }
 
 /// Refuse a POST that another site's page could have sent with this
@@ -788,6 +933,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // --- API -----------------------------------------------------------------------
 
 fn recents(shared: &Shared) -> Result<Reply, ApiError> {
+    let play = lock(&shared.window.play).clone();
     let items: Vec<Value> = shared
         .store
         .load()
@@ -808,6 +954,8 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
                 "kind": s.kind,
                 "details": details,
                 "exists": exists,
+                // What a link with `play` opens.
+                "play": play.as_ref().is_some_and(|(source, sort)| *source == s.source && *sort == s.sort),
             })
         })
         .collect();
@@ -1936,7 +2084,70 @@ mod tests {
         }
         let store = Store::new(dir.join("cfg").join("state.json"));
         store.edit(|st| st.upsert(Session::new(photos.clone(), SourceKind::Folder, Sort::Name, 5.0, false)));
-        (Shared { store, token: String::new(), playlists: Mutex::default(), deleted: Mutex::default() }, photos)
+        (Shared::new(store, String::new()), photos)
+    }
+
+    /// The status and body of a GET for `path` on `port` of this computer.
+    fn get(port: u16, path: &str) -> (u16, String) {
+        use std::io::Write as _;
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(c, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut all = String::new();
+        c.read_to_string(&mut all).unwrap();
+        let (head, body) = all.split_once("\r\n\r\n").unwrap();
+        (head.split(' ').nth(1).unwrap().parse().unwrap(), body.to_owned())
+    }
+
+    #[test]
+    fn the_window_turns_the_phone_view_on_and_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg"]);
+        let other = Session::new(dir.path().join("other"), SourceKind::Folder, Sort::Name, 5.0, false);
+        shared.store.edit(|st| st.upsert(other));
+        // The first port is taken: the next free one serves.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let first = taken.local_addr().unwrap().port();
+        let view = PhoneView::start_on(shared.store.clone(), "127.0.0.1", first..first.saturating_add(50)).unwrap();
+        assert_ne!(view.port, first);
+        assert!(view.is_on() && !view.failed());
+
+        let came = Arc::new(AtomicU64::new(0));
+        let news: Wake = {
+            let came = came.clone();
+            Arc::new(move || {
+                came.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        view.turn_on(Some((photos.clone(), Sort::Name)), news.clone());
+        // Strangers do not count as a phone that came.
+        assert_eq!(get(view.port, "/api/recents").0, 403);
+        assert!(view.asked().is_none());
+        assert_eq!(came.load(Ordering::SeqCst), 0);
+        let list = format!("/api/recents?k={}", view.shared.token);
+        let playing = |port| {
+            let (status, body) = get(port, &list);
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let items = v["items"].as_array().unwrap().clone();
+            assert_eq!(items.len(), 2);
+            items.into_iter().filter(|i| i["play"] == true).map(|i| i["name"].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(playing(view.port), ["photos"]);
+        assert_eq!(playing(view.port), ["photos"]);
+        assert!(view.asked().is_some());
+        assert_eq!(came.load(Ordering::SeqCst), 1, "told once");
+
+        view.turn_off();
+        assert!(!view.is_on() && !view.failed());
+        assert_eq!(get(view.port, &list).0, 423);
+        assert_eq!(get(view.port, "/").0, 423);
+
+        // On again from the start screen: nothing to open by itself.
+        view.turn_on(None, news);
+        assert!(view.is_on());
+        assert_eq!(playing(view.port), [] as [&str; 0]);
+        assert_eq!(came.load(Ordering::SeqCst), 2);
+        assert_eq!(get(view.port, "/").0, 200);
     }
 
     /// An API call's status and JSON answer.

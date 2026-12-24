@@ -23,12 +23,22 @@ pub(super) struct Facts<'a> {
 pub(super) fn print(facts: &Facts) {
     let out = Out::detect();
     let found = if facts.host == "0.0.0.0" || facts.host == "::" {
-        sort(lan_hosts(), default_route())
+        networks()
     } else {
         let address = if facts.host.contains(':') { format!("[{}]", facts.host) } else { facts.host.to_owned() };
         Found { shown: vec![Network { address, name: String::new() }], left_out: Vec::new() }
     };
     print!("{}", text(facts, &out, &found));
+}
+
+/// The networks this computer is on, for a server on all of them.
+pub(super) fn networks() -> Found {
+    sort(lan_hosts(), default_route())
+}
+
+/// The address of the page, with the token that opens it.
+pub(super) fn link(address: &str, port: u16, token: &str) -> String {
+    format!("http://{address}:{port}/?k={token}")
 }
 
 /// How far phones are likely to reach an address, nearest first.
@@ -44,14 +54,14 @@ enum Reach {
     Virtual,
 }
 
-struct Network {
-    address: String,
-    name: String,
+pub(super) struct Network {
+    pub address: String,
+    pub name: String,
 }
 
 /// The addresses to list, likeliest first, and those left out.
-struct Found {
-    shown: Vec<Network>,
+pub(super) struct Found {
+    pub shown: Vec<Network>,
     /// Their adapters' names.
     left_out: Vec<String>,
 }
@@ -168,7 +178,7 @@ fn ansi() -> bool {
 }
 
 fn text(f: &Facts, out: &Out, found: &Found) -> String {
-    let link = |address: &str| format!("http://{address}:{}/?k={}", f.port, f.token);
+    let link = |address: &str| link(address, f.port, f.token);
     let mut s = String::new();
     if out.colour {
         // The console window's title.
