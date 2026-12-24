@@ -86,12 +86,12 @@ instant-slideshow --serve [--port 8765] [--host 0.0.0.0] [--token SECRET]
 - **Sound:** the speaker button (or `M`) turns video sound on or off. Browsers
   start videos with sound only after a tap, so a video may start muted until you
   tap the speaker.
-- **Delete** (unless you turned it off in the app): the trash button moves the slide's file to the computer's Recycle
-  Bin or Trash. The message that follows has an Undo button and, after an undo,
-  one for the delete before (except when the server runs on macOS, where it asks
-  first instead). An undo that fails while the file is still in the trash offers
-  Retry. A file that was already gone (deleted on the PC, say) just leaves the
-  slideshow.
+- **Delete** (unless you turned it off in the app): the trash button moves the
+  slide's file to the computer's Recycle Bin or Trash. The message that follows
+  has an Undo button and, after an undo, one for the delete before (except when
+  the server runs on macOS, where it asks first instead). An undo that fails
+  while the file is still in the trash offers Retry. A file that was already gone
+  (deleted on the PC, say) just leaves the slideshow.
 - **Open image:** the picture button opens the file by itself.
 
 On a computer, the arrow keys, Space and Esc work as in the app.
@@ -106,9 +106,9 @@ their files** unless you turn that off, so share it only with devices you trust.
 
 - The secret in the link (its token) is created once and kept in `web_token.txt`
   next to the [settings](SETTINGS.md), so bookmarks keep working. To lock out
-  everyone who has the old link, press **New link** in the panel. A `--serve`
-  that is running keeps the old one until you start it again. Without the
-  window, delete that file and start the server again.
+  everyone who has the old link, press **New link** in the panel. It counts for
+  every open window and a running `--serve` too. Without the window, delete that
+  file and start the server again.
 - The addresses of pictures opened from the page do not contain the token.
 - The link is plain `http`, not encrypted. That is fine on your own network;
   don't use it on a café's Wi-Fi, and don't open the port to the internet.

@@ -517,7 +517,7 @@
         showBanner('This slideshow was removed from the recent list on the PC.', { sticky: true });
       }
       // 403: the PC has a new link.  The list says so.
-      if (res.status === 403 && viewerOpen && url !== '/api/delete') closeViewer();
+      if (res.status === 403 && viewerOpen) closeViewer();
       const err = new Error((data && data.error) || ('HTTP ' + res.status));
       err.status = res.status;
       throw err;
@@ -1509,7 +1509,8 @@
     if (!state.id || !state.total) return null;
     const duration = state.durationMs / 1000;
     const key = [state.id, state.sort, state.version, state.index, state.page, duration].join('|');
-    if (key === lastSent && keepalive) return null;
+    const still = key === lastSent;
+    if (still && keepalive) return null;
     lastSent = key;
     // No version: the save is kept even if the mapping just moved on (the
     // server would otherwise refuse it).  It names the file on screen, which
@@ -1522,6 +1523,7 @@
     const body = { id, sort: state.sort, i: state.index, page: state.page };
     if (shown) body.at = shown.path;
     if (state.durationDirty) body.duration = duration;
+    if (still) body.still = true;     // nothing new: the PC keeps what it has
     return post('/api/session', body, { keepalive: !!keepalive }).then((data) => {
       els.trashBtn.hidden = !data.can_delete;
       // Renumbered elsewhere: stay on the file on screen, as after a 409.

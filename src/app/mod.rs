@@ -478,14 +478,7 @@ impl App {
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
         match first_playable(&paths) {
             Ok((t, note)) => self.open(&t, note),
-            Err(e) => {
-                if let Screen::Viewer(v) = &mut self.screen {
-                    v.toast(e);
-                } else {
-                    self.picker.error = Some(e);
-                }
-                self.redraw();
-            }
+            Err(e) => self.say(e),
         }
     }
 
@@ -1007,12 +1000,13 @@ impl App {
                 self.phone.turn_off();
             }
             phone::Ask::NewLink => self.phone.new_link(),
-            phone::Ask::Here(source, sort) => {
-                self.phone.close();
+            phone::Ask::Here(there) => {
                 self.reload_recents();
-                if let Some(s) = self.state.find(&source, sort).cloned() {
-                    self.resume(s, false);
-                }
+                let mut s = self.state.find(&there.source, there.sort).cloned().unwrap_or_else(|| (*there).clone());
+                (s.last_path, s.last_index, s.last_page) = (there.last_path, there.last_index, there.last_page);
+                self.resume(s, false);
+                // Still open if that failed: what it paused goes on.
+                self.close_phone();
             }
         }
     }
@@ -1719,6 +1713,9 @@ impl ApplicationHandler<UserEvent> for App {
         // after the pump below, which brings it up to date (an animation's
         // next frame, say).
         let due = self.deadline.is_some_and(|d| d <= now);
+        // Asked for once: a hidden window may not be drawn for long, and the
+        // loop must not spin until it is.
+        self.egui_repaint.take_if(|t| due && *t <= now);
         // When something on screen next changes, and when to wake up anyway:
         // to save the slideshow's place, or to read the saved sessions.
         let mut deadline = self.egui_repaint;

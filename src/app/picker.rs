@@ -271,7 +271,7 @@ fn notice(ui: &mut egui::Ui, updates: &Status, beside: bool, out: &mut Vec<Cmd>)
 }
 
 /// Scroll a widget into view when Tab moves to it: egui does not.
-fn reveal(r: egui::Response) -> egui::Response {
+pub(super) fn reveal(r: egui::Response) -> egui::Response {
     if r.gained_focus() {
         r.scroll_to_me(None);
     }

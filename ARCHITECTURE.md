@@ -332,9 +332,14 @@ data requests with 423, which the page shows and waits out: tiny_http leaves
 requests on open connections hanging once its server is gone. The panel's list of
 phones is who asked for something with the right token in the last 45 seconds, by
 address and browser: a page on screen asks every 20, also while the phone view
-is off, so phones still show when it is on again. The link's `play`
-opens what was on screen, which the recent list marks, so the QR code holds no
-path. The page then drops it from its address, so a bookmark shows the list.
+is off, so phones still show when it is on again. When nothing changed on the
+page, that request saves nothing (`still`), so a phone lying there cannot undo
+what was watched elsewhere since. The link's `play` opens what was on screen,
+which the recent list marks, so the QR code holds no path. The page then drops it
+from its address, so a bookmark shows the list.
+
+The token is read from `web_token.txt` for each request: a new link made in one
+window ends the old one in every other, and in `--serve`.
 
 - **Addressing.** Slides are addressed as session + position, and their
   pictures and videos as session + build + file id, never by path, so a URL

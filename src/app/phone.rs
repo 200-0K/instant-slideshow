@@ -11,9 +11,10 @@ use qrcode::{Color, EcLevel, QrCode};
 use super::Cmd;
 use super::chrome::{ACCENT, Icon, icon_button};
 use super::ops::open_clipboard;
+use super::picker::reveal;
 use crate::collection::Sort;
 use crate::serve::{Device, Link, PhoneView};
-use crate::store::{self, Settings, Store};
+use crate::store::{self, Session, Settings, Store};
 
 /// What the button and the panel's own buttons ask for.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,7 +30,7 @@ pub enum Ask {
     /// Make a new link, and end the old one.
     NewLink,
     /// Play here what a phone plays, from its slide.
-    Here(PathBuf, Sort),
+    Here(Box<Session>),
 }
 
 /// The computer stays awake this long after a phone last asked for something,
@@ -82,10 +83,9 @@ impl Phone {
         self.view.as_ref().filter(|v| v.is_on()).and_then(PhoneView::asked).is_some_and(|t| t.elapsed() < WATCHING)
     }
 
-    /// A phone has opened the link since the panel showed it.
+    /// A phone began to play what is on screen since the panel opened.
     fn taken_over(&self) -> bool {
-        let opened = self.view.as_ref().and_then(PhoneView::opened);
-        self.panel.as_ref().is_some_and(|p| opened.is_some_and(|t| t > p.since))
+        self.view.as_ref().zip(self.panel.as_ref()).is_some_and(|(v, p)| v.taken_over(p.since))
     }
 
     /// Turn the phone view on and open the panel.
@@ -112,13 +112,7 @@ impl Phone {
             }
         };
         view.turn_on(play);
-        let links = view.links();
-        if links.is_empty() {
-            // Not on unseen: no link was shown, and nothing here says so.
-            view.turn_off();
-            return Err("This computer is not on a network. Connect it to your Wi-Fi, then press Play on phone again.".into());
-        }
-        Ok(links)
+        links(view)
     }
 
     /// Close the panel.  Whether the slideshow it paused should go on: it
@@ -142,10 +136,9 @@ impl Phone {
 
     pub fn new_link(&mut self) {
         if let (Some(v), Some(p)) = (&self.view, &mut self.panel) {
-            v.new_link();
-            let links = v.links();
-            p.at = p.at.min(links.len().saturating_sub(1));
-            (p.links, p.code, p.copied) = (Ok(links), None, false);
+            p.links = v.new_link().and_then(|()| links(v)).inspect_err(|e| log::warn!("{e}"));
+            p.at = p.at.min(p.links.as_ref().map_or(0, |l| l.len() - 1));
+            (p.code, p.copied) = (None, false);
         }
     }
 
@@ -172,6 +165,7 @@ impl Phone {
             .stroke(egui::Stroke::new(1.0, Color32::from_gray(60)))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(margin);
+        // An id of its own each time: no button keeps the focus from the last.
         let modal = egui::Modal::new(egui::Id::unique(("phone", p.since)))
             .frame(frame)
             .backdrop_color(Color32::from_black_alpha(170))
@@ -188,8 +182,8 @@ impl Phone {
                     });
                 });
                 // In a small window it scrolls.
-                let room = screen.y - 2.0 * margin - ui.min_rect().height() - 24.0;
-                egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+                let room = ui.available_height();
+                egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.add_space(10.0);
                     p.body(ui, vec2(width, room), &devices, settings, out);
                 });
@@ -198,6 +192,17 @@ impl Phone {
             out.push(Cmd::Phone(Ask::Close));
         }
     }
+}
+
+/// The links to `view`, one at least; without a network it goes off.
+fn links(view: &PhoneView) -> Result<Vec<Link>, String> {
+    let links = view.links();
+    if links.is_empty() {
+        // Not on unseen: no link is shown, and nothing here says so.
+        view.turn_off();
+        return Err("This computer is not on a network. Connect it to your Wi-Fi, then press Play on phone again.".into());
+    }
+    Ok(links)
 }
 
 impl Panel {
@@ -262,7 +267,7 @@ impl Panel {
                 ("New link", "The old link stops working, also for phones connected now", Ask::NewLink),
                 ("Turn off", "Phones can no longer connect", Ask::TurnOff),
             ] {
-                if ui.button(label).on_hover_text(tip).clicked() {
+                if reveal(ui.button(label)).on_hover_text(tip).clicked() {
                     out.push(Cmd::Phone(ask));
                 }
             }
@@ -292,8 +297,7 @@ impl Panel {
         }
         ui.separator();
         let before = settings.clone();
-        if ui
-            .checkbox(&mut settings.phones_can_delete, "Phones can delete files")
+        if reveal(ui.checkbox(&mut settings.phones_can_delete, "Phones can delete files"))
             .on_hover_text("They go to this computer's Recycle Bin or Trash")
             .changed()
         {
@@ -325,12 +329,12 @@ fn device(ui: &mut egui::Ui, d: &Device, out: &mut Vec<Cmd>) {
             return;
         };
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Continue here").on_hover_text("Play it on this computer, from the phone's picture").clicked() {
-                out.push(Cmd::Phone(Ask::Here(p.source.clone(), p.sort)));
+            if reveal(ui.button("Continue here")).on_hover_text("Play it on this computer, from the phone's picture").clicked() {
+                out.push(Cmd::Phone(Ask::Here(Box::new(p.clone()))));
             }
-            ui.label(small(&format!("{}/{}", store::group(p.slide + 1), store::group(p.total))));
+            ui.label(small(&format!("{}/{}", store::group(p.last_index.unwrap_or(0) + 1), store::group(p.total.unwrap_or(0)))));
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(small(&p.name)).truncate());
+                ui.add(egui::Label::new(small(&p.name())).truncate());
             });
         });
     });
