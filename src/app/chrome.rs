@@ -1085,7 +1085,7 @@ mod tests {
         let button =
             |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         let ctx = egui::Context::default();
-        let mut frame = |controls: bool, events: Vec<egui::Event>| {
+        let frame = |controls: bool, events: Vec<egui::Event>| {
             let (mut deleted, mut closed) = (false, false);
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), events, ..Default::default() };
             let _ = ctx.run_ui(input, |ui| {
