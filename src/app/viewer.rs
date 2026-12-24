@@ -1221,7 +1221,7 @@ impl Viewer {
         }
     }
 
-    fn set_paused(&mut self, paused: bool, now: Instant) {
+    pub fn set_paused(&mut self, paused: bool, now: Instant) {
         if paused == self.paused {
             return;
         }

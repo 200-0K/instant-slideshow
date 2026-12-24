@@ -255,6 +255,8 @@ pub struct Settings {
     pub include_hidden: bool,
     /// Ask GitHub for the newest version now and then (see `update`).
     pub check_for_updates: bool,
+    /// Whether the web view may move files to the trash.
+    pub phones_can_delete: bool,
     /// Video volume 0-100, and mute.
     pub volume: f64,
     pub muted: bool,
@@ -292,6 +294,7 @@ impl Default for Settings {
             include_cloud_files: false,
             include_hidden: false,
             check_for_updates: true,
+            phones_can_delete: true,
             volume: 100.0,
             muted: false,
             cache_mb: 384,
@@ -387,6 +390,14 @@ impl State {
         }
         x.last_used = now();
         self.recents.insert(0, x);
+    }
+
+    /// Have a listed session go on where `s` is, whatever was saved for it
+    /// meanwhile.
+    pub fn go_on_at(&mut self, s: &Session) {
+        if let Some(x) = self.touch(&s.source, s.sort) {
+            (x.last_path, x.last_index, x.last_page) = (s.last_path.clone(), s.last_index, s.last_page);
+        }
     }
 
     /// Record a session (new or updated) as the most recent.
@@ -524,7 +535,7 @@ impl Store {
 
 /// `fs::rename` that rides out a brief Windows sharing violation (the other
 /// process reading the file at that moment).
-fn replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub fn replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut attempt = 0;
     loop {
         match fs::rename(src, dst) {
@@ -660,6 +671,13 @@ mod tests {
         moved.last_path = Some("/a/3.jpg".into());
         st.merge(&base, moved);
         assert_eq!((st.recents[0].last_path.as_deref(), st.recents[0].duration), (Some(Path::new("/a/3.jpg")), 5.0));
+        // A phone went on from there, and is to show the desktop's place.
+        st.recents[0].last_path = Some("/a/50.jpg".into());
+        st.merge(&base, base.clone());
+        assert_eq!(st.recents[0].last_path.as_deref(), Some(Path::new("/a/50.jpg")));
+        base.last_path = Some("/a/10.jpg".into());
+        st.go_on_at(&base);
+        assert_eq!((st.recents[0].last_path.as_deref(), st.recents[0].duration), (Some(Path::new("/a/10.jpg")), 5.0));
         // Removed elsewhere: stays removed.
         st.remove(Path::new("/a"), Sort::Random);
         st.merge(&opened, desktop);

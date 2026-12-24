@@ -1,5 +1,6 @@
-//! LAN web view (`--serve`): browse and play the desktop's slideshows from a
-//! phone or tablet on the same network.
+//! LAN web view: browse and play the desktop's slideshows from a phone or
+//! tablet on the same network.  `--serve` runs it by itself, and the
+//! window's "Play on phone" inside the app (`PhoneView`).
 //!
 //! - Every data request needs the secret token (from `?k=`, the
 //!   `X-Auth-Token` header, or the cookie the page sets).  It is generated
@@ -23,7 +24,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -50,6 +51,9 @@ use crate::store::{self, Session, Settings, SourceKind, Store};
 mod banner;
 
 pub const DEFAULT_PORT: u16 = 8765;
+/// The window tries this many ports from there: a `--serve` may have the
+/// first.
+const PORTS: u16 = 10;
 const COOKIE: &str = "istk";
 const MAX_BODY: usize = 1 << 20;
 const MAX_PLAYLISTS: usize = 8;
@@ -81,7 +85,11 @@ const FILES: [(&str, &[u8], &str); 3] = [
     ("/keepawake.mp4", include_bytes!("../assets/keepawake.mp4"), "video/mp4"),
     ("/keepawake.webm", include_bytes!("../assets/keepawake.webm"), "video/webm"),
 ];
-const FORBIDDEN: &str = "forbidden - open the full URL printed by the server (it contains your token)";
+/// The answer to every data request while the window has the phone view off.
+/// The page knows its status, 423, and goes on once it is on again.
+const TURNED_OFF: &str = "The phone view is off. In Instant Slideshow on the computer, press \"Play on phone\".";
+const FORBIDDEN: &str = "this link does not work (any more) - scan the code on the PC again, or open the whole link";
+const NO_DELETES: &str = "deleting from phones is turned off on the PC";
 /// The answer to a request made against an older playlist (409).
 const CHANGED: &str = "the slideshow changed since it was loaded; reload it and try again";
 /// The answer for a big picture whose page has moved on before its turn
@@ -117,22 +125,33 @@ pub struct Options {
 
 /// Serve until the process is stopped.
 pub fn run(store: Store, opts: Options) -> Result<(), String> {
-    let key_file = store.path().with_file_name("web_token.txt");
     let (token, token_file) = match opts.token {
         Some(t) if valid_token(&t) => (t, None),
         Some(_) => return Err("--token may only use the characters A-Z a-z 0-9 - _ . ~".into()),
-        None => (token_from(&key_file), Some(key_file.as_path())),
+        None => (token_from(&key_file(&store)), Some(key_file(&store))),
     };
     let server = Server::http((opts.host.as_str(), opts.port))
         .map_err(|e| format!("Could not listen on {}:{}: {e} (is another copy already serving?)", opts.host, opts.port))?;
-    banner::print(&banner::Facts { host: &opts.host, port: opts.port, token: &token, state: store.path(), token_file });
+    banner::print(&banner::Facts {
+        host: &opts.host,
+        port: opts.port,
+        token: &token,
+        state: store.path(),
+        token_file: token_file.as_deref(),
+    });
+    Err(answer(&server, &Arc::new(Shared::new(store, token, token_file))))
+}
 
-    let shared = Arc::new(Shared { store, token, playlists: Mutex::new(VecDeque::new()), deleted: Mutex::new(VecDeque::new()) });
+/// Answer requests until the server fails, and say why it did.
+fn answer(server: &Server, shared: &Arc<Shared>) -> String {
     // tiny_http already runs a thread per connection, so this at most
     // doubles them.  A panic ends only its own request, which tiny_http then
     // answers with a 500.
     loop {
-        let req = server.recv().map_err(|e| format!("The server stopped: {e}"))?;
+        let req = match server.recv() {
+            Ok(req) => req,
+            Err(e) => return format!("The server stopped: {e}"),
+        };
         let shared = shared.clone();
         if let Err(e) = std::thread::Builder::new().name("http".into()).spawn(move || handle(&shared, req)) {
             log::error!("could not start a thread for a request: {e}");
@@ -140,15 +159,243 @@ pub fn run(store: Store, opts: Options) -> Result<(), String> {
     }
 }
 
+/// Where the link's secret is kept.
+fn key_file(store: &Store) -> PathBuf {
+    store.path().with_file_name("web_token.txt")
+}
+
+/// The web view inside the app, for the window's "Play on phone".  Once
+/// started it keeps its port until the app ends; turned off, it only says
+/// so to who asks.
+pub struct PhoneView {
+    shared: Arc<Shared>,
+    port: u16,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// A link to the web view, and the network a phone must be on to open it
+/// (its adapter's name).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub url: String,
+    pub network: String,
+}
+
+impl PhoneView {
+    pub fn start(store: Store) -> Result<PhoneView, String> {
+        PhoneView::start_on(store, "0.0.0.0", DEFAULT_PORT..DEFAULT_PORT + PORTS)
+    }
+
+    /// Listen on the first of `ports` that is free.
+    fn start_on(store: Store, host: &str, ports: std::ops::Range<u16>) -> Result<PhoneView, String> {
+        let mut why = String::new();
+        let bound = ports.into_iter().find_map(|port| match Server::http((host, port)) {
+            Ok(server) => Some((server, port)),
+            Err(e) => {
+                log::info!("port {port}: {e}");
+                why = e.to_string();
+                None
+            }
+        });
+        let (server, port) = bound.ok_or_else(|| format!("Could not start the phone view: {why}"))?;
+        let file = key_file(&store);
+        let shared = Arc::new(Shared::new(store, token_from(&file), Some(file)));
+        let run = {
+            let shared = shared.clone();
+            move || {
+                let why = answer(&server, &shared);
+                log::error!("phone view: {why}");
+            }
+        };
+        let thread =
+            std::thread::Builder::new().name("phone-view".into()).spawn(run).map_err(|e| format!("Could not start the phone view: {e}"))?;
+        log::info!("phone view on port {port}");
+        Ok(PhoneView { shared, port, thread })
+    }
+
+    /// It answers phones.
+    pub fn is_on(&self) -> bool {
+        !self.failed() && !lock(&self.shared.window).off
+    }
+
+    /// Its server ended by itself: only a new one helps.
+    pub fn failed(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    /// Turn it on, for links that open the slideshow `play` (its source and
+    /// order), or the list.
+    pub fn turn_on(&self, play: Option<(PathBuf, Sort)>) {
+        let mut w = lock(&self.shared.window);
+        (w.off, w.play) = (false, play);
+    }
+
+    pub fn turn_off(&self) {
+        lock(&self.shared.window).off = true;
+        log::info!("phone view off");
+        // The playlists of big folders take memory, and time to free.
+        let old = std::mem::take(&mut *lock(&self.shared.playlists));
+        std::thread::spawn(move || drop(old));
+        lock(&KEPT_CONVERSIONS).clear();
+    }
+
+    /// Make a new link.  The old one stops working, for the phones that
+    /// use it now too, or it stays if the new one cannot be kept: the next
+    /// start would have the old one work again.
+    pub fn new_link(&self) -> Result<(), String> {
+        write_private(&key_file(&self.shared.store), &random_token())
+            .map_err(|e| format!("Could not save a new link, so the old one still works: {e}"))?;
+        let mut w = lock(&self.shared.window);
+        (w.devices, w.came) = (Vec::new(), None);
+        log::info!("phone view: new link");
+        Ok(())
+    }
+
+    /// The devices with the page open, in the order they came.  Known while
+    /// it is off too: their pages keep asking, and go on once it is on.
+    pub fn devices(&self) -> Vec<Device> {
+        lock(&self.shared.window).devices.iter().filter(|d| d.seen.elapsed() < PRESENT).cloned().collect()
+    }
+
+    /// When a phone last asked for something.
+    pub fn asked(&self) -> Option<Instant> {
+        lock(&self.shared.window).devices.iter().map(|d| d.seen).max()
+    }
+
+    /// Whether a phone came, after `since`, to play what a link opens.
+    pub fn taken_over(&self, since: Instant) -> bool {
+        lock(&self.shared.window).came.is_some_and(|t| t > since)
+    }
+
+    /// Whether `link` still works, as of the last request: another window
+    /// may have made a new one.
+    pub fn works(&self, link: &Link) -> bool {
+        link.url.contains(&format!("?k={}", lock(&self.shared.token)))
+    }
+
+    /// The links to it, the likeliest network's first; none while the
+    /// computer is on no network.
+    pub fn links(&self) -> Vec<Link> {
+        let play = lock(&self.shared.window).play.is_some();
+        let token = self.shared.token();
+        let link = |n: banner::Network| {
+            let url = banner::link(&n.address, self.port, &token) + if play { "&play" } else { "" };
+            Link { url, network: n.name }
+        };
+        banner::networks().shown.into_iter().map(link).collect()
+    }
+}
+
 struct Shared {
     store: Store,
-    token: String,
+    /// The link's secret, as last read from `token_file`.
+    token: Mutex<String>,
+    /// None when the command line set the secret.
+    token_file: Option<PathBuf>,
     /// Playlists, most recently used last.  Each sits in a slot of its own,
     /// so a slow build or delete holds up only requests for that playlist,
     /// and those wait for its one build instead of each scanning.
     playlists: Mutex<VecDeque<(PlaylistKey, Slot)>>,
     /// The latest deletes, oldest first, for undo.
     deleted: Mutex<VecDeque<Deleted>>,
+    window: Mutex<Window>,
+}
+
+impl Shared {
+    fn new(store: Store, token: String, token_file: Option<PathBuf>) -> Shared {
+        Shared {
+            store,
+            token: Mutex::new(token),
+            token_file,
+            playlists: Mutex::default(),
+            deleted: Mutex::default(),
+            window: Mutex::default(),
+        }
+    }
+
+    /// The link's secret now.  Read each time, as another window's new link
+    /// ends the old one here too; while the file cannot be read, the last
+    /// one counts.
+    fn token(&self) -> String {
+        let stored = self.token_file.as_deref().and_then(stored_token);
+        let mut token = lock(&self.token);
+        if let Some(t) = stored {
+            *token = t;
+        }
+        token.clone()
+    }
+}
+
+/// What the window and the web view it runs tell each other (see
+/// `PhoneView`).  `--serve` leaves it as it is.
+#[derive(Default)]
+struct Window {
+    off: bool,
+    /// What a link with `play` opens: the slideshow that was on screen.
+    play: Option<(PathBuf, Sort)>,
+    /// When a phone last opened a link, or began to play what one opens.
+    came: Option<Instant>,
+    /// Who asked for something.
+    devices: Vec<Device>,
+}
+
+/// A page asks for something every 20 seconds while it is on screen: one
+/// that was silent for this long is closed, or its phone locked.
+const PRESENT: Duration = Duration::from_secs(45);
+
+/// A phone, or another device, with the page open.
+#[derive(Clone)]
+pub struct Device {
+    pub address: Option<IpAddr>,
+    /// What it is, as far as its browser says.
+    pub name: &'static str,
+    /// The slideshow it plays, at its slide; none while it shows the list.
+    pub playing: Option<Session>,
+    seen: Instant,
+}
+
+type DeviceId = (Option<IpAddr>, &'static str);
+
+impl Window {
+    /// The device that asks for something now.
+    fn device(&mut self, id: DeviceId) -> &mut Device {
+        let now = Instant::now();
+        let at = self.devices.iter().position(|d| (d.address, d.name) == id).unwrap_or_else(|| {
+            self.devices.push(Device { address: id.0, name: id.1, playing: None, seen: now });
+            self.devices.len() - 1
+        });
+        let d = &mut self.devices[at];
+        d.seen = now;
+        d
+    }
+
+    /// The device plays `s` now, or shows the list.
+    fn plays(&mut self, id: DeviceId, s: Option<Session>) {
+        let opened = self.opens(&s);
+        let before = std::mem::replace(&mut self.device(id).playing, s);
+        if opened && !self.opens(&before) {
+            self.came = Some(Instant::now());
+        }
+    }
+
+    /// Whether `s` is what a link opens.
+    fn opens(&self, s: &Option<Session>) -> bool {
+        self.play.as_ref().zip(s.as_ref()).is_some_and(|((source, sort), s)| s.same_as(source, *sort))
+    }
+}
+
+/// What a browser runs on, as far as its User-Agent says: an iPad calls
+/// itself a Mac.
+fn device_name(agent: &str) -> &'static str {
+    let names = [
+        ("iPhone", "iPhone"),
+        ("iPad", "iPad"),
+        ("Android", if agent.contains("Mobile") { "Android phone" } else { "Android tablet" }),
+        ("Windows", "Windows PC"),
+        ("Macintosh", "Mac or iPad"),
+        ("Linux", "Linux PC"),
+    ];
+    names.iter().find(|(mark, _)| agent.contains(mark)).map_or("Device", |(_, name)| name)
 }
 
 type Slot = Arc<Mutex<Option<Playlist>>>;
@@ -203,10 +450,17 @@ fn route(shared: &Shared, req: &mut Request, path: &str, query: &Args) -> Result
     match (req.method(), path) {
         (Method::Get, "/") => Ok(page(shared, query)),
         (Method::Get, p) if p.starts_with("/api/") => {
-            authorize(shared, req, query)?;
+            let device = authorize(shared, req, query)?;
             match p {
-                "/api/recents" => recents(shared),
-                "/api/playlist" => playlist_info(shared, query),
+                "/api/recents" => {
+                    lock(&shared.window).plays(device, None);
+                    recents(shared)
+                }
+                "/api/playlist" => {
+                    let (reply, s) = playlist_info(shared, query)?;
+                    lock(&shared.window).plays(device, Some(s));
+                    Ok(reply)
+                }
                 "/api/item" => item(shared, query),
                 "/api/image" => media(shared, req, query),
                 _ => Err(api(404, "not found")),
@@ -220,12 +474,16 @@ fn route(shared: &Shared, req: &mut Request, path: &str, query: &Args) -> Result
         (Method::Post, p) => {
             // Before the body: a stranger is not read from.
             same_site_post(req)?;
-            authorize(shared, req, query)?;
+            let device = authorize(shared, req, query)?;
             let body = read_body(req)?;
             match p {
                 "/api/delete" => delete(shared, &body),
                 "/api/undo-delete" => undo_delete(shared, &body),
-                "/api/session" => save_position(shared, &body),
+                "/api/session" => {
+                    let (reply, s) = save_position(shared, &body)?;
+                    lock(&shared.window).plays(device, Some(s));
+                    Ok(reply)
+                }
                 "/api/restart" | "/api/remove" => {
                     let (s, _) = session(shared, &body)?;
                     let restart = p == "/api/restart";
@@ -297,13 +555,20 @@ fn page(shared: &Shared, query: &Args) -> Reply {
             "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; font-src 'self'; \
              script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
         ));
-    if query.str("k").is_some_and(|k| same_token(k, &shared.token)) {
-        r = r.with_header(header("Set-Cookie", &format!("{COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000", shared.token)));
+    let token = shared.token();
+    if query.str("k").is_some_and(|k| same_token(k, &token)) {
+        // Without `play` it is a reload, or a bookmark: they show the list.
+        let mut window = lock(&shared.window);
+        if !window.off && query.0.contains_key("play") {
+            window.came = Some(Instant::now());
+        }
+        r = r.with_header(header("Set-Cookie", &format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")));
     }
     r
 }
 
-fn authorize(shared: &Shared, req: &Request, query: &Args) -> Result<(), ApiError> {
+/// Whether a request may have what it asks for, and which device sent it.
+fn authorize(shared: &Shared, req: &Request, query: &Args) -> Result<DeviceId, ApiError> {
     let mut candidates: Vec<&str> = query.str("k").into_iter().collect();
     for h in req.headers() {
         if h.field.equiv("X-Auth-Token") {
@@ -312,7 +577,15 @@ fn authorize(shared: &Shared, req: &Request, query: &Args) -> Result<(), ApiErro
             candidates.extend(h.value.as_str().split(';').filter_map(|part| part.trim().strip_prefix(COOKIE)?.strip_prefix('=')));
         }
     }
-    if candidates.iter().any(|c| same_token(c, &shared.token)) { Ok(()) } else { Err(api(403, FORBIDDEN)) }
+    let token = shared.token();
+    if !candidates.iter().any(|c| same_token(c, &token)) {
+        return Err(api(403, FORBIDDEN));
+    }
+    let agent = request_header(req, "User-Agent").unwrap_or_default();
+    let device = (req.remote_addr().map(|a| a.ip()), device_name(&agent));
+    let mut window = lock(&shared.window);
+    window.device(device);
+    if window.off { Err(api(423, TURNED_OFF)) } else { Ok(device) }
 }
 
 /// Refuse a POST that another site's page could have sent with this
@@ -346,37 +619,49 @@ fn valid_token(t: &str) -> bool {
     (1..=128).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
 }
 
+/// The token in `file`, if there is one that a link can hold.
+fn stored_token(file: &Path) -> Option<String> {
+    let t = std::fs::read_to_string(file).ok()?;
+    let t = t.trim();
+    valid_token(t).then(|| t.to_owned())
+}
+
 /// The stored token, or a new one (saved for next time).
 fn token_from(file: &Path) -> String {
-    if let Ok(t) = std::fs::read_to_string(file) {
-        let t = t.trim();
-        if valid_token(t) {
-            return t.to_owned();
-        }
-        if !t.is_empty() {
-            eprintln!("Ignoring the token in {}: it may only use A-Z a-z 0-9 - _ . ~", file.display());
-        }
+    if let Some(t) = stored_token(file) {
+        return t;
     }
-    let mut raw = [0u8; 16];
-    getrandom::fill(&mut raw).expect("the system random number generator");
-    let token = URL_SAFE_NO_PAD.encode(raw);
+    if std::fs::read_to_string(file).is_ok_and(|t| !t.trim().is_empty()) {
+        eprintln!("Ignoring the token in {}: it may only use A-Z a-z 0-9 - _ . ~", file.display());
+    }
+    let token = random_token();
     if let Err(e) = write_private(file, &token) {
         eprintln!("Could not save {}: {e}", file.display());
     }
     token
 }
 
+fn random_token() -> String {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).expect("the system random number generator");
+    URL_SAFE_NO_PAD.encode(raw)
+}
+
+/// Write the token, for this user alone to read.  Whole or not at all: if it
+/// fails, the old one is still there.
 fn write_private(file: &Path, token: &str) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(file, format!("{token}\n"))?;
+    let tmp = file.with_extension("tmp");
+    // One left over may be open to others.
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = File::options();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    writeln!(options.open(&tmp)?, "{token}")?;
+    store::replace(&tmp, file)
 }
 
 // --- Sessions and playlists ---------------------------------------------------
@@ -788,6 +1073,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // --- API -----------------------------------------------------------------------
 
 fn recents(shared: &Shared) -> Result<Reply, ApiError> {
+    let play = lock(&shared.window).play.clone();
     let items: Vec<Value> = shared
         .store
         .load()
@@ -808,25 +1094,29 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
                 "kind": s.kind,
                 "details": details,
                 "exists": exists,
+                // What a link with `play` opens.
+                "play": play.as_ref().is_some_and(|(source, sort)| s.same_as(source, *sort)),
             })
         })
         .collect();
     Ok(json_reply(200, &json!({ "items": items })))
 }
 
-fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
+/// Open a slideshow.  Besides the answer, what the page plays from now on,
+/// for the window.
+fn playlist_info(shared: &Shared, args: &Args) -> Result<(Reply, Session), ApiError> {
     let (s, settings) = session(shared, args)?;
     // A reload after the mapping changed names the slide on screen, so it
     // stays on that file rather than its position.
     let anchor = if args.0.contains_key("i") { on_screen(&s, args)? } else { s.clone() };
     look_for_returns(shared, &s, &settings)?;
-    let (total, index, version, page) = with_playlist(shared, &s, &settings, Refresh::Open, |p| {
+    let (total, index, version, page, path) = with_playlist(shared, &s, &settings, Refresh::Open, |p| {
         let i = p.resume(&anchor);
         // Its page is of the file saved, not of one in its place.
         let same = anchor.last_path.as_ref().is_some_and(|want| p.coll.at_rank(i, p.mask).is_some_and(p.is(want)));
-        Ok((p.total(), i, p.version(), if same { anchor.last_page } else { 0 }))
+        Ok((p.total(), i, p.version(), if same { anchor.last_page } else { 0 }, p.at(i, None).ok().map(|sl| sl.path)))
     })?;
-    Ok(json_reply(
+    let reply = json_reply(
         200,
         &json!({
             "id": encode_id(&s.source),
@@ -840,8 +1130,10 @@ fn playlist_info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
             "version": version,
             "duration": s.duration,
             "meta": s.summary(),
+            "can_delete": settings.phones_can_delete,
         }),
-    ))
+    );
+    Ok((reply, Session { last_path: path, last_index: Some(index), last_page: page, total: Some(total), ..s }))
 }
 
 /// The slide a page has on screen, as session `s` resumed there: its
@@ -1269,6 +1561,9 @@ fn big_turn(client: Client) -> Option<BigTurn> {
 
 fn delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
     let (s, settings) = session(shared, args)?;
+    if !settings.phones_can_delete {
+        return Err(api(405, NO_DELETES));
+    }
     let i = args.index()?;
     // The version is required: a missing one never matches, so a delete
     // cannot land on whatever file the position names by now.
@@ -1359,8 +1654,8 @@ fn undo_delete(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
 /// saves every few seconds, so each save also looks for what changed: a
 /// list file written again, files another program deleted or moved among
 /// those the page shows next (`Playlist::near`), and files taken out as
-/// gone that are back.
-fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
+/// gone that are back.  Besides the answer, what the page plays.
+fn save_position(shared: &Shared, args: &Args) -> Result<(Reply, Session), ApiError> {
     let (s, settings) = session(shared, args)?;
     let anchor = on_screen(&s, args)?;
     look_for_returns(shared, &s, &settings)?;
@@ -1370,21 +1665,27 @@ fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
         let i = p.resume(&anchor);
         Ok((p.at(i, None).ok().map(|sl| sl.path), i, p.total(), p.version()))
     })?;
-    // Nothing left to save a place in; the version tells the page.
-    let Some(path) = path else { return Ok(json_reply(200, &json!({ "ok": false, "index": 0, "total": 0, "version": version }))) };
-    let duration = args.0.get("duration").and_then(Value::as_f64).map(store::clamp_duration);
     // Of the file that was on screen, not of the one that took its place.
-    let page = if anchor.last_path.as_ref() == Some(&path) { anchor.last_page } else { 0 };
+    let page = if anchor.last_path == path { anchor.last_page } else { 0 };
+    let s = Session { last_path: path, last_index: Some(i), last_page: page, total: Some(total), ..s };
+    // Without a file there is nothing left to save a place in; the version
+    // tells the page.  A page that only says it is still there must not put
+    // its place over one saved elsewhere since.
+    let still = args.0.get("still") == Some(&Value::Bool(true));
+    let ok = s.last_path.is_some() && (still || save_place(shared, &s, args));
+    let answer = json!({ "ok": ok, "index": i, "total": total, "version": version, "can_delete": settings.phones_can_delete });
+    Ok((json_reply(200, &answer), s))
+}
+
+/// Save where `s` is, and the slide time a page changed; false once the
+/// slideshow left the recent list.
+fn save_place(shared: &Shared, s: &Session, args: &Args) -> bool {
+    let duration = args.0.get("duration").and_then(Value::as_f64).map(store::clamp_duration);
+    let place = |s: &Session| (s.last_path.clone(), s.last_index, s.last_page, s.total);
     let mut found = false;
     shared.store.edit(|st| {
-        let same = |x: &Session| {
-            x.same_as(&s.source, s.sort)
-                && x.last_path.as_ref() == Some(&path)
-                && (x.last_index, x.last_page, x.total) == (Some(i), page, Some(total))
-                && duration.is_none_or(|d| d == x.duration)
-        };
-        // A page in a short loop sends the same save every few seconds, for
-        // the answer: nothing to write when it is the most recent already.
+        let same = |x: &Session| x.same_as(&s.source, s.sort) && place(x) == place(s) && duration.is_none_or(|d| d == x.duration);
+        // Nothing to write when it is the most recent already.
         if st.recents.first().is_some_and(same) {
             found = true;
             return;
@@ -1392,17 +1693,14 @@ fn save_position(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
         // Watching makes it the most recent, as in the window: Continue and
         // --last resume the slideshow watched last, wherever that was.
         if let Some(x) = st.touch(&s.source, s.sort) {
-            x.last_path = Some(path);
-            x.last_index = Some(i);
-            x.last_page = page;
-            x.total = Some(total);
+            (x.last_path, x.last_index, x.last_page, x.total) = place(s);
             if let Some(d) = duration {
                 x.duration = d;
             }
             found = true;
         }
     });
-    Ok(json_reply(200, &json!({ "ok": found, "index": i, "total": total, "version": version })))
+    found
 }
 
 /// Take out of the session's playlist the files of `near` (see
@@ -1653,7 +1951,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (shared, photos) = serving(dir.path(), &["a.jpg", "b.tiff"]);
         let id = json!({ "id": encode_id(&photos), "sort": "name" });
-        call(playlist_info, &shared, id.clone());
+        call(info, &shared, id.clone());
         let converted = |i: usize| {
             let mut args = id.clone();
             args["i"] = json!(i);
@@ -1936,7 +2234,185 @@ mod tests {
         }
         let store = Store::new(dir.join("cfg").join("state.json"));
         store.edit(|st| st.upsert(Session::new(photos.clone(), SourceKind::Folder, Sort::Name, 5.0, false)));
-        (Shared { store, token: String::new(), playlists: Mutex::default(), deleted: Mutex::default() }, photos)
+        (Shared::new(store, String::new(), None), photos)
+    }
+
+    /// The status and body of a GET for `path` on `port` of this computer.
+    fn get(port: u16, path: &str) -> (u16, String) {
+        use std::io::Write as _;
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(c, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut all = String::new();
+        c.read_to_string(&mut all).unwrap();
+        let (head, body) = all.split_once("\r\n\r\n").unwrap();
+        (head.split(' ').nth(1).unwrap().parse().unwrap(), body.to_owned())
+    }
+
+    #[test]
+    fn the_window_turns_the_phone_view_on_and_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg"]);
+        let other = Session::new(dir.path().join("other"), SourceKind::Folder, Sort::Name, 5.0, false);
+        shared.store.edit(|st| st.upsert(other));
+        // The first port is taken: the next free one serves.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let first = taken.local_addr().unwrap().port();
+        let view = PhoneView::start_on(shared.store.clone(), "127.0.0.1", first..first.saturating_add(50)).unwrap();
+        assert_ne!(view.port, first);
+        assert!(view.is_on() && !view.failed());
+
+        let since = Instant::now();
+        view.turn_on(Some((photos.clone(), Sort::Name)));
+        // Strangers do not count as a phone that came.
+        assert_eq!(get(view.port, "/api/recents").0, 403);
+        assert!(view.asked().is_none() && view.devices().is_empty());
+        let token = |view: &PhoneView| view.shared.token();
+        let list = format!("/api/recents?k={}", token(&view));
+        let playing = |port| {
+            let (status, body) = get(port, &list);
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let items = v["items"].as_array().unwrap().clone();
+            assert_eq!(items.len(), 2);
+            items.into_iter().filter(|i| i["play"] == true).map(|i| i["name"].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(playing(view.port), ["photos"]);
+        assert_eq!(playing(view.port), ["photos"]);
+        assert!(view.asked().is_some());
+        // It takes over once it plays what was on screen, not again when it
+        // only loads that again.
+        let shows = |view: &PhoneView| view.devices()[0].playing.as_ref().map(|s| (s.name(), s.last_path.clone(), s.last_index, s.total));
+        assert_eq!((view.devices().len(), shows(&view)), (1, None));
+        assert!(!view.taken_over(since));
+        let open = format!("/api/playlist?id={}&sort=name&k={}", encode_id(&photos), token(&view));
+        assert_eq!(get(view.port, &open).0, 200);
+        assert_eq!(shows(&view), Some(("photos".into(), Some(photos.join("a.jpg")), Some(0), Some(1))));
+        assert!(view.taken_over(since));
+        let later = Instant::now();
+        assert_eq!(get(view.port, &open).0, 200);
+        assert!(view.taken_over(since) && !view.taken_over(later));
+        // Also when it goes on to something else.
+        assert_eq!(get(view.port, &list).0, 200);
+        assert!(view.taken_over(since) && !view.taken_over(later));
+        let page = format!("/?play&k={}", token(&view));
+        assert_eq!(get(view.port, "/").0, 200);
+        assert_eq!(get(view.port, "/?play&k=wrong").0, 200);
+        assert_eq!(get(view.port, &format!("/?k={}", token(&view))).0, 200);
+        assert!(!view.taken_over(later));
+        // Opening the link counts at once: a big folder may take a while.
+        assert_eq!(get(view.port, &page).0, 200);
+        assert!(view.taken_over(later));
+        assert_eq!(get(view.port, &open).0, 200);
+
+        view.turn_off();
+        assert!(!view.is_on() && !view.failed());
+        assert_eq!(get(view.port, &list).0, 423);
+        assert_eq!(get(view.port, "/api/recents").0, 403, "strangers learn nothing");
+        // The page itself still loads, to say so.
+        assert_eq!(get(view.port, &page).0, 200);
+
+        // On again from the start screen: nothing to open by itself.  The
+        // phone, which kept asking, still shows.
+        view.turn_on(None);
+        assert!(view.is_on());
+        assert_eq!((view.devices().len(), shows(&view).is_some()), (1, true));
+        assert_eq!(playing(view.port), [] as [&str; 0]);
+
+        // A new link ends the old one, in another window too, and is kept
+        // for the next start.
+        let other = PhoneView::start_on(shared.store.clone(), "127.0.0.1", first..first.saturating_add(50)).unwrap();
+        assert_eq!(get(other.port, &list).0, 200);
+        let old = token(&view);
+        let link = |t: &str| Link { url: banner::link("192.168.1.2", 8765, t) + "&play", network: String::new() };
+        assert!(other.works(&link(&old)));
+        view.new_link().unwrap();
+        assert_ne!(token(&view), old);
+        assert!(!view.taken_over(since), "whoever came is out");
+        assert_eq!(token_from(&key_file(&view.shared.store)), token(&view));
+        assert!(view.devices().is_empty());
+        assert_eq!((get(view.port, &list).0, get(other.port, &list).0), (403, 403));
+        // The other window's panel sees it too.
+        assert!(!other.works(&link(&old)) && other.works(&link(&token(&view))));
+        let list = format!("/api/recents?k={}", token(&view));
+        assert_eq!((get(view.port, &list).0, get(other.port, &list).0), (200, 200));
+
+        // One that cannot be kept is none: the old one would be back.
+        let file = key_file(&view.shared.store);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(view.new_link().unwrap_err().contains("the old one still works"));
+        assert_eq!((get(view.port, &list).0, view.devices().len()), (200, 1));
+    }
+
+    #[test]
+    fn the_devices_are_told_apart() {
+        let mut w = Window::default();
+        let ip = |n: u8| Some(IpAddr::from([192, 168, 1, n]));
+        w.plays((ip(1), "iPhone"), Some(Session::new("/a".into(), SourceKind::Folder, Sort::Name, 5.0, true)));
+        w.device((ip(2), "iPhone"));
+        w.device((ip(1), "iPhone"));
+        assert_eq!(w.devices.iter().map(|d| (d.address, d.playing.is_some())).collect::<Vec<_>>(), [(ip(1), true), (ip(2), false)]);
+    }
+
+    #[test]
+    fn devices_are_named_after_their_browser() {
+        for (agent, name) in [
+            ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1", "iPhone"),
+            ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36", "Android phone"),
+            ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36", "Android tablet"),
+            ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15", "Mac or iPad"),
+            ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0", "Windows PC"),
+            ("", "Device"),
+        ] {
+            assert_eq!(device_name(agent), name);
+        }
+    }
+
+    #[test]
+    fn phones_delete_only_while_they_may() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg"]);
+        shared.store.edit(|st| st.settings.phones_can_delete = false);
+        let id = encode_id(&photos);
+        let (status, info) = call(info, &shared, json!({ "id": id, "sort": "name" }));
+        assert_eq!((status, &info["can_delete"]), (200, &json!(false)));
+        let (status, no) = call(delete, &shared, json!({ "id": id, "sort": "name", "i": 0, "v": info["version"] }));
+        assert_eq!((status, &no["error"]), (405, &json!(NO_DELETES)));
+        assert!(photos.join("a.jpg").exists());
+        shared.store.edit(|st| st.settings.phones_can_delete = true);
+        let (_, saved) = call(save, &shared, json!({ "id": id, "sort": "name", "i": 0 }));
+        assert_eq!(saved["can_delete"], true);
+    }
+
+    #[test]
+    fn a_page_that_is_only_still_there_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg", "c.jpg"]);
+        let id = encode_id(&photos);
+        let (_, first) = call(save, &shared, json!({ "id": id, "sort": "name", "i": 1 }));
+        // Watched further in the window, then something else.
+        let other = Session::new(dir.path().join("other"), SourceKind::Folder, Sort::Name, 5.0, false);
+        shared.store.edit(|st| {
+            st.touch(&photos, Sort::Name).unwrap().last_index = Some(2);
+            st.upsert(other);
+        });
+        let before = shared.store.load().recents;
+        let still = json!({ "id": id, "sort": "name", "i": 1, "still": true });
+        let (status, answer) = call(save, &shared, still.clone());
+        assert_eq!((status, &answer), (200, &first), "the same news");
+        assert_eq!(shared.store.load().recents, before);
+        // It shows at its own slide, for "Continue here".
+        let Value::Object(still) = still else { unreachable!() };
+        let (_, s) = save_position(&shared, &Args(still)).ok().unwrap();
+        assert_eq!((s.last_path, s.last_index, s.total), (Some(photos.join("b.jpg")), Some(1), Some(3)));
+    }
+
+    fn info(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
+        playlist_info(shared, args).map(|(reply, _)| reply)
+    }
+
+    fn save(shared: &Shared, args: &Args) -> Result<Reply, ApiError> {
+        save_position(shared, args).map(|(reply, _)| reply)
     }
 
     /// An API call's status and JSON answer.
@@ -1956,7 +2432,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg", "c.jpg"]);
         let id = encode_id(&photos);
-        let (_, before) = call(playlist_info, &shared, json!({ "id": id, "sort": "name" }));
+        let (_, before) = call(info, &shared, json!({ "id": id, "sort": "name" }));
         // Another program removed the files, here with their folder, so the
         // trash is not asked.
         std::fs::remove_dir_all(&photos).unwrap();
@@ -1966,7 +2442,7 @@ mod tests {
         assert_ne!(gone["version"], before["version"]);
         assert!(lock(&shared.deleted).is_empty(), "nothing to undo");
         // Out of the slideshow, so it is not shown on every loop.
-        let (_, after) = call(playlist_info, &shared, json!({ "id": id, "sort": "name" }));
+        let (_, after) = call(info, &shared, json!({ "id": id, "sort": "name" }));
         assert_eq!((&after["total"], &after["version"]), (&json!(2), &gone["version"]));
     }
 
@@ -1979,7 +2455,7 @@ mod tests {
             args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             args
         };
-        let (_, before) = call(playlist_info, &shared, args(json!({})));
+        let (_, before) = call(info, &shared, args(json!({})));
         // Another device deletes b.jpg.
         let (s, settings) = session(&shared, &Args(args(json!({})).as_object().unwrap().clone())).ok().unwrap();
         let v = before["version"].as_str().unwrap();
@@ -1993,14 +2469,14 @@ mod tests {
         // A page that has every slide asks for nothing that would tell it:
         // it shows c.jpg as the third slide still.  Its save keeps c.jpg,
         // now the second, and tells it that its numbering is behind.
-        let (_, saved) = call(save_position, &shared, args(json!({ "i": 2, "at": photos.join("c.jpg") })));
+        let (_, saved) = call(save, &shared, args(json!({ "i": 2, "at": photos.join("c.jpg") })));
         assert_eq!(saved["index"], json!(1));
         assert_ne!(saved["version"], before["version"]);
         let session = |st: &store::State| st.find(&photos, Sort::Name).map(|s| (s.last_path.clone(), s.last_index, s.total));
         assert_eq!(session(&shared.store.load()), Some((Some(photos.join("c.jpg")), Some(1), Some(3))));
         // A file no longer listed, or none named: the position stands in.
         for at in [Some(photos.join("b.jpg")), None] {
-            let (_, saved) = call(save_position, &shared, args(json!({ "i": 2, "at": at })));
+            let (_, saved) = call(save, &shared, args(json!({ "i": 2, "at": at })));
             assert_eq!(saved["index"], json!(2));
             assert_eq!(session(&shared.store.load()), Some((Some(photos.join("d.jpg")), Some(2), Some(3))));
         }
@@ -2030,21 +2506,21 @@ mod tests {
             args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             args
         };
-        let (_, before) = call(playlist_info, &shared, id.clone());
+        let (_, before) = call(info, &shared, id.clone());
         // The window trashes d.jpg, and a file manager renames c.jpg, while a
         // page that has every slide shows b.jpg.
         std::fs::remove_file(photos.join("d.jpg")).unwrap();
         std::fs::rename(photos.join("c.jpg"), photos.join("z.jpg")).unwrap();
-        let (_, saved) = call(save_position, &shared, with(json!({ "i": 1, "at": photos.join("b.jpg") })));
+        let (_, saved) = call(save, &shared, with(json!({ "i": 1, "at": photos.join("b.jpg") })));
         assert_ne!(saved["version"], before["version"], "the page reloads");
         assert_eq!((&saved["index"], &saved["total"]), (&json!(1), &json!(4)));
         // The next save scans the folder again, for the new name.
-        call(save_position, &shared, with(json!({ "i": 1, "at": photos.join("b.jpg") })));
-        let (_, now) = call(playlist_info, &shared, with(json!({ "v": settled_version(&shared, &id) })));
+        call(save, &shared, with(json!({ "i": 1, "at": photos.join("b.jpg") })));
+        let (_, now) = call(info, &shared, with(json!({ "v": settled_version(&shared, &id) })));
         assert_eq!(now["total"], json!(5));
         // A page that showed d.jpg from its cache saves the file now at its
         // position, never the one in the trash.
-        call(save_position, &shared, with(json!({ "i": 3, "at": photos.join("d.jpg") })));
+        call(save, &shared, with(json!({ "i": 3, "at": photos.join("d.jpg") })));
         let last = shared.store.load().find(&photos, Sort::Name).and_then(|s| s.last_path.clone());
         assert_eq!(last, Some(photos.join("f.jpg")));
         // One the page asks for makes it reload.
@@ -2082,10 +2558,10 @@ mod tests {
             args.as_object_mut().unwrap().insert("i".into(), json!(i));
             args
         };
-        let (_, before) = call(playlist_info, &shared, id.clone());
+        let (_, before) = call(info, &shared, id.clone());
         // A missing file stays in its place, as in the window.
         std::fs::remove_file(photos.join("b.jpg")).unwrap();
-        let (_, saved) = call(save_position, &shared, with(0));
+        let (_, saved) = call(save, &shared, with(0));
         assert_eq!((&saved["version"], &saved["total"]), (&before["version"], &json!(3)));
         let mut at_b = with(1);
         at_b["v"] = before["version"].clone();
@@ -2093,10 +2569,10 @@ mod tests {
         assert_eq!((status, &missing["exists"]), (200, &json!(false)));
         // The list written again: a playing page's next save scans it.
         write(&["c.jpg", "a.jpg"], SystemTime::now());
-        call(save_position, &shared, with(0));
+        call(save, &shared, with(0));
         let v = settled_version(&shared, &id);
         assert_ne!(v, before["version"]);
-        let (_, now) = call(playlist_info, &shared, id.clone());
+        let (_, now) = call(info, &shared, id.clone());
         assert_eq!((&now["total"], &now["version"]), (&json!(2), &v));
     }
 
@@ -2126,9 +2602,9 @@ mod tests {
         assert_eq!([size(0), size(1)], [std::cmp::Ordering::Greater, std::cmp::Ordering::Less]);
 
         // The page on screen is kept, for this file only.
-        call(save_position, &shared, with(json!({ "i": 1, "at": path, "page": 1 })));
+        call(save, &shared, with(json!({ "i": 1, "at": path, "page": 1 })));
         let place = |args: Value| {
-            let (_, p) = call(playlist_info, &shared, args);
+            let (_, p) = call(info, &shared, args);
             (p["index"].clone(), p["page"].clone())
         };
         assert_eq!(place(with(json!({}))), (json!(1), json!(1)));
@@ -2137,7 +2613,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(call(item, &shared, with(json!({ "i": 1 }))).0, 409);
         assert_eq!(place(with(json!({ "i": 1, "at": path, "page": 1 }))), (json!(1), json!(0)));
-        call(save_position, &shared, with(json!({ "i": 0, "at": photos.join("a.jpg") })));
+        call(save, &shared, with(json!({ "i": 0, "at": photos.join("a.jpg") })));
         assert_eq!(shared.store.load().recents[0].last_page, 0);
     }
 
@@ -2146,10 +2622,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg"]);
         let args = json!({ "id": encode_id(&photos), "sort": "name", "i": 0 });
-        let (_, before) = call(playlist_info, &shared, args.clone());
+        let (_, before) = call(info, &shared, args.clone());
         // Its drive unplugged, say: the files are not gone from it.
         std::fs::rename(&photos, dir.path().join("away")).unwrap();
-        let (_, saved) = call(save_position, &shared, args);
+        let (_, saved) = call(save, &shared, args);
         assert_eq!((&saved["version"], &saved["total"]), (&before["version"], &json!(2)));
     }
 
@@ -2159,26 +2635,26 @@ mod tests {
         let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg"]);
         let args = json!({ "id": encode_id(&photos), "sort": "name", "i": 1 });
         let written = || std::fs::metadata(shared.store.path()).unwrap().modified().unwrap();
-        call(save_position, &shared, args.clone());
+        call(save, &shared, args.clone());
         // Saved a minute ago, as the clock counts seconds.
         shared.store.edit(|st| st.recents[0].last_used -= 60);
         let first = written();
         std::thread::sleep(Duration::from_millis(20));
-        let (_, again) = call(save_position, &shared, args.clone());
+        let (_, again) = call(save, &shared, args.clone());
         assert_eq!((written(), &again["ok"]), (first, &json!(true)));
         // Another slideshow watched meanwhile: the same save makes this one
         // the most recent again, once.
         shared.store.edit(|st| st.upsert(Session::new(dir.path().join("other"), SourceKind::Folder, Sort::Name, 5.0, false)));
         let other = written();
         std::thread::sleep(Duration::from_millis(20));
-        call(save_position, &shared, args.clone());
+        call(save, &shared, args.clone());
         assert_ne!(written(), other);
         assert!(shared.store.load().recents[0].same_as(&photos, Sort::Name));
         // The only file gone: the answer says so, with nothing to save.
-        let (_, before) = call(playlist_info, &shared, args.clone());
+        let (_, before) = call(info, &shared, args.clone());
         std::fs::remove_file(photos.join("a.jpg")).unwrap();
         std::fs::remove_file(photos.join("b.jpg")).unwrap();
-        let (status, empty) = call(save_position, &shared, args);
+        let (status, empty) = call(save, &shared, args);
         assert_eq!((status, &empty["total"]), (200, &json!(0)));
         assert_ne!(empty["version"], before["version"]);
     }
@@ -2205,39 +2681,39 @@ mod tests {
         std::fs::create_dir(&trash).unwrap();
         let total = || {
             let v = settled_version(&shared, &id);
-            let (_, now) = call(playlist_info, &shared, id.clone());
+            let (_, now) = call(info, &shared, id.clone());
             assert_eq!(now["version"], v);
             now["total"].clone()
         };
-        call(playlist_info, &shared, id.clone());
+        call(info, &shared, id.clone());
         // The window trashes d.jpg while a page shows b.jpg: the page's next
         // save takes it out, and the one after scans the folder again.
         std::fs::rename(photos.join("d.jpg"), trash.join("d.jpg")).unwrap();
-        call(save_position, &shared, at_b.clone());
-        call(save_position, &shared, at_b.clone());
+        call(save, &shared, at_b.clone());
+        call(save, &shared, at_b.clone());
         assert_eq!(total(), json!(5));
         // Its Ctrl+Z puts it back: the next save brings it back.
         let before = settled_version(&shared, &id);
         std::fs::rename(trash.join("d.jpg"), photos.join("d.jpg")).unwrap();
-        call(save_position, &shared, at_b.clone());
+        call(save, &shared, at_b.clone());
         assert_eq!(total(), json!(6));
-        let (_, saved) = call(save_position, &shared, at_b.clone());
+        let (_, saved) = call(save, &shared, at_b.clone());
         assert_ne!(saved["version"], before, "the page reloads");
         // So does an open, with no page playing.
         std::fs::rename(photos.join("e.jpg"), trash.join("e.jpg")).unwrap();
-        call(save_position, &shared, at_b.clone());
-        call(save_position, &shared, at_b.clone());
+        call(save, &shared, at_b.clone());
+        call(save, &shared, at_b.clone());
         assert_eq!(total(), json!(5));
         std::fs::rename(trash.join("e.jpg"), photos.join("e.jpg")).unwrap();
-        call(playlist_info, &shared, id.clone());
+        call(info, &shared, id.clone());
         assert_eq!(total(), json!(6));
         // And a file this server found gone when asked to delete it.
-        let (_, before) = call(playlist_info, &shared, id.clone());
+        let (_, before) = call(info, &shared, id.clone());
         std::fs::rename(photos.join("c.jpg"), trash.join("c.jpg")).unwrap();
         let (_, gone) = call(delete, &shared, json!({ "id": encode_id(&photos), "sort": "name", "i": 2, "v": before["version"] }));
         assert_eq!((&gone["gone"], &gone["total"]), (&json!(true), &json!(5)));
         std::fs::rename(trash.join("c.jpg"), photos.join("c.jpg")).unwrap();
-        call(save_position, &shared, at_b);
+        call(save, &shared, at_b);
         assert_eq!(total(), json!(6));
     }
 

@@ -404,7 +404,8 @@
   // copied image addresses, where the token would hand out full access.
   // The page's own address keeps ?k=, as bookmarks and home-screen icons
   // need it.
-  const K = new URLSearchParams(location.search).get('k');
+  const params = new URLSearchParams(location.search);
+  const K = params.get('k');
   let tokenInUrls = !!K;
   const withK = (url) => (tokenInUrls ? url + (url.includes('?') ? '&' : '?') + 'k=' + encodeURIComponent(K) : url);
   const $ = (id) => document.getElementById(id);
@@ -470,9 +471,9 @@
   }
 
   // Said once, and taken back by the next request that gets through.
-  function unreachable() {
+  function unreachable(e) {
     if (bannerOffline) return;
-    showBanner("Can't reach the PC - retrying...", { sticky: true });
+    showBanner(e.off ? 'The phone view was turned off on the PC.' : "Can't reach the PC - retrying...", { sticky: true });
     bannerOffline = true;
   }
 
@@ -489,6 +490,13 @@
     } catch (e) {
       const err = new Error(e.name === 'TimeoutError' ? 'The PC did not answer' : "Can't reach the PC");
       err.offline = true;
+      throw err;
+    }
+    // Turned off in the app's window: as good as unreachable, until it is on
+    // again.
+    if (res.status === 423) {
+      const err = new Error('The phone view is off');
+      err.offline = err.off = true;
       throw err;
     }
     if (bannerOffline) {
@@ -508,6 +516,8 @@
         closeViewer();
         showBanner('This slideshow was removed from the recent list on the PC.', { sticky: true });
       }
+      // 403: the PC has a new link.  The list says so.
+      if (res.status === 403 && viewerOpen) closeViewer();
       const err = new Error((data && data.error) || ('HTTP ' + res.status));
       err.status = res.status;
       throw err;
@@ -641,14 +651,24 @@
   els.continueBtn.addEventListener('mouseleave', () => setPathBar([HINT]));
 
   let recentsFailed = false;     // the banner shows a failed refresh
+  // The link of the app's "Play on phone": the first list that loads opens
+  // the slideshow that was on screen there.
+  let playLink = params.has('play');
   async function loadRecents() {
     try {
-      renderRecents((await getJSON('/api/recents')).items || []);
+      const items = (await getJSON('/api/recents')).items || [];
+      renderRecents(items);
       if (recentsFailed) els.banner.hidden = true;
       recentsFailed = false;
+      if (!playLink) return;
+      // Once: a reload or a bookmark shows the list.
+      playLink = false;
+      history.replaceState(null, '', K ? '/?k=' + encodeURIComponent(K) : '/');
+      const item = items.find((i) => i.play);
+      if (item) openViewer(item);
     } catch (e) {
       if (e.offline) {
-        unreachable();
+        unreachable(e);
         return;
       }
       showBanner('Could not load recents: ' + e.message, { sticky: true });
@@ -892,14 +912,14 @@
       state.sort = data.sort;
       state.durationMs = Math.round((data.duration || CONFIG.default_duration) * 1000);
       state.durationDirty = false;
+      els.trashBtn.hidden = !data.can_delete;
       state.paused = false;
-      lastSent = '';      // a new session: its first save always goes out
       viewerOpen = true;
       els.picker.hidden = true;
       els.viewer.hidden = false;
       history.pushState({ viewer: true }, '');
       renderDuration();
-      applyPlaylist(data, false);
+      applyPlaylist(data, true);
       state.lastTick = performance.now();
       raf = requestAnimationFrame(tick);
     } catch (e) {
@@ -1003,7 +1023,7 @@
       }
       // The PC is off, asleep or off the network: keep the slide (and its
       // timer) where it is, and try again until it answers.
-      unreachable();
+      unreachable(e);
       retryTimer = setTimeout(() => { if (seq === loadSeq) loadMedia(); }, 3000);
     };
     // The server's reason for a picture or video that did not load, or the
@@ -1304,8 +1324,7 @@
         action: undoAction(deleted),
       });
       if (!stillOpen()) return;
-      // The new version also makes the next session save go out even though
-      // the index is unchanged, so recents.json stops naming the trashed file.
+      // Saved at once, so that the PC stops naming the trashed file.
       if (!applyPlaylist(data, true)) closeViewer();
     } catch (e) {
       if (e.status === 409 && stillOpen()) {
@@ -1464,10 +1483,11 @@
 
   let sessionTimer = 0;
   let sessionDue = 0;     // when the save waited for goes out at the latest
-  // What the last save described.  Keyed on the list, its version and the
-  // duration as well as the index: the same index in another list, or after
-  // a delete, is a different slide and must still be saved.
-  let lastSent = '';
+  // The page moved on, or its slide time changed, since the last save.  Not
+  // when only the mapping changed: a phone lying there, paused, must not put
+  // its old place over one saved on the PC since.
+  let unsaved = false;
+  let saves = 0;
 
   // A save goes out once the slides rest for a moment, but at least every
   // few seconds while they move on faster: its answer is how a page that
@@ -1476,6 +1496,7 @@
   // (a short loop comes round to it again); the PC writes nothing for it.
   // Only leaving the page skips one that would say nothing new.
   function scheduleSessionSave() {
+    unsaved = true;
     clearTimeout(sessionTimer);
     const now = performance.now();
     if (!sessionDue) sessionDue = now + 2400;
@@ -1487,9 +1508,10 @@
     sessionDue = 0;
     if (!state.id || !state.total) return null;
     const duration = state.durationMs / 1000;
-    const key = [state.id, state.sort, state.version, state.index, state.page, duration].join('|');
-    if (key === lastSent && keepalive) return null;
-    lastSent = key;
+    const still = !unsaved;
+    if (still && keepalive) return null;
+    unsaved = false;
+    const nth = still ? 0 : ++saves;
     // No version: the save is kept even if the mapping just moved on (the
     // server would otherwise refuse it).  It names the file on screen, which
     // the server saves wherever it is now, the index standing in until the
@@ -1501,11 +1523,17 @@
     const body = { id, sort: state.sort, i: state.index, page: state.page };
     if (shown) body.at = shown.path;
     if (state.durationDirty) body.duration = duration;
+    if (still) body.still = true;     // nothing new: the PC keeps what it has
     return post('/api/session', body, { keepalive: !!keepalive }).then((data) => {
+      els.trashBtn.hidden = !data.can_delete;
       // Renumbered elsewhere: stay on the file on screen, as after a 409.
       if (data.version !== version && viewerOpen && state.id === id && state.version === version) reloadPlaylist();
-    }, () => { if (lastSent === key) lastSent = ''; });    // retried by the next flush
+    }, () => { if (nth === saves) unsaved = true; });    // the latest: sent again by the next flush
   }
+
+  // The PC shows which phones are watching, and stays awake for them: a page
+  // on screen lets it know, as the list does by loading again.
+  setInterval(() => { if (viewerOpen && !document.hidden) flushSession(false); }, 20000);
 
   window.addEventListener('pagehide', () => flushSession(true));
   document.addEventListener('visibilitychange', () => {
@@ -1529,7 +1557,7 @@
   async function boot() {
     if (K) {
       try {
-        tokenInUrls = !(await fetch('/api/recents', { cache: 'no-store' })).ok;
+        tokenInUrls = (await fetch('/api/recents', { cache: 'no-store' })).status === 403;
       } catch (e) { /* unreachable for now: keep it */ }
     }
     loadRecents();

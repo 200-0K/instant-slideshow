@@ -23,6 +23,7 @@ close it, change the file, and open it again.
 | `cache_mb` | 384 | Memory for decoded slides, in megabytes (at least 64). |
 | `animation_budget_mb` | 256 | Animations up to this size, in megabytes, are kept whole; longer ones stream. |
 | `check_for_updates` | true | Ask GitHub once a day whether there is a newer version. The menu on the start screen has a checkbox for it. |
+| `phones_can_delete` | true | Let the [web view](WEB-VIEW.md) move files to the Recycle Bin or Trash. The **Play on phone** panel has a checkbox for it. |
 | `include_hidden` | false | Scan hidden files and folders. |
 | `include_cloud_files` | false | Include OneDrive and other files that are not downloaded yet (showing them downloads them). On Windows the start screen has a checkbox for it. |
 

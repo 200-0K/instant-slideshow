@@ -8,7 +8,8 @@ use crate::store::{self, Session, Settings, SourceKind, State};
 use crate::update::{self, Version};
 
 use super::Cmd;
-use super::chrome::{BAR_HEIGHT, Icon, double_clicked, icon_atom, icon_button, paint_icon};
+use super::chrome::{BAR_HEIGHT, Icon, WinState, double_clicked, icon_atom, icon_button, icon_button_enabled, paint_icon};
+use super::phone;
 use super::updates::{Ask, Status};
 
 /// The height the help line at the foot of the start screen takes; where
@@ -33,14 +34,14 @@ pub struct Picker {
 }
 
 impl Picker {
-    pub fn ui(&mut self, ui: &mut egui::Ui, state: &mut State, updates: &Status, out: &mut Vec<Cmd>, fullscreen: bool) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, state: &mut State, updates: &Status, out: &mut Vec<Cmd>, win: WinState) {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_gray(18));
         // A title bar to move the window by (unless fullscreen), with the
         // window buttons.  Tab does not stop on it.
         let bar = egui::Rect::from_min_size(rect.min, vec2(rect.width(), BAR_HEIGHT));
         let bg = ui.interact(bar, egui::Id::unique("picker-drag"), Sense::CLICK | Sense::DRAG);
-        if bg.drag_started() && !fullscreen {
+        if bg.drag_started() && !win.fullscreen {
             out.push(Cmd::DragWindow);
         }
         if double_clicked(&bg) {
@@ -49,9 +50,14 @@ impl Picker {
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(bar.shrink2(vec2(10.0, 0.0))).layout(Layout::right_to_left(Align::Center)),
             |ui| {
-                super::chrome::window_buttons(ui, out, fullscreen);
+                super::chrome::window_buttons(ui, out, win.fullscreen);
                 ui.add_space(8.0);
                 menu(ui, &mut state.settings, updates, out);
+                // The phone plays what is in the Recent list.
+                let tip = if state.recents.is_empty() { "Play on phone: open a folder first" } else { "Play on phone" };
+                if icon_button_enabled(ui, Icon::Phone { on: win.phone }, tip, !state.recents.is_empty()) {
+                    out.push(Cmd::Phone(phone::Ask::Show));
+                }
             },
         );
 
@@ -142,10 +148,10 @@ impl Picker {
             RichText::new("Open a folder, a picture, or a list of files — or drop one on this window.").color(Color32::from_gray(150)),
         );
         ui.add_space(14.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            let button = |icon, label| egui::Button::new((icon_atom(icon), RichText::new(label).size(15.0))).min_size(vec2(150.0, 34.0));
             for (icon, label, cmd) in [(Icon::Folder, "Open folder…", Cmd::PickFolder), (Icon::Picture, "Open file…", Cmd::PickFile)] {
-                let text = RichText::new(label).size(15.0);
-                if reveal(ui.add(egui::Button::new((icon_atom(icon), text)).min_size(vec2(150.0, 34.0)))).clicked() {
+                if reveal(ui.add(button(icon, label))).clicked() {
                     out.push(cmd);
                 }
             }
@@ -265,7 +271,7 @@ fn notice(ui: &mut egui::Ui, updates: &Status, beside: bool, out: &mut Vec<Cmd>)
 }
 
 /// Scroll a widget into view when Tab moves to it: egui does not.
-fn reveal(r: egui::Response) -> egui::Response {
+pub(super) fn reveal(r: egui::Response) -> egui::Response {
     if r.gained_focus() {
         r.scroll_to_me(None);
     }
@@ -281,7 +287,7 @@ fn parse_seconds(text: &str) -> Option<f64> {
 /// that moved down under the pointer would take the next click.
 fn show_error(ctx: &egui::Context, rect: egui::Rect, width: f32, e: &str) {
     egui::Area::new(egui::Id::unique("picker-error"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .pivot(egui::Align2::CENTER_BOTTOM)
         .fixed_pos(egui::pos2(rect.center().x, rect.bottom() - 12.0))
         .interactable(false)
@@ -374,7 +380,7 @@ mod tests {
         let mut shapes = Vec::new();
         for _ in 0..3 {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
-            shapes = ctx.run_ui(input, |ui| picker.ui(ui, &mut state, &Status::Nothing, &mut Vec::new(), false)).shapes;
+            shapes = ctx.run_ui(input, |ui| picker.ui(ui, &mut state, &Status::Nothing, &mut Vec::new(), WinState::default())).shapes;
         }
         shapes.iter().any(|c| match &c.shape {
             egui::Shape::Text(t) => t.galley.text().contains("Esc returns here") && c.clip_rect.contains_rect(t.visual_bounding_rect()),
@@ -399,7 +405,7 @@ mod tests {
         let mut shapes = Vec::new();
         for _ in 0..3 {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
-            shapes = ctx.run_ui(input, |ui| picker.ui(ui, &mut state, updates, &mut Vec::new(), false)).shapes;
+            shapes = ctx.run_ui(input, |ui| picker.ui(ui, &mut state, updates, &mut Vec::new(), WinState::default())).shapes;
         }
         let text = |c: egui::epaint::ClippedShape| match c.shape {
             egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
@@ -454,7 +460,7 @@ mod tests {
             let mut out = Vec::new();
             let _ = ctx.run_ui(input, |ui| {
                 if picker_shown {
-                    picker.ui(ui, &mut state, &Status::Nothing, &mut out, false);
+                    picker.ui(ui, &mut state, &Status::Nothing, &mut out, WinState::default());
                 } else {
                     ui.put(egui::Rect::from_center_size(at, egui::vec2(32.0, 28.0)), egui::Button::new("Home"));
                 }

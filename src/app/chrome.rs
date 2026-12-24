@@ -14,6 +14,7 @@ use crate::media::format::{Category, filter_label};
 use crate::store::{self, SourceKind};
 
 use super::Cmd;
+use super::phone::Ask;
 use super::slides::{Img, Slide};
 use super::texture::Texture;
 use super::viewer::{Action, Viewer};
@@ -21,12 +22,12 @@ use super::viewer::{Action, Viewer};
 pub const BAR_HEIGHT: f32 = 38.0;
 const VIDEO_BAR_HEIGHT: f32 = 44.0;
 const SCRUBBER_HEIGHT: f32 = 64.0;
-const ACCENT: Color32 = Color32::from_rgb(90, 160, 255);
+pub const ACCENT: Color32 = Color32::from_rgb(90, 160, 255);
 /// A top bar narrower than this leaves the order and filter to the menu.
 const COMPACT_BAR: f32 = 800.0;
-/// Below this width (points) the top bar has no Previous, Next, Open, Delete
-/// and Undo buttons: the keys do all five, and the menu the last three.
-const BUTTONS_BAR: f32 = 520.0;
+/// Below this width (points) the top bar has no Previous, Next, Open, Phone,
+/// Delete and Undo buttons: the keys do them all, and the menu the last four.
+const BUTTONS_BAR: f32 = 556.0;
 /// Room kept between a message and the window's sides and foot.
 const MESSAGE_MARGIN: f32 = 12.0;
 
@@ -34,6 +35,8 @@ const MESSAGE_MARGIN: f32 = 12.0;
 #[derive(Clone, Copy, Default)]
 pub struct WinState {
     pub fullscreen: bool,
+    /// The phone view is on.
+    pub phone: bool,
 }
 
 impl Viewer {
@@ -81,9 +84,11 @@ impl Viewer {
         }
         // No control keeps the keyboard: the viewer's keys always work, and
         // Space or Enter never press a button that Tab or an arrow key
-        // focused.
+        // focused.  Those of a panel over the slideshow do.
         ctx.memory_mut(|m| {
-            if let Some(id) = m.focused() {
+            if m.top_modal_layer().is_none()
+                && let Some(id) = m.focused()
+            {
                 m.surrender_focus(id);
             }
         });
@@ -258,9 +263,9 @@ impl Viewer {
                     self.duration_control(ui, out);
                     // Buttons for what the keys do, where there is room.
                     let buttons = inner.width() >= BUTTONS_BAR;
-                    let mut act = |ui: &mut egui::Ui, icon, tip, enabled, action| {
+                    let mut act = |ui: &mut egui::Ui, icon, tip, enabled, cmd| {
                         if icon_button_enabled(ui, icon, tip, enabled) {
-                            out.push(Cmd::View(action));
+                            out.push(cmd);
                         }
                     };
                     if buttons {
@@ -269,19 +274,20 @@ impl Viewer {
                         // undo, so a quick second click on Delete never lands
                         // on it.
                         if super::ops::CAN_RESTORE {
-                            act(ui, Icon::Undo, "Undo delete (Ctrl+Z)", !self.undo.is_empty(), Action::Undo);
+                            act(ui, Icon::Undo, "Undo delete (Ctrl+Z)", !self.undo.is_empty(), Cmd::View(Action::Undo));
                         }
                         let tip = if cfg!(windows) { "Move to the Recycle Bin (Del)" } else { "Move to the Trash (Del)" };
-                        act(ui, Icon::Delete, tip, self.nav.current.is_some(), Action::Delete);
+                        act(ui, Icon::Delete, tip, self.nav.current.is_some(), Cmd::View(Action::Delete));
                         ui.add_space(6.0);
-                        act(ui, Icon::Open, "Open in the default app (O)", self.nav.current.is_some(), Action::OpenDefault);
+                        act(ui, Icon::Phone { on: win.phone }, "Play on phone (P)", true, Cmd::Phone(Ask::Show));
+                        act(ui, Icon::Open, "Open in the default app (O)", self.nav.current.is_some(), Cmd::View(Action::OpenDefault));
                         ui.add_space(6.0);
-                        act(ui, Icon::Next, "Next (Right arrow)", true, Action::Next);
+                        act(ui, Icon::Next, "Next (Right arrow)", true, Cmd::View(Action::Next));
                     }
                     let (play, tip) = if self.paused { (Icon::Play, "Play (Space)") } else { (Icon::Pause, "Pause (Space)") };
-                    act(ui, play, tip, true, Action::TogglePause);
+                    act(ui, play, tip, true, Cmd::View(Action::TogglePause));
                     if buttons {
-                        act(ui, Icon::Prev, "Previous (Left arrow)", true, Action::Prev);
+                        act(ui, Icon::Prev, "Previous (Left arrow)", true, Cmd::View(Action::Prev));
                     }
                     ui.add_space(12.0);
                     self.title(ui);
@@ -412,6 +418,7 @@ impl Viewer {
         menu_item(ui, out, "Copy picture", "Ctrl+C", Cmd::View(Action::Copy));
         menu_item(ui, out, "Open in the default app", "O", Cmd::View(Action::OpenDefault));
         menu_item(ui, out, "Show in folder", "", Cmd::View(Action::Reveal));
+        menu_item(ui, out, "Play on phone…", "P", Cmd::Phone(Ask::Show));
         menu_item(ui, out, "Rotate", "R", Cmd::View(Action::Rotate(1)));
         ui.separator();
         menu_item(ui, out, "Delete", "Del", Cmd::View(Action::Delete));
@@ -629,9 +636,10 @@ fn message_layout(p: &egui::Painter, rect: Rect, title: String, detail: String) 
 /// egui would keep the area on screen, sized at first by a guess (600 by
 /// 400) and then by what was laid out in it, from where that moved it to:
 /// a strip at the window's foot would rise and stay a tall, invisible pane
-/// over the picture, taking its clicks and wheel.
+/// over the picture, taking its clicks and wheel.  Below menus and panels,
+/// also when it comes up after them.
 fn strip(ctx: &egui::Context, id: Id, rect: Rect, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Area::new(id).fixed_pos(rect.min).default_size(rect.size()).constrain(false).order(Order::Foreground).show(ctx, |ui| {
+    egui::Area::new(id).fixed_pos(rect.min).default_size(rect.size()).constrain(false).order(Order::Middle).show(ctx, |ui| {
         ui.set_min_size(rect.size());
         add(ui);
     });
@@ -667,6 +675,10 @@ pub enum Icon {
     Open,
     Delete,
     Undo,
+    /// A phone, with a dot while the phone view is on.
+    Phone {
+        on: bool,
+    },
 }
 
 /// A flat button with a drawn icon (crisp at any scale, no font needed).
@@ -692,7 +704,7 @@ fn icon_button_sensing(ui: &mut egui::Ui, icon: Icon, tip: &str, sense: Sense) -
 
 /// An icon button that is greyed out and takes no click unless `enabled`.
 /// Returns whether it was clicked.
-fn icon_button_enabled(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool) -> bool {
+pub fn icon_button_enabled(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool) -> bool {
     ui.add_enabled_ui(enabled, |ui| icon_button(ui, icon, tip).on_disabled_hover_text(tip)).inner.clicked()
 }
 
@@ -811,6 +823,14 @@ pub fn paint_icon(p: &egui::Painter, icon: Icon, m: Pos2, c: Color32) {
             }));
             arc.push(m + vec2(-3.5, 6.0));
             p.line(arc, st);
+        }
+        Icon::Phone { on } => {
+            let body = Rect::from_min_max(m + vec2(-4.5, -7.5), m + vec2(4.5, 7.5));
+            p.rect_stroke(body, CornerRadius::same(2), st, egui::StrokeKind::Middle);
+            p.line_segment([m + vec2(-1.5, 5.0), m + vec2(1.5, 5.0)], st);
+            if on {
+                p.circle_filled(m + vec2(5.5, -6.5), 3.0, ACCENT);
+            }
         }
     }
 }
@@ -1055,6 +1075,38 @@ mod tests {
                 assert!(set.get().is_some_and(|v| (40.0..60.0).contains(&v)), "{:?} {case:?}", set.get());
             }
         }
+    }
+
+    #[test]
+    fn controls_that_come_up_under_a_panel_stay_under_it() {
+        let size = vec2(400.0, 300.0);
+        let bar = Rect::from_min_size(Pos2::ZERO, vec2(size.x, BAR_HEIGHT));
+        let at = bar.center();
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let ctx = egui::Context::default();
+        let frame = |controls: bool, events: Vec<egui::Event>| {
+            let (mut deleted, mut closed) = (false, false);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                if controls {
+                    let delete = |ui: &mut egui::Ui| deleted |= ui.add_sized(bar.size(), egui::Button::new("Delete")).clicked();
+                    strip(ui.ctx(), Id::unique("bar"), bar, delete);
+                }
+                let panel = egui::Modal::new(Id::unique("panel")).show(ui.ctx(), |ui| ui.label("Panel"));
+                closed |= panel.backdrop_response.clicked();
+            });
+            (deleted, closed)
+        };
+        for _ in 0..3 {
+            frame(false, Vec::new());
+        }
+        // The pointer moves: the controls come up.
+        for _ in 0..3 {
+            frame(true, vec![egui::Event::PointerMoved(at)]);
+        }
+        frame(true, vec![button(true)]);
+        assert_eq!(frame(true, vec![button(false)]), (false, true));
     }
 
     #[test]
