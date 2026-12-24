@@ -704,7 +704,7 @@ fn icon_button_sensing(ui: &mut egui::Ui, icon: Icon, tip: &str, sense: Sense) -
 
 /// An icon button that is greyed out and takes no click unless `enabled`.
 /// Returns whether it was clicked.
-fn icon_button_enabled(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool) -> bool {
+pub fn icon_button_enabled(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool) -> bool {
     ui.add_enabled_ui(enabled, |ui| icon_button(ui, icon, tip).on_disabled_hover_text(tip)).inner.clicked()
 }
 

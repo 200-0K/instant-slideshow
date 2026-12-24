@@ -2,6 +2,7 @@
 //! panel that shows its link as a QR code.  Nothing listens on the network
 //! before the user first asks for it, and it ends with the app.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, CornerRadius, Layout, RichText, vec2};
@@ -11,9 +12,8 @@ use super::Cmd;
 use super::chrome::{ACCENT, Icon, icon_button};
 use super::ops::open_clipboard;
 use crate::collection::Sort;
-use crate::media::loader::Wake;
-use crate::serve::{Link, PhoneView};
-use crate::store::Store;
+use crate::serve::{Device, Link, PhoneView};
+use crate::store::{self, Settings, Store};
 
 /// What the button and the panel's own buttons ask for.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,11 +26,14 @@ pub enum Ask {
     /// Show the link for another of the computer's networks.
     Network(usize),
     CopyLink,
+    /// Make a new link, and end the old one.
+    NewLink,
+    /// Play here what a phone plays, from its slide.
+    Here(PathBuf, Sort),
 }
 
-/// A phone that asked for something this recently is still watching: a page
-/// that plays saves its place every two minutes at least, and one that shows
-/// the list asks for it again.
+/// The computer stays awake this long after a phone last asked for something,
+/// so that one that was locked for a moment finds it.
 const WATCHING: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
@@ -58,7 +61,7 @@ struct Panel {
 /// The slideshow on screen when the panel opens.
 pub struct Playing {
     pub name: String,
-    pub source: std::path::PathBuf,
+    pub source: PathBuf,
     pub sort: Sort,
     /// It was paused for the panel.
     pub paused: bool,
@@ -80,25 +83,24 @@ impl Phone {
     }
 
     /// A phone has opened the link since the panel showed it.
-    fn connected(&self) -> bool {
+    fn taken_over(&self) -> bool {
         let opened = self.view.as_ref().and_then(PhoneView::opened);
         self.panel.as_ref().is_some_and(|p| opened.is_some_and(|t| t > p.since))
     }
 
-    /// Turn the phone view on and open the panel.  `wake` brings the window
-    /// round when a phone comes.
-    pub fn show(&mut self, store: Option<&Store>, playing: Option<Playing>, wake: Wake) {
+    /// Turn the phone view on and open the panel.
+    pub fn show(&mut self, store: Option<&Store>, playing: Option<Playing>) {
         let paused = playing.as_ref().is_some_and(|p| p.paused);
         let name = playing.as_ref().map(|p| p.name.clone());
         let since = Instant::now();
-        let links = self.turn_on(store, playing.map(|p| (p.source, p.sort)), wake);
+        let links = self.turn_on(store, playing.map(|p| (p.source, p.sort)));
         if let Err(e) = &links {
             log::warn!("{e}");
         }
         self.panel = Some(Panel { playing: name, links, at: 0, code: None, since, paused, copied: false });
     }
 
-    fn turn_on(&mut self, store: Option<&Store>, play: Option<(std::path::PathBuf, Sort)>, wake: Wake) -> Result<Vec<Link>, String> {
+    fn turn_on(&mut self, store: Option<&Store>, play: Option<(PathBuf, Sort)>) -> Result<Vec<Link>, String> {
         if self.view.as_ref().is_some_and(PhoneView::failed) {
             self.view = None;
         }
@@ -109,7 +111,7 @@ impl Phone {
                 none.insert(PhoneView::start(store.clone())?)
             }
         };
-        view.turn_on(play, wake);
+        view.turn_on(play);
         let links = view.links();
         if links.is_empty() {
             // Not on unseen: no link was shown, and nothing here says so.
@@ -122,7 +124,7 @@ impl Phone {
     /// Close the panel.  Whether the slideshow it paused should go on: it
     /// stays paused if a phone has taken over.
     pub fn close(&mut self) -> bool {
-        let go_on = !self.connected();
+        let go_on = !self.taken_over();
         self.panel.take().is_some_and(|p| p.paused) && go_on
     }
 
@@ -138,6 +140,15 @@ impl Phone {
         }
     }
 
+    pub fn new_link(&mut self) {
+        if let (Some(v), Some(p)) = (&self.view, &mut self.panel) {
+            v.new_link();
+            let links = v.links();
+            p.at = p.at.min(links.len().saturating_sub(1));
+            (p.links, p.code, p.copied) = (Ok(links), None, false);
+        }
+    }
+
     pub fn copy_link(&mut self) {
         let Some(p) = &mut self.panel else { return };
         let Some(link) = p.link() else { return };
@@ -148,9 +159,11 @@ impl Phone {
     }
 
     /// The panel, over everything else.
-    pub fn ui(&mut self, ctx: &egui::Context, out: &mut Vec<Cmd>) {
-        let connected = self.connected();
+    pub fn ui(&mut self, ctx: &egui::Context, settings: &mut Settings, out: &mut Vec<Cmd>) {
         let Some(p) = &mut self.panel else { return };
+        let devices = self.view.as_ref().map(PhoneView::devices).unwrap_or_default();
+        // Phones come, move on and go.
+        ctx.request_repaint_after(Duration::from_secs(1));
         let screen = ctx.content_rect().size();
         let margin = if screen.x < 480.0 || screen.y < 400.0 { 12.0 } else { 22.0 };
         let width = (screen.x - 2.0 * margin - 16.0).min(640.0);
@@ -159,11 +172,15 @@ impl Phone {
             .stroke(egui::Stroke::new(1.0, Color32::from_gray(60)))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(margin);
-        let modal =
-            egui::Modal::new(egui::Id::unique("phone")).frame(frame).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique(("phone", p.since)))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(170))
+            .show(ctx, |ui| {
                 ui.set_width(width);
+                // Room to grow into: a phone more is a row more.
+                ui.set_max_height(screen.y - 2.0 * margin - 16.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Play on your phone").size(20.0).color(Color32::from_gray(240)));
+                    ui.label(RichText::new("Play on phone").size(18.0).color(Color32::from_gray(240)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_button(ui, Icon::Close, "Close (Esc)").clicked() {
                             out.push(Cmd::Phone(Ask::Close));
@@ -174,7 +191,7 @@ impl Phone {
                 let room = screen.y - 2.0 * margin - ui.min_rect().height() - 24.0;
                 egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
                     ui.add_space(10.0);
-                    p.body(ui, vec2(width, room), connected, out);
+                    p.body(ui, vec2(width, room), &devices, settings, out);
                 });
             });
         if modal.backdrop_response.clicked() {
@@ -188,21 +205,21 @@ impl Panel {
         self.links.as_ref().ok()?.get(self.at)
     }
 
-    fn body(&mut self, ui: &mut egui::Ui, room: egui::Vec2, connected: bool, out: &mut Vec<Cmd>) {
-        const CODE: f32 = 250.0;
+    fn body(&mut self, ui: &mut egui::Ui, room: egui::Vec2, devices: &[Device], settings: &mut Settings, out: &mut Vec<Cmd>) {
+        const CODE: f32 = 232.0;
         const GAP: f32 = 22.0;
         if let Err(problem) = &self.links {
             ui.label(RichText::new(problem).color(Color32::from_rgb(240, 120, 110)));
             return;
         }
-        // The code beside the steps, or above them in a narrow window.
+        // The code beside the rest, or above it in a narrow window.
         if room.x >= CODE + GAP + 220.0 {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
                 self.code(ui, CODE);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    self.steps(ui, connected, out);
+                    self.details(ui, devices, settings, out);
                 });
             });
         } else {
@@ -210,7 +227,7 @@ impl Panel {
             let side = CODE.min(room.x).min((room.y - 10.0).max(120.0));
             ui.vertical_centered(|ui| self.code(ui, side));
             ui.add_space(8.0);
-            self.steps(ui, connected, out);
+            self.details(ui, devices, settings, out);
         }
     }
 
@@ -229,51 +246,94 @@ impl Panel {
         ui.add(egui::Image::new((code.id(), vec2(side, side))).corner_radius(CornerRadius::same(4)).alt_text("The link as a QR code"));
     }
 
-    fn steps(&self, ui: &mut egui::Ui, connected: bool, out: &mut Vec<Cmd>) {
+    fn details(&self, ui: &mut egui::Ui, devices: &[Device], settings: &mut Settings, out: &mut Vec<Cmd>) {
         let (Ok(links), Some(link)) = (&self.links, self.link()) else { return };
-        let text = |s: String| RichText::new(s).color(Color32::from_gray(225));
-        let small = |s: &str| RichText::new(s).size(12.0).color(Color32::from_gray(140));
         ui.spacing_mut().item_spacing.y = 6.0;
-        ui.label(text("1.  Connect the phone to the same Wi-Fi as this computer.".into()));
-        ui.label(text("2.  Point its camera at the code, and open the link.".into()));
-        ui.add_space(2.0);
-        ui.label(text(match &self.playing {
+        ui.label(text("Scan with the phone's camera, on the same Wi-Fi."));
+        ui.label(small(&match &self.playing {
             Some(name) => format!("“{name}” opens at this picture."),
-            None => "Then pick a slideshow.".into(),
+            None => "Your recent slideshows open there.".into(),
         }));
-        ui.add_space(8.0);
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(&link.url).size(12.0).color(ACCENT)).wrap_mode(egui::TextWrapMode::Wrap));
+        ui.horizontal_wrapped(|ui| {
+            for (label, tip, ask) in [
+                (if self.copied { "Link copied" } else { "Copy link" }, "To send it to the phone", Ask::CopyLink),
+                ("New link", "The old link stops working, also for phones connected now", Ask::NewLink),
+                ("Turn off", "Phones can no longer connect", Ask::TurnOff),
+            ] {
+                if ui.button(label).on_hover_text(tip).clicked() {
+                    out.push(Cmd::Phone(ask));
+                }
+            }
+        });
         if links.len() > 1 {
             ui.horizontal_wrapped(|ui| {
-                ui.label(small("This computer's network"));
-                egui::ComboBox::from_id_salt("phone-network").selected_text(&link.network).show_ui(ui, |ui| {
+                ui.label(small("Network"));
+                let list = egui::ComboBox::from_id_salt("phone-network").selected_text(&link.network).show_ui(ui, |ui| {
                     for (i, l) in links.iter().enumerate() {
                         if ui.selectable_label(i == self.at, &l.network).clicked() {
                             out.push(Cmd::Phone(Ask::Network(i)));
                         }
                     }
                 });
+                list.response.on_hover_text("The one that the phone is on too");
             });
         }
-        ui.add(egui::Label::new(RichText::new(&link.url).size(12.5).color(ACCENT)).wrap_mode(egui::TextWrapMode::Wrap));
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            if ui.button(if self.copied { "Link copied" } else { "Copy link" }).clicked() {
-                out.push(Cmd::Phone(Ask::CopyLink));
-            }
-            if ui.button("Turn off").on_hover_text("Phones can no longer connect").clicked() {
-                out.push(Cmd::Phone(Ask::TurnOff));
-            }
-        });
-        ui.add_space(8.0);
-        if connected {
-            ui.label(RichText::new("Your phone is connected.").color(Color32::from_rgb(120, 210, 130)));
-        } else if cfg!(windows) {
-            ui.label(small("If Windows asks whether to allow this app on the network, choose Allow."));
+        ui.separator();
+        for d in devices {
+            device(ui, d, out);
         }
-        ui.label(small(
-            "Keep this window open while you watch. Anyone with this link can see and delete the files in your recent slideshows.",
-        ));
+        if devices.is_empty() {
+            ui.label(small("No phone connected yet."));
+            if cfg!(windows) {
+                ui.label(small("If Windows asks about network access, choose Allow."));
+            }
+        }
+        ui.separator();
+        let before = settings.clone();
+        if ui
+            .checkbox(&mut settings.phones_can_delete, "Phones can delete files")
+            .on_hover_text("They go to this computer's Recycle Bin or Trash")
+            .changed()
+        {
+            out.push(Cmd::SaveSettings(before));
+        }
+        ui.label(small("Anyone with the link can see your recent slideshows. Keep the app open while you watch."));
     }
+}
+
+fn text(s: &str) -> RichText {
+    RichText::new(s).color(Color32::from_gray(225))
+}
+
+fn small(s: &str) -> RichText {
+    RichText::new(s).size(12.0).color(Color32::from_gray(140))
+}
+
+/// A row for a connected device: what it is, and what it shows.
+fn device(ui: &mut egui::Ui, d: &Device, out: &mut Vec<Cmd>) {
+    ui.horizontal(|ui| {
+        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot.center(), 4.0, Color32::from_rgb(120, 210, 130));
+        let name = ui.label(text(d.name));
+        if let Some(a) = d.address {
+            name.on_hover_text(a.to_string());
+        }
+        let Some(p) = &d.playing else {
+            ui.label(small("choosing a slideshow"));
+            return;
+        };
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Continue here").on_hover_text("Play it on this computer, from the phone's picture").clicked() {
+                out.push(Cmd::Phone(Ask::Here(p.source.clone(), p.sort)));
+            }
+            ui.label(small(&format!("{}/{}", store::group(p.slide + 1), store::group(p.total))));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(small(&p.name)).truncate());
+            });
+        });
+    });
 }
 
 /// Scanners need this much white, in modules, round the code.
@@ -329,7 +389,7 @@ mod tests {
     #[test]
     fn without_a_settings_folder_the_panel_says_why() {
         let mut phone = Phone::default();
-        phone.show(None, None, std::sync::Arc::new(|| {}));
+        phone.show(None, None);
         assert!(phone.panel.as_ref().is_some_and(|p| p.links.is_err()));
         assert!(!phone.is_on());
     }

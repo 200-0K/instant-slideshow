@@ -8,7 +8,7 @@ use crate::store::{self, Session, Settings, SourceKind, State};
 use crate::update::{self, Version};
 
 use super::Cmd;
-use super::chrome::{BAR_HEIGHT, Icon, WinState, double_clicked, icon_atom, icon_button, paint_icon};
+use super::chrome::{BAR_HEIGHT, Icon, WinState, double_clicked, icon_atom, icon_button, icon_button_enabled, paint_icon};
 use super::phone;
 use super::updates::{Ask, Status};
 
@@ -53,6 +53,11 @@ impl Picker {
                 super::chrome::window_buttons(ui, out, win.fullscreen);
                 ui.add_space(8.0);
                 menu(ui, &mut state.settings, updates, out);
+                // The phone plays what is in the Recent list.
+                let tip = if state.recents.is_empty() { "Play on phone: open a folder first" } else { "Play on phone" };
+                if icon_button_enabled(ui, Icon::Phone { on: win.phone }, tip, !state.recents.is_empty()) {
+                    out.push(Cmd::Phone(phone::Ask::Show));
+                }
             },
         );
 
@@ -74,7 +79,7 @@ impl Picker {
                 // The height left below what is laid out so far, less the
                 // spacing that follows the next item.
                 let below = |ui: &egui::Ui| room - (ui.cursor().top() - top) - ui.spacing().item_spacing.y;
-                self.header(ui, state, updates, win.phone, out);
+                self.header(ui, state, updates, out);
                 if state.recents.is_empty() {
                     ui.label(
                         RichText::new("Slideshows you open appear here, and continue where you left off.").color(Color32::from_gray(120)),
@@ -125,7 +130,7 @@ impl Picker {
     }
 
     /// The title, the Open buttons and the settings for what they open.
-    fn header(&mut self, ui: &mut egui::Ui, state: &mut State, updates: &Status, phone_on: bool, out: &mut Vec<Cmd>) {
+    fn header(&mut self, ui: &mut egui::Ui, state: &mut State, updates: &Status, out: &mut Vec<Cmd>) {
         ui.add_space(8.0);
         let title = RichText::new("Instant Slideshow").size(26.0).color(Color32::from_gray(240));
         if ui.available_width() >= NOTICE_BESIDE {
@@ -149,11 +154,6 @@ impl Picker {
                 if reveal(ui.add(button(icon, label))).clicked() {
                     out.push(cmd);
                 }
-            }
-            // The phone plays what is in the list below.
-            let r = ui.add_enabled(!state.recents.is_empty(), button(Icon::Phone { on: phone_on }, "Play on phone…"));
-            if reveal(r).on_disabled_hover_text("Open a folder first: the phone plays what is in the Recent list.").clicked() {
-                out.push(Cmd::Phone(phone::Ask::Show));
             }
         });
         ui.add_space(10.0);

@@ -27,8 +27,8 @@ KEYS
   Esc             back
 
 ON YOUR PHONE
-  Press P in a slideshow, or "Play on phone" on the start screen, and scan the
-  code with the phone on the same Wi-Fi. Keep the app open while you watch.
+  Press the phone button at the top of the window, and scan the code with the
+  phone on the same Wi-Fi. Keep the app open while you watch.
 
 MORE
   Guide      https://github.com/200-0K/instant-slideshow/blob/HEAD/docs/USAGE.md

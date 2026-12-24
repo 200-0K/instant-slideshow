@@ -255,6 +255,8 @@ pub struct Settings {
     pub include_hidden: bool,
     /// Ask GitHub for the newest version now and then (see `update`).
     pub check_for_updates: bool,
+    /// Whether the web view may move files to the trash.
+    pub phones_can_delete: bool,
     /// Video volume 0-100, and mute.
     pub volume: f64,
     pub muted: bool,
@@ -292,6 +294,7 @@ impl Default for Settings {
             include_cloud_files: false,
             include_hidden: false,
             check_for_updates: true,
+            phones_can_delete: true,
             volume: 100.0,
             muted: false,
             cache_mb: 384,

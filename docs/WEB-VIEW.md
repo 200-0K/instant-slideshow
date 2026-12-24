@@ -13,13 +13,13 @@ phone, and nothing is uploaded: the pictures come straight from your computer.
 
 ## Start it
 
-1. In a slideshow, press the phone button in the top bar, or `P`. On the start
-   screen, press **Play on phone…**.
+1. Press the phone button at the top of the window. In a slideshow, `P` does it
+   too.
 2. With the phone on the same network, point its camera at the QR code and open
    the link. Or type the link that is shown beside it.
 
 <p align="center">
-  <img src="images/play-on-phone.png" width="80%" alt="The app's Play on your phone panel: a QR code, the link, and buttons to copy the link and to turn the phone view off">
+  <img src="images/play-on-phone.png" width="80%" alt="The app's Play on phone panel: a QR code, the link, an iPhone that is connected with a Continue here button, and a checkbox to let phones delete files">
 </p>
 
 The slideshow opens on the phone at the picture that was on the screen, and the
@@ -27,10 +27,22 @@ computer stays paused there. If no phone comes, it goes on when you close the
 panel. From the start screen, pick one of your recent slideshows on the phone.
 (Of two with the same name, each shows the folder it is in.)
 
-The phone view stays on, with a blue dot on the button, until you press **Turn
-off** in the panel or close the app. The computer does not go to sleep while a
-phone is watching. Nothing listens on the network before you first press the
-button.
+The panel also has:
+
+- **The connected phones**, each with the slideshow it plays and its picture.
+  One that was locked or closed leaves the list within a minute.
+- **Continue here** plays a phone's slideshow on the computer, from the phone's
+  picture.
+- **Copy link**, to send it to the phone some other way.
+- **New link** makes the old one useless, also for phones connected now.
+- **Turn off** shuts the phones out. When you press the phone button again, those
+  still open carry on by themselves.
+- **Phones can delete files:** take the tick away, and the delete button on the
+  phones goes too.
+
+The phone view stays on, with a blue dot on the button, until you turn it off or
+close the app. The computer does not go to sleep while a phone is watching.
+Nothing listens on the network before you first press the button.
 
 If your computer is on several networks, the panel lets you choose one. The home
 network (Wi-Fi or Ethernet) comes first, even when a VPN holds the default route.
@@ -74,7 +86,7 @@ instant-slideshow --serve [--port 8765] [--host 0.0.0.0] [--token SECRET]
 - **Sound:** the speaker button (or `M`) turns video sound on or off. Browsers
   start videos with sound only after a tap, so a video may start muted until you
   tap the speaker.
-- **Delete:** the trash button moves the slide's file to the computer's Recycle
+- **Delete** (unless you turned it off in the app): the trash button moves the slide's file to the computer's Recycle
   Bin or Trash. The message that follows has an Undo button and, after an undo,
   one for the delete before (except when the server runs on macOS, where it asks
   first instead). An undo that fails while the file is still in the trash offers
@@ -89,13 +101,14 @@ it by playing a tiny silent video, which may pause music playing in another app.
 
 ## Who can see it
 
-Anyone with the link can view, **and delete**, the slideshows in your recent
-list, so share it only with devices you trust.
+Anyone with the link can view the slideshows in your recent list, **and delete
+their files** unless you turn that off, so share it only with devices you trust.
 
 - The secret in the link (its token) is created once and kept in `web_token.txt`
   next to the [settings](SETTINGS.md), so bookmarks keep working. To lock out
-  everyone who has the old link, delete that file and start the app, or the
-  server, again.
+  everyone who has the old link, press **New link** in the panel. A `--serve`
+  that is running keeps the old one until you start it again. Without the
+  window, delete that file and start the server again.
 - The addresses of pictures opened from the page do not contain the token.
 - The link is plain `http`, not encrypted. That is fine on your own network;
   don't use it on a café's Wi-Fi, and don't open the port to the internet.
@@ -126,5 +139,6 @@ list, so share it only with devices you trust.
   public networks: Windows counts many home networks as public.
 - "Could not listen" (with `--serve`) means that the port is taken, perhaps by another copy that
   is already serving. Close it, or choose another with `--port`.
-- "Forbidden" means that the link lost its token. Open the whole link shown on
-  the computer, with the part after `?k=`.
+- "This link does not work" means that the link lost its secret, or that there is
+  a new one. Scan the code again, or open the whole link shown on the computer,
+  with the part after `?k=`.

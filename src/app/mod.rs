@@ -515,13 +515,7 @@ impl App {
         log::info!("paths handed over: {n}, opening {opens}{}", note.as_ref().map(|n| format!(", noting {n:?}")).unwrap_or_default());
         match (open, note) {
             (Some(t), note) => self.open(&t, note),
-            (None, Some(note)) => {
-                match &mut self.screen {
-                    Screen::Viewer(v) => v.toast(note),
-                    Screen::Picker => self.picker.error = Some(note),
-                }
-                self.redraw();
-            }
+            (None, Some(note)) => self.say(note),
             (None, None) => {}
         }
         if let Some(g) = &self.gfx {
@@ -581,22 +575,25 @@ impl App {
         self.recents_gen += 1;
     }
 
-    /// Continue (or start over) a recent slideshow as the store has it now,
-    /// unless its folder or list is gone: then say so and stay here.
-    fn resume(&mut self, i: usize, restart: bool) {
-        let Some(row) = self.state.recents.get(i).cloned() else { return };
-        self.reload_recents();
-        let mut s = self.state.find(&row.source, row.sort).cloned().unwrap_or(row);
+    /// Continue (or start over) a recent slideshow, unless its folder or
+    /// list is gone: then say so and stay here.
+    fn resume(&mut self, mut s: Session, restart: bool) {
         if restart {
             s.restart();
         }
         match source::check(&s) {
             Ok(start) => self.show(s, start),
-            Err(why) => {
-                self.picker.error = Some(why);
-                self.redraw();
-            }
+            Err(why) => self.say(why),
         }
+    }
+
+    /// Show a message over what is on screen.
+    fn say(&mut self, note: String) {
+        match &mut self.screen {
+            Screen::Viewer(v) => v.toast(note),
+            Screen::Picker => self.picker.error = Some(note),
+        }
+        self.redraw();
     }
 
     /// Play the slideshow on screen in another order, from the picture on
@@ -851,9 +848,10 @@ impl App {
         let out = match &mut self.screen {
             Screen::Viewer(v) => {
                 v.prepare(gfx);
+                let settings = &mut self.state.settings;
                 let out = gfx.frame(|ui| {
                     v.ui(ui, &mut cmds, win);
-                    phone.ui(ui.ctx(), &mut cmds);
+                    phone.ui(ui.ctx(), settings, &mut cmds);
                 });
                 picture = v.slide().is_some_and(|s| v.shown_at.is_some() && v.has_picture(s));
                 out
@@ -862,7 +860,7 @@ impl App {
                 let (picker, state, updates) = (&mut self.picker, &mut self.state, &self.updates.status);
                 gfx.frame(|ui| {
                     picker.ui(ui, state, updates, &mut cmds, win);
-                    phone.ui(ui.ctx(), &mut cmds);
+                    phone.ui(ui.ctx(), &mut state.settings, &mut cmds);
                 })
             }
         };
@@ -962,8 +960,12 @@ impl App {
                 }
                 self.redraw();
             }
-            Cmd::Resume(i) => self.resume(i, false),
-            Cmd::Restart(i) => self.resume(i, true),
+            Cmd::Resume(i) | Cmd::Restart(i) => {
+                if let Some(row) = self.state.recents.get(i).cloned() {
+                    self.reload_recents();
+                    self.resume(self.state.find(&row.source, row.sort).cloned().unwrap_or(row), matches!(cmd, Cmd::Restart(_)));
+                }
+            }
             Cmd::Forget(i) => {
                 if i < self.state.recents.len() {
                     let s = self.state.recents.remove(i);
@@ -1004,6 +1006,14 @@ impl App {
                 self.close_phone();
                 self.phone.turn_off();
             }
+            phone::Ask::NewLink => self.phone.new_link(),
+            phone::Ask::Here(source, sort) => {
+                self.phone.close();
+                self.reload_recents();
+                if let Some(s) = self.state.find(&source, sort).cloned() {
+                    self.resume(s, false);
+                }
+            }
         }
     }
 
@@ -1035,7 +1045,7 @@ impl App {
             self.state.go_on_at(&s);
             self.saver.save(move |st| st.go_on_at(&s));
         }
-        self.phone.show(self.store.as_ref(), playing, self.wake.clone());
+        self.phone.show(self.store.as_ref(), playing);
     }
 
     fn on_key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
@@ -1420,7 +1430,7 @@ fn takes_away(cmd: &Cmd) -> Option<bool> {
         | Cmd::Restart(_)
         | Cmd::Forget(_)
         | Cmd::Update(_)
-        | Cmd::Phone(phone::Ask::Show | phone::Ask::Close | phone::Ask::TurnOff)
+        | Cmd::Phone(phone::Ask::Show | phone::Ask::Close | phone::Ask::TurnOff | phone::Ask::Here(..))
         | Cmd::View(Action::ToggleScrubber | Action::Delete | Action::OpenDefault) => Some(false),
         _ => None,
     }
@@ -1583,10 +1593,6 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Wake => {
                 self.woken.store(false, Ordering::Release);
-                // Its panel says when a phone has come.
-                if self.phone.panel_open() {
-                    self.redraw();
-                }
             }
             UserEvent::Quit => {
                 log::info!("asked to quit");

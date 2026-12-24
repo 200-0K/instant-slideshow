@@ -329,7 +329,10 @@ so positions mean the same file in both.
 (`serve::PhoneView`, `app/phone.rs`): started by the first press, on the first
 free port from 8765, and kept until the app ends. Turned off, it answers
 data requests with 423, which the page shows and waits out: tiny_http leaves
-requests on open connections hanging once its server is gone. The link's `play`
+requests on open connections hanging once its server is gone. The panel's list of
+phones is who asked for something with the right token in the last 45 seconds, by
+address and browser: a page on screen asks every 20, also while the phone view
+is off, so phones still show when it is on again. The link's `play`
 opens what was on screen, which the recent list marks, so the QR code holds no
 path. The page then drops it from its address, so a bookmark shows the list.
 

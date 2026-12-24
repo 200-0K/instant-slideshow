@@ -516,6 +516,8 @@
         closeViewer();
         showBanner('This slideshow was removed from the recent list on the PC.', { sticky: true });
       }
+      // 403: the PC has a new link.  The list says so.
+      if (res.status === 403 && viewerOpen && url !== '/api/delete') closeViewer();
       const err = new Error((data && data.error) || ('HTTP ' + res.status));
       err.status = res.status;
       throw err;
@@ -910,6 +912,7 @@
       state.sort = data.sort;
       state.durationMs = Math.round((data.duration || CONFIG.default_duration) * 1000);
       state.durationDirty = false;
+      els.trashBtn.hidden = !data.can_delete;
       state.paused = false;
       lastSent = '';      // a new session: its first save always goes out
       viewerOpen = true;
@@ -1520,14 +1523,15 @@
     if (shown) body.at = shown.path;
     if (state.durationDirty) body.duration = duration;
     return post('/api/session', body, { keepalive: !!keepalive }).then((data) => {
+      els.trashBtn.hidden = !data.can_delete;
       // Renumbered elsewhere: stay on the file on screen, as after a 409.
       if (data.version !== version && viewerOpen && state.id === id && state.version === version) reloadPlaylist();
     }, () => { if (lastSent === key) lastSent = ''; });    // retried by the next flush
   }
 
-  // A slide can stay for an hour.  The PC, which stays awake for a page that
-  // asks for something, hears from one that plays all the while.
-  setInterval(() => { if (viewerOpen && !state.paused && !document.hidden) flushSession(false); }, 120000);
+  // The PC shows which phones are watching, and stays awake for them: a page
+  // on screen lets it know, as the list does by loading again.
+  setInterval(() => { if (viewerOpen && !document.hidden) flushSession(false); }, 20000);
 
   window.addEventListener('pagehide', () => flushSession(true));
   document.addEventListener('visibilitychange', () => {
