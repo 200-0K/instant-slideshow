@@ -84,9 +84,11 @@ impl Viewer {
         }
         // No control keeps the keyboard: the viewer's keys always work, and
         // Space or Enter never press a button that Tab or an arrow key
-        // focused.
+        // focused.  Those of a panel over the slideshow do.
         ctx.memory_mut(|m| {
-            if let Some(id) = m.focused() {
+            if m.top_modal_layer().is_none()
+                && let Some(id) = m.focused()
+            {
                 m.surrender_focus(id);
             }
         });
@@ -261,10 +263,9 @@ impl Viewer {
                     self.duration_control(ui, out);
                     // Buttons for what the keys do, where there is room.
                     let buttons = inner.width() >= BUTTONS_BAR;
-                    let mut phone = false;
-                    let mut act = |ui: &mut egui::Ui, icon, tip, enabled, action| {
+                    let mut act = |ui: &mut egui::Ui, icon, tip, enabled, cmd| {
                         if icon_button_enabled(ui, icon, tip, enabled) {
-                            out.push(Cmd::View(action));
+                            out.push(cmd);
                         }
                     };
                     if buttons {
@@ -273,25 +274,20 @@ impl Viewer {
                         // undo, so a quick second click on Delete never lands
                         // on it.
                         if super::ops::CAN_RESTORE {
-                            act(ui, Icon::Undo, "Undo delete (Ctrl+Z)", !self.undo.is_empty(), Action::Undo);
+                            act(ui, Icon::Undo, "Undo delete (Ctrl+Z)", !self.undo.is_empty(), Cmd::View(Action::Undo));
                         }
                         let tip = if cfg!(windows) { "Move to the Recycle Bin (Del)" } else { "Move to the Trash (Del)" };
-                        act(ui, Icon::Delete, tip, self.nav.current.is_some(), Action::Delete);
+                        act(ui, Icon::Delete, tip, self.nav.current.is_some(), Cmd::View(Action::Delete));
                         ui.add_space(6.0);
-                        if icon_button(ui, Icon::Phone { on: win.phone }, "Play on phone (P)").clicked() {
-                            phone = true;
-                        }
-                        act(ui, Icon::Open, "Open in the default app (O)", self.nav.current.is_some(), Action::OpenDefault);
+                        act(ui, Icon::Phone { on: win.phone }, "Play on phone (P)", true, Cmd::Phone(Ask::Show));
+                        act(ui, Icon::Open, "Open in the default app (O)", self.nav.current.is_some(), Cmd::View(Action::OpenDefault));
                         ui.add_space(6.0);
-                        act(ui, Icon::Next, "Next (Right arrow)", true, Action::Next);
+                        act(ui, Icon::Next, "Next (Right arrow)", true, Cmd::View(Action::Next));
                     }
                     let (play, tip) = if self.paused { (Icon::Play, "Play (Space)") } else { (Icon::Pause, "Pause (Space)") };
-                    act(ui, play, tip, true, Action::TogglePause);
+                    act(ui, play, tip, true, Cmd::View(Action::TogglePause));
                     if buttons {
-                        act(ui, Icon::Prev, "Previous (Left arrow)", true, Action::Prev);
-                    }
-                    if phone {
-                        out.push(Cmd::Phone(Ask::Show));
+                        act(ui, Icon::Prev, "Previous (Left arrow)", true, Cmd::View(Action::Prev));
                     }
                     ui.add_space(12.0);
                     self.title(ui);

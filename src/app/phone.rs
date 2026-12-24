@@ -9,6 +9,7 @@ use qrcode::{Color, EcLevel, QrCode};
 
 use super::Cmd;
 use super::chrome::{ACCENT, Icon, icon_button};
+use super::ops::open_clipboard;
 use crate::collection::Sort;
 use crate::media::loader::Wake;
 use crate::serve::{Link, PhoneView};
@@ -35,14 +36,14 @@ const WATCHING: Duration = Duration::from_secs(5 * 60);
 pub struct Phone {
     view: Option<PhoneView>,
     panel: Option<Panel>,
-    /// Kept, as on Linux a copied text lives only as long as this.
+    /// See `ops::open_clipboard`.
     clipboard: Option<arboard::Clipboard>,
 }
 
 struct Panel {
     /// The slideshow the link opens; without one, the list.
     playing: Option<String>,
-    /// Or why the phone view could not start.
+    /// One at least, or why there is none.
     links: Result<Vec<Link>, String>,
     at: usize,
     /// The link at `at` as a QR code, a pixel to a module.
@@ -77,10 +78,10 @@ impl Phone {
         self.view.as_ref().filter(|v| v.is_on()).and_then(PhoneView::asked).is_some_and(|t| t.elapsed() < WATCHING)
     }
 
-    /// A phone has come since the panel opened.
+    /// A phone has opened the link since the panel showed it.
     fn connected(&self) -> bool {
-        let asked = self.view.as_ref().and_then(PhoneView::asked);
-        self.panel.as_ref().is_some_and(|p| asked.is_some_and(|t| t > p.since))
+        let opened = self.view.as_ref().and_then(PhoneView::opened);
+        self.panel.as_ref().is_some_and(|p| opened.is_some_and(|t| t > p.since))
     }
 
     /// Turn the phone view on and open the panel.  `wake` brings the window
@@ -108,7 +109,11 @@ impl Phone {
             }
         };
         view.turn_on(play, wake);
-        Ok(view.links())
+        let links = view.links();
+        if links.is_empty() {
+            return Err("This computer is not on a network. Connect it to your Wi-Fi, then press Play on phone again.".into());
+        }
+        Ok(links)
     }
 
     /// Close the panel.  Whether the slideshow it paused should go on: it
@@ -133,11 +138,7 @@ impl Phone {
     pub fn copy_link(&mut self) {
         let Some(p) = &mut self.panel else { return };
         let Some(link) = p.link() else { return };
-        let done = match &mut self.clipboard {
-            Some(c) => c.set_text(&link.url),
-            none => arboard::Clipboard::new().and_then(|c| none.insert(c).set_text(&link.url)),
-        };
-        match done {
+        match open_clipboard(&mut self.clipboard).and_then(|c| c.set_text(&link.url).map_err(|e| e.to_string())) {
             Ok(()) => p.copied = true,
             Err(e) => log::warn!("could not copy the link: {e}"),
         }
@@ -187,14 +188,7 @@ impl Panel {
     fn body(&mut self, ui: &mut egui::Ui, room: egui::Vec2, connected: bool, out: &mut Vec<Cmd>) {
         const CODE: f32 = 250.0;
         const GAP: f32 = 22.0;
-        let problem = match &self.links {
-            Err(e) => Some(e.as_str()),
-            Ok(links) if links.is_empty() => {
-                Some("This computer is not on a network. Connect it to your Wi-Fi, then press Play on phone again.")
-            }
-            Ok(_) => None,
-        };
-        if let Some(problem) = problem {
+        if let Err(problem) = &self.links {
             ui.label(RichText::new(problem).color(Color32::from_rgb(240, 120, 110)));
             return;
         }

@@ -28,7 +28,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::net::IpAddr;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -86,8 +86,8 @@ const FILES: [(&str, &[u8], &str); 3] = [
     ("/keepawake.mp4", include_bytes!("../assets/keepawake.mp4"), "video/mp4"),
     ("/keepawake.webm", include_bytes!("../assets/keepawake.webm"), "video/webm"),
 ];
-/// The answer to everything while the window has the phone view off.  The
-/// page knows its status, 423, and goes on once it is on again.
+/// The answer to every data request while the window has the phone view off.
+/// The page knows its status, 423, and goes on once it is on again.
 const TURNED_OFF: &str = "The phone view is off. In Instant Slideshow on the computer, press \"Play on phone\".";
 const FORBIDDEN: &str = "forbidden - open the full URL printed by the server (it contains your token)";
 /// The answer to a request made against an older playlist (409).
@@ -210,7 +210,7 @@ impl PhoneView {
 
     /// It answers phones.
     pub fn is_on(&self) -> bool {
-        !self.failed() && !self.shared.window.off.load(Ordering::Acquire)
+        !self.failed() && !lock(&self.shared.window).off
     }
 
     /// Its server ended by itself: only a new one helps.
@@ -219,28 +219,35 @@ impl PhoneView {
     }
 
     /// Turn it on, for links that open the slideshow `play` (its source and
-    /// order), or the list.  `news` is called once, when a phone comes.
+    /// order), or the list.  `news` is called once, when a phone opens one.
     pub fn turn_on(&self, play: Option<(PathBuf, Sort)>, news: Wake) {
-        let w = &self.shared.window;
-        *lock(&w.play) = play;
-        *lock(&w.news) = Some(news);
-        w.off.store(false, Ordering::Release);
+        let mut w = lock(&self.shared.window);
+        (w.off, w.play, w.news) = (false, play, Some(news));
     }
 
     pub fn turn_off(&self) {
-        self.shared.window.off.store(true, Ordering::Release);
+        lock(&self.shared.window).off = true;
         log::info!("phone view off");
+        // The playlists of big folders take memory, and time to free.
+        let old = std::mem::take(&mut *lock(&self.shared.playlists));
+        std::thread::spawn(move || drop(old));
+        lock(&KEPT_CONVERSIONS).clear();
     }
 
     /// When a phone last asked for something.
     pub fn asked(&self) -> Option<Instant> {
-        *lock(&self.shared.window.asked)
+        lock(&self.shared.window).asked
+    }
+
+    /// When a phone last opened the page with its link.
+    pub fn opened(&self) -> Option<Instant> {
+        lock(&self.shared.window).opened
     }
 
     /// The links to it, the likeliest network's first; none while the
     /// computer is on no network.
     pub fn links(&self) -> Vec<Link> {
-        let play = lock(&self.shared.window.play).is_some();
+        let play = lock(&self.shared.window).play.is_some();
         let link = |n: banner::Network| {
             let url = banner::link(&n.address, self.port, &self.shared.token) + if play { "&play" } else { "" };
             Link { url, network: n.name }
@@ -258,12 +265,12 @@ struct Shared {
     playlists: Mutex<VecDeque<(PlaylistKey, Slot)>>,
     /// The latest deletes, oldest first, for undo.
     deleted: Mutex<VecDeque<Deleted>>,
-    window: Window,
+    window: Mutex<Window>,
 }
 
 impl Shared {
     fn new(store: Store, token: String) -> Shared {
-        Shared { store, token, playlists: Mutex::default(), deleted: Mutex::default(), window: Window::default() }
+        Shared { store, token, playlists: Mutex::default(), deleted: Mutex::default(), window: Mutex::default() }
     }
 }
 
@@ -271,22 +278,14 @@ impl Shared {
 /// `PhoneView`).  `--serve` leaves it as it is.
 #[derive(Default)]
 struct Window {
-    off: AtomicBool,
+    off: bool,
     /// What a link with `play` opens: the slideshow that was on screen.
-    play: Mutex<Option<(PathBuf, Sort)>>,
-    /// When a phone last asked for something.
-    asked: Mutex<Option<Instant>>,
-    /// Tells the window of the next phone that does.
-    news: Mutex<Option<Wake>>,
-}
-
-impl Window {
-    fn note_request(&self) {
-        *lock(&self.asked) = Some(Instant::now());
-        if let Some(news) = lock(&self.news).take() {
-            news();
-        }
-    }
+    play: Option<(PathBuf, Sort)>,
+    /// When a phone last asked for something, and last opened the page.
+    asked: Option<Instant>,
+    opened: Option<Instant>,
+    /// Tells the window of the next phone that opens it.
+    news: Option<Wake>,
 }
 
 type Slot = Arc<Mutex<Option<Playlist>>>;
@@ -338,9 +337,6 @@ fn handle(shared: &Shared, mut req: Request) {
 }
 
 fn route(shared: &Shared, req: &mut Request, path: &str, query: &Args) -> Result<Reply, ApiError> {
-    if shared.window.off.load(Ordering::Acquire) {
-        return if path == "/" { Ok(bytes_reply(423, TURNED_OFF.into(), "text/plain; charset=utf-8")) } else { Err(api(423, TURNED_OFF)) };
-    }
     match (req.method(), path) {
         (Method::Get, "/") => Ok(page(shared, query)),
         (Method::Get, p) if p.starts_with("/api/") => {
@@ -439,6 +435,17 @@ fn page(shared: &Shared, query: &Args) -> Reply {
              script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
         ));
     if query.str("k").is_some_and(|k| same_token(k, &shared.token)) {
+        let mut window = lock(&shared.window);
+        let news = if window.off {
+            None
+        } else {
+            window.opened = Some(Instant::now());
+            window.news.take()
+        };
+        drop(window);
+        if let Some(news) = news {
+            news();
+        }
         r = r.with_header(header("Set-Cookie", &format!("{COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000", shared.token)));
     }
     r
@@ -456,7 +463,11 @@ fn authorize(shared: &Shared, req: &Request, query: &Args) -> Result<(), ApiErro
     if !candidates.iter().any(|c| same_token(c, &shared.token)) {
         return Err(api(403, FORBIDDEN));
     }
-    shared.window.note_request();
+    let mut window = lock(&shared.window);
+    if window.off {
+        return Err(api(423, TURNED_OFF));
+    }
+    window.asked = Some(Instant::now());
     Ok(())
 }
 
@@ -933,7 +944,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // --- API -----------------------------------------------------------------------
 
 fn recents(shared: &Shared) -> Result<Reply, ApiError> {
-    let play = lock(&shared.window.play).clone();
+    let play = lock(&shared.window).play.clone();
     let items: Vec<Value> = shared
         .store
         .load()
@@ -955,7 +966,7 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
                 "details": details,
                 "exists": exists,
                 // What a link with `play` opens.
-                "play": play.as_ref().is_some_and(|(source, sort)| *source == s.source && *sort == s.sort),
+                "play": play.as_ref().is_some_and(|(source, sort)| s.same_as(source, *sort)),
             })
         })
         .collect();
@@ -2135,19 +2146,31 @@ mod tests {
         assert_eq!(playing(view.port), ["photos"]);
         assert_eq!(playing(view.port), ["photos"]);
         assert!(view.asked().is_some());
+        // A page that was open already asks too: only one opened now has come.
+        assert!(view.opened().is_none());
+        assert_eq!(came.load(Ordering::SeqCst), 0);
+        let page = format!("/?play&k={}", view.shared.token);
+        assert_eq!(get(view.port, "/").0, 200);
+        assert_eq!(get(view.port, "/?k=wrong").0, 200);
+        assert!(view.opened().is_none());
+        assert_eq!(get(view.port, &page).0, 200);
+        assert_eq!(get(view.port, &page).0, 200);
+        assert!(view.opened().is_some());
         assert_eq!(came.load(Ordering::SeqCst), 1, "told once");
 
         view.turn_off();
         assert!(!view.is_on() && !view.failed());
         assert_eq!(get(view.port, &list).0, 423);
-        assert_eq!(get(view.port, "/").0, 423);
+        assert_eq!(get(view.port, "/api/recents").0, 403, "strangers learn nothing");
+        // The page itself still loads, to say so.
+        assert_eq!(get(view.port, &page).0, 200);
 
         // On again from the start screen: nothing to open by itself.
         view.turn_on(None, news);
         assert!(view.is_on());
         assert_eq!(playing(view.port), [] as [&str; 0]);
+        assert_eq!(get(view.port, &page).0, 200);
         assert_eq!(came.load(Ordering::SeqCst), 2);
-        assert_eq!(get(view.port, "/").0, 200);
     }
 
     /// An API call's status and JSON answer.

@@ -1539,7 +1539,7 @@
   async function boot() {
     if (K) {
       try {
-        tokenInUrls = !(await fetch('/api/recents', { cache: 'no-store' })).ok;
+        tokenInUrls = (await fetch('/api/recents', { cache: 'no-store' })).status === 403;
       } catch (e) { /* unreachable for now: keep it */ }
     }
     const items = await loadRecents();

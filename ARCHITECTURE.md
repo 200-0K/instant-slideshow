@@ -328,7 +328,7 @@ so positions mean the same file in both.
 `--serve` runs it alone. "Play on phone" runs it inside the app
 (`serve::PhoneView`, `app/phone.rs`): started by the first press, on the first
 free port from 8765, and kept until the app ends. Turned off, it answers
-everything with 423, which the page shows and waits out: tiny_http leaves
+data requests with 423, which the page shows and waits out: tiny_http leaves
 requests on open connections hanging once its server is gone. The link's `play`
 opens what was on screen, which the recent list marks, so the QR code holds no
 path. The page then drops it from its address, so a bookmark shows the list.

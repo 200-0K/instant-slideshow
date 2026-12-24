@@ -562,12 +562,18 @@ pub(crate) fn restore(_: &Path) -> Result<(), RestoreError> {
     Err(RestoreError { message: "restoring from the trash is not supported on this system".into(), retry: false })
 }
 
+/// The clipboard, opened at its first use.  Whoever copies keeps it, as on
+/// Linux what was copied lives only as long as it does.
+pub fn open_clipboard(slot: &mut Option<arboard::Clipboard>) -> Result<&mut arboard::Clipboard, String> {
+    match slot {
+        Some(c) => Ok(c),
+        None => Ok(slot.insert(arboard::Clipboard::new().map_err(|e| e.to_string())?)),
+    }
+}
+
 /// Images go on the clipboard as pixels, at full size; videos as their path.
 fn copy(path: &Path, format: Format, page: u32, clipboard: &mut Option<arboard::Clipboard>) -> Result<String, String> {
-    let cb = match clipboard {
-        Some(c) => c,
-        None => clipboard.insert(arboard::Clipboard::new().map_err(|e| e.to_string())?),
-    };
+    let cb = open_clipboard(clipboard)?;
     if format.is_video() {
         cb.set_text(path.to_string_lossy()).map_err(|e| e.to_string())?;
         return Ok("Copied the video's path".into());

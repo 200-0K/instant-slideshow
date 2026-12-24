@@ -719,9 +719,10 @@ impl App {
         if news.error.is_some() {
             self.picker.error = news.error;
         }
-        // A slideshow goes on, and so does a dialog: the start screen offers
-        // the new version then.
-        if news.installed && matches!(self.screen, Screen::Picker) && !self.asking {
+        // A slideshow goes on, here or on a phone, and so does a dialog: the
+        // start screen offers the new version then.
+        let busy = self.asking || self.phone.is_on();
+        if news.installed && matches!(self.screen, Screen::Picker) && !busy {
             self.run(Cmd::Update(updates::Ask::Restart), event_loop);
         } else if matches!(self.screen, Screen::Picker) {
             self.redraw();
@@ -994,18 +995,22 @@ impl App {
     }
 
     fn ask_phone(&mut self, ask: phone::Ask) {
-        let go_on = match ask {
-            phone::Ask::Show => return self.play_on_phone(),
-            phone::Ask::Network(at) => return self.phone.network(at),
-            phone::Ask::CopyLink => return self.phone.copy_link(),
-            phone::Ask::Close => self.phone.close(),
+        match ask {
+            phone::Ask::Show => self.play_on_phone(),
+            phone::Ask::Network(at) => self.phone.network(at),
+            phone::Ask::CopyLink => self.phone.copy_link(),
+            phone::Ask::Close => self.close_phone(),
             phone::Ask::TurnOff => {
-                let go_on = self.phone.close();
+                self.close_phone();
                 self.phone.turn_off();
-                go_on
             }
-        };
-        if go_on && let Screen::Viewer(v) = &mut self.screen {
+        }
+    }
+
+    fn close_phone(&mut self) {
+        if self.phone.close()
+            && let Some(v) = self.viewer()
+        {
             v.set_paused(false, Instant::now());
         }
     }
