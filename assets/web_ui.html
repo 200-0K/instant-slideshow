@@ -914,13 +914,12 @@
       state.durationDirty = false;
       els.trashBtn.hidden = !data.can_delete;
       state.paused = false;
-      lastSent = '';      // a new session: its first save always goes out
       viewerOpen = true;
       els.picker.hidden = true;
       els.viewer.hidden = false;
       history.pushState({ viewer: true }, '');
       renderDuration();
-      applyPlaylist(data, false);
+      applyPlaylist(data, true);
       state.lastTick = performance.now();
       raf = requestAnimationFrame(tick);
     } catch (e) {
@@ -1325,8 +1324,7 @@
         action: undoAction(deleted),
       });
       if (!stillOpen()) return;
-      // The new version also makes the next session save go out even though
-      // the index is unchanged, so recents.json stops naming the trashed file.
+      // Saved at once, so that the PC stops naming the trashed file.
       if (!applyPlaylist(data, true)) closeViewer();
     } catch (e) {
       if (e.status === 409 && stillOpen()) {
@@ -1485,10 +1483,10 @@
 
   let sessionTimer = 0;
   let sessionDue = 0;     // when the save waited for goes out at the latest
-  // What the last save described.  Keyed on the list, its version and the
-  // duration as well as the index: the same index in another list, or after
-  // a delete, is a different slide and must still be saved.
-  let lastSent = '';
+  // The page moved on, or its slide time changed, since the last save.  Not
+  // when only the mapping changed: a phone lying there, paused, must not put
+  // its old place over one saved on the PC since.
+  let unsaved = false;
 
   // A save goes out once the slides rest for a moment, but at least every
   // few seconds while they move on faster: its answer is how a page that
@@ -1497,6 +1495,7 @@
   // (a short loop comes round to it again); the PC writes nothing for it.
   // Only leaving the page skips one that would say nothing new.
   function scheduleSessionSave() {
+    unsaved = true;
     clearTimeout(sessionTimer);
     const now = performance.now();
     if (!sessionDue) sessionDue = now + 2400;
@@ -1508,10 +1507,9 @@
     sessionDue = 0;
     if (!state.id || !state.total) return null;
     const duration = state.durationMs / 1000;
-    const key = [state.id, state.sort, state.version, state.index, state.page, duration].join('|');
-    const still = key === lastSent;
+    const still = !unsaved;
     if (still && keepalive) return null;
-    lastSent = key;
+    unsaved = false;
     // No version: the save is kept even if the mapping just moved on (the
     // server would otherwise refuse it).  It names the file on screen, which
     // the server saves wherever it is now, the index standing in until the
@@ -1528,7 +1526,7 @@
       els.trashBtn.hidden = !data.can_delete;
       // Renumbered elsewhere: stay on the file on screen, as after a 409.
       if (data.version !== version && viewerOpen && state.id === id && state.version === version) reloadPlaylist();
-    }, () => { if (lastSent === key) lastSent = ''; });    // retried by the next flush
+    }, () => { if (!still) unsaved = true; });    // retried by the next flush
   }
 
   // The PC shows which phones are watching, and stays awake for them: a page

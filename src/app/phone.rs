@@ -37,6 +37,8 @@ pub enum Ask {
 /// so that one that was locked for a moment finds it.
 const WATCHING: Duration = Duration::from_secs(5 * 60);
 
+const RED: Color32 = Color32::from_rgb(240, 120, 110);
+
 #[derive(Default)]
 pub struct Phone {
     view: Option<PhoneView>,
@@ -53,6 +55,8 @@ struct Panel {
     at: usize,
     /// The link at `at` as a QR code, a pixel to a module.
     code: Option<egui::TextureHandle>,
+    /// Why there is no new link.
+    problem: Option<String>,
     since: Instant,
     /// Opening the panel paused the slideshow.
     paused: bool,
@@ -97,7 +101,7 @@ impl Phone {
         if let Err(e) = &links {
             log::warn!("{e}");
         }
-        self.panel = Some(Panel { playing: name, links, at: 0, code: None, since, paused, copied: false });
+        self.panel = Some(Panel { playing: name, links, at: 0, code: None, problem: None, since, paused, copied: false });
     }
 
     fn turn_on(&mut self, store: Option<&Store>, play: Option<(PathBuf, Sort)>) -> Result<Vec<Link>, String> {
@@ -136,9 +140,13 @@ impl Phone {
 
     pub fn new_link(&mut self) {
         if let (Some(v), Some(p)) = (&self.view, &mut self.panel) {
-            p.links = v.new_link().and_then(|()| links(v)).inspect_err(|e| log::warn!("{e}"));
-            p.at = p.at.min(p.links.as_ref().map_or(0, |l| l.len() - 1));
-            (p.code, p.copied) = (None, false);
+            match v.new_link() {
+                Ok(()) => p.renew(links(v)),
+                Err(e) => {
+                    log::warn!("{e}");
+                    p.problem = Some(e);
+                }
+            }
         }
     }
 
@@ -154,6 +162,11 @@ impl Phone {
     /// The panel, over everything else.
     pub fn ui(&mut self, ctx: &egui::Context, settings: &mut Settings, out: &mut Vec<Cmd>) {
         let Some(p) = &mut self.panel else { return };
+        if let Some(v) = &self.view
+            && p.link().is_some_and(|l| !v.works(l))
+        {
+            p.renew(links(v));
+        }
         let devices = self.view.as_ref().map(PhoneView::devices).unwrap_or_default();
         // Phones come, move on and go.
         ctx.request_repaint_after(Duration::from_secs(1));
@@ -210,11 +223,17 @@ impl Panel {
         self.links.as_ref().ok()?.get(self.at)
     }
 
+    /// Show other links, on the same network if that is still there.
+    fn renew(&mut self, links: Result<Vec<Link>, String>) {
+        self.at = self.at.min(links.as_ref().map_or(0, |l| l.len() - 1));
+        (self.links, self.code, self.problem, self.copied) = (links, None, None, false);
+    }
+
     fn body(&mut self, ui: &mut egui::Ui, room: egui::Vec2, devices: &[Device], settings: &mut Settings, out: &mut Vec<Cmd>) {
         const CODE: f32 = 232.0;
         const GAP: f32 = 22.0;
         if let Err(problem) = &self.links {
-            ui.label(RichText::new(problem).color(Color32::from_rgb(240, 120, 110)));
+            ui.label(RichText::new(problem).color(RED));
             return;
         }
         // The code beside the rest, or above it in a narrow window.
@@ -272,6 +291,9 @@ impl Panel {
                 }
             }
         });
+        if let Some(problem) = &self.problem {
+            ui.label(RichText::new(problem).size(12.0).color(RED));
+        }
         if links.len() > 1 {
             ui.horizontal_wrapped(|ui| {
                 ui.label(small("Network"));
@@ -378,7 +400,16 @@ mod tests {
     #[test]
     fn a_slideshow_paused_for_the_panel_goes_on_unless_a_phone_came() {
         let panel = |paused| Phone {
-            panel: Some(Panel { playing: None, links: Ok(vec![]), at: 0, code: None, since: Instant::now(), paused, copied: false }),
+            panel: Some(Panel {
+                playing: None,
+                links: Ok(vec![]),
+                at: 0,
+                code: None,
+                problem: None,
+                since: Instant::now(),
+                paused,
+                copied: false,
+            }),
             ..Phone::default()
         };
         let mut phone = panel(true);

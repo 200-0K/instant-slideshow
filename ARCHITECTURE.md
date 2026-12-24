@@ -339,7 +339,7 @@ which the recent list marks, so the QR code holds no path. The page then drops i
 from its address, so a bookmark shows the list.
 
 The token is read from `web_token.txt` for each request: a new link made in one
-window ends the old one in every other, and in `--serve`.
+window ends the old one in every other, and in `--serve` without a `--token`.
 
 - **Addressing.** Slides are addressed as session + position, and their
   pictures and videos as session + build + file id, never by path, so a URL

@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -261,11 +261,15 @@ impl PhoneView {
         lock(&self.shared.window).devices.iter().map(|d| d.seen).max()
     }
 
-    /// Whether a phone began to play, after `since`, what a link opens.
+    /// Whether a phone came, after `since`, to play what a link opens.
     pub fn taken_over(&self, since: Instant) -> bool {
-        let w = lock(&self.shared.window);
-        let plays = |s: &Session| w.play.as_ref().is_some_and(|(source, sort)| s.same_as(source, *sort));
-        w.devices.iter().any(|d| d.began > since && d.playing.as_ref().is_some_and(plays))
+        lock(&self.shared.window).came.is_some_and(|t| t > since)
+    }
+
+    /// Whether `link` still works, as of the last request: another window
+    /// may have made a new one.
+    pub fn works(&self, link: &Link) -> bool {
+        link.url.contains(&format!("?k={}", lock(&self.shared.token)))
     }
 
     /// The links to it, the likeliest network's first; none while the
@@ -328,6 +332,8 @@ struct Window {
     off: bool,
     /// What a link with `play` opens: the slideshow that was on screen.
     play: Option<(PathBuf, Sort)>,
+    /// When a phone last opened a link, or began to play what one opens.
+    came: Option<Instant>,
     /// Who asked for something.
     devices: Vec<Device>,
 }
@@ -344,8 +350,6 @@ pub struct Device {
     pub name: &'static str,
     /// The slideshow it plays, at its slide; none while it shows the list.
     pub playing: Option<Session>,
-    /// When it began to play that.
-    began: Instant,
     seen: Instant,
 }
 
@@ -356,7 +360,7 @@ impl Window {
     fn device(&mut self, id: DeviceId) -> &mut Device {
         let now = Instant::now();
         let at = self.devices.iter().position(|d| (d.address, d.name) == id).unwrap_or_else(|| {
-            self.devices.push(Device { address: id.0, name: id.1, playing: None, began: now, seen: now });
+            self.devices.push(Device { address: id.0, name: id.1, playing: None, seen: now });
             self.devices.len() - 1
         });
         let d = &mut self.devices[at];
@@ -366,11 +370,16 @@ impl Window {
 
     /// The device plays `s` now, or shows the list.
     fn plays(&mut self, id: DeviceId, s: Option<Session>) {
-        let d = self.device(id);
-        if !d.playing.as_ref().zip(s.as_ref()).is_some_and(|(a, b)| a.same_as(&b.source, b.sort)) {
-            d.began = d.seen;
+        let opened = self.opens(&s);
+        let before = std::mem::replace(&mut self.device(id).playing, s);
+        if opened && !self.opens(&before) {
+            self.came = Some(Instant::now());
         }
-        d.playing = s;
+    }
+
+    /// Whether `s` is what a link opens.
+    fn opens(&self, s: &Option<Session>) -> bool {
+        self.play.as_ref().zip(s.as_ref()).is_some_and(|((source, sort), s)| s.same_as(source, *sort))
     }
 }
 
@@ -547,6 +556,10 @@ fn page(shared: &Shared, query: &Args) -> Reply {
         ));
     let token = shared.token();
     if query.str("k").is_some_and(|k| same_token(k, &token)) {
+        let mut window = lock(&shared.window);
+        if !window.off {
+            window.came = Some(Instant::now());
+        }
         r = r.with_header(header("Set-Cookie", &format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")));
     }
     r
@@ -632,17 +645,19 @@ fn random_token() -> String {
     URL_SAFE_NO_PAD.encode(raw)
 }
 
+/// Write the token, for this user alone to read.  Whole or not at all: if it
+/// fails, the old one is still there.
 fn write_private(file: &Path, token: &str) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(file, format!("{token}\n"))?;
+    let tmp = file.with_extension("tmp");
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    writeln!(options.open(&tmp)?, "{token}")?;
+    store::replace(&tmp, file)
 }
 
 // --- Sessions and playlists ---------------------------------------------------
@@ -2272,10 +2287,17 @@ mod tests {
         let later = Instant::now();
         assert_eq!(get(view.port, &open).0, 200);
         assert!(view.taken_over(since) && !view.taken_over(later));
+        // Also when it goes on to something else.
+        assert_eq!(get(view.port, &list).0, 200);
+        assert!(view.taken_over(since) && !view.taken_over(later));
         let page = format!("/?play&k={}", token(&view));
         assert_eq!(get(view.port, "/").0, 200);
         assert_eq!(get(view.port, "/?k=wrong").0, 200);
+        assert!(!view.taken_over(later));
+        // Opening the link counts at once: a big folder may take a while.
         assert_eq!(get(view.port, &page).0, 200);
+        assert!(view.taken_over(later));
+        assert_eq!(get(view.port, &open).0, 200);
 
         view.turn_off();
         assert!(!view.is_on() && !view.failed());
@@ -2296,11 +2318,15 @@ mod tests {
         let other = PhoneView::start_on(shared.store.clone(), "127.0.0.1", first..first.saturating_add(50)).unwrap();
         assert_eq!(get(other.port, &list).0, 200);
         let old = token(&view);
+        let link = |t: &str| Link { url: banner::link("192.168.1.2", 8765, t) + "&play", network: String::new() };
+        assert!(other.works(&link(&old)));
         view.new_link().unwrap();
         assert_ne!(token(&view), old);
         assert_eq!(token_from(&key_file(&view.shared.store)), token(&view));
         assert!(view.devices().is_empty());
         assert_eq!((get(view.port, &list).0, get(other.port, &list).0), (403, 403));
+        // The other window's panel sees it too.
+        assert!(!other.works(&link(&old)) && other.works(&link(&token(&view))));
         let list = format!("/api/recents?k={}", token(&view));
         assert_eq!((get(view.port, &list).0, get(other.port, &list).0), (200, 200));
 

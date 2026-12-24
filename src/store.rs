@@ -535,7 +535,7 @@ impl Store {
 
 /// `fs::rename` that rides out a brief Windows sharing violation (the other
 /// process reading the file at that moment).
-fn replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub fn replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut attempt = 0;
     loop {
         match fs::rename(src, dst) {

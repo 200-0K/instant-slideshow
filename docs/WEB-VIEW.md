@@ -107,8 +107,9 @@ their files** unless you turn that off, so share it only with devices you trust.
 - The secret in the link (its token) is created once and kept in `web_token.txt`
   next to the [settings](SETTINGS.md), so bookmarks keep working. To lock out
   everyone who has the old link, press **New link** in the panel. It counts for
-  every open window and a running `--serve` too. Without the window, delete that
-  file and start the server again.
+  every open window too, and for a running `--serve`, unless that has a
+  `--token` of its own: then start it again with another. Without the window,
+  delete that file and start the server again.
 - The addresses of pictures opened from the page do not contain the token.
 - The link is plain `http`, not encrypted. That is fine on your own network;
   don't use it on a café's Wi-Fi, and don't open the port to the internet.
