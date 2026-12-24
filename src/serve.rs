@@ -245,7 +245,8 @@ impl PhoneView {
     pub fn new_link(&self) -> Result<(), String> {
         write_private(&key_file(&self.shared.store), &random_token())
             .map_err(|e| format!("Could not save a new link, so the old one still works: {e}"))?;
-        lock(&self.shared.window).devices.clear();
+        let mut w = lock(&self.shared.window);
+        (w.devices, w.came) = (Vec::new(), None);
         log::info!("phone view: new link");
         Ok(())
     }
@@ -556,8 +557,9 @@ fn page(shared: &Shared, query: &Args) -> Reply {
         ));
     let token = shared.token();
     if query.str("k").is_some_and(|k| same_token(k, &token)) {
+        // Without `play` it is a reload, or a bookmark: they show the list.
         let mut window = lock(&shared.window);
-        if !window.off {
+        if !window.off && query.0.contains_key("play") {
             window.came = Some(Instant::now());
         }
         r = r.with_header(header("Set-Cookie", &format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")));
@@ -652,8 +654,10 @@ fn write_private(file: &Path, token: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = file.with_extension("tmp");
+    // One left over may be open to others.
+    let _ = std::fs::remove_file(&tmp);
     let mut options = File::options();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     writeln!(options.open(&tmp)?, "{token}")?;
@@ -2292,7 +2296,8 @@ mod tests {
         assert!(view.taken_over(since) && !view.taken_over(later));
         let page = format!("/?play&k={}", token(&view));
         assert_eq!(get(view.port, "/").0, 200);
-        assert_eq!(get(view.port, "/?k=wrong").0, 200);
+        assert_eq!(get(view.port, "/?play&k=wrong").0, 200);
+        assert_eq!(get(view.port, &format!("/?k={}", token(&view))).0, 200);
         assert!(!view.taken_over(later));
         // Opening the link counts at once: a big folder may take a while.
         assert_eq!(get(view.port, &page).0, 200);
@@ -2322,6 +2327,7 @@ mod tests {
         assert!(other.works(&link(&old)));
         view.new_link().unwrap();
         assert_ne!(token(&view), old);
+        assert!(!view.taken_over(since), "whoever came is out");
         assert_eq!(token_from(&key_file(&view.shared.store)), token(&view));
         assert!(view.devices().is_empty());
         assert_eq!((get(view.port, &list).0, get(other.port, &list).0), (403, 403));

@@ -1487,6 +1487,7 @@
   // when only the mapping changed: a phone lying there, paused, must not put
   // its old place over one saved on the PC since.
   let unsaved = false;
+  let saves = 0;
 
   // A save goes out once the slides rest for a moment, but at least every
   // few seconds while they move on faster: its answer is how a page that
@@ -1510,6 +1511,7 @@
     const still = !unsaved;
     if (still && keepalive) return null;
     unsaved = false;
+    const nth = still ? 0 : ++saves;
     // No version: the save is kept even if the mapping just moved on (the
     // server would otherwise refuse it).  It names the file on screen, which
     // the server saves wherever it is now, the index standing in until the
@@ -1526,7 +1528,7 @@
       els.trashBtn.hidden = !data.can_delete;
       // Renumbered elsewhere: stay on the file on screen, as after a 409.
       if (data.version !== version && viewerOpen && state.id === id && state.version === version) reloadPlaylist();
-    }, () => { if (!still) unsaved = true; });    // retried by the next flush
+    }, () => { if (nth === saves) unsaved = true; });    // the latest: sent again by the next flush
   }
 
   // The PC shows which phones are watching, and stays awake for them: a page
