@@ -29,7 +29,8 @@ pub enum Ask {
 }
 
 /// A phone that asked for something this recently is still watching: a page
-/// that plays saves its place, and one that shows the list asks for it again.
+/// that plays saves its place every two minutes at least, and one that shows
+/// the list asks for it again.
 const WATCHING: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
@@ -111,6 +112,8 @@ impl Phone {
         view.turn_on(play, wake);
         let links = view.links();
         if links.is_empty() {
+            // Not on unseen: no link was shown, and nothing here says so.
+            view.turn_off();
             return Err("This computer is not on a network. Connect it to your Wi-Fi, then press Play on phone again.".into());
         }
         Ok(links)

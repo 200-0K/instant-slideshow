@@ -1022,16 +1022,18 @@ impl App {
             return;
         }
         let mut playing = None;
-        let mut save = None;
         if let Screen::Viewer(v) = &mut self.screen {
             let paused = !v.paused;
             v.set_paused(true, Instant::now());
-            save = v.checkpoint();
-            let s = &v.session;
+            let save = v.checkpoint();
+            let s = v.session.clone();
             playing = Some(phone::Playing { name: s.name(), source: s.source.clone(), sort: s.sort, paused });
-        }
-        if let Some((base, s)) = save {
-            self.save_progress(base, s);
+            if let Some((base, s)) = save {
+                self.save_progress(base, s);
+            }
+            // Also when a phone has gone on from here since.
+            self.state.go_on_at(&s);
+            self.saver.save(move |st| st.go_on_at(&s));
         }
         self.phone.show(self.store.as_ref(), playing, self.wake.clone());
     }

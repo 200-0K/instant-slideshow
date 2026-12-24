@@ -389,6 +389,14 @@ impl State {
         self.recents.insert(0, x);
     }
 
+    /// Have a listed session go on where `s` is, whatever was saved for it
+    /// meanwhile.
+    pub fn go_on_at(&mut self, s: &Session) {
+        if let Some(x) = self.touch(&s.source, s.sort) {
+            (x.last_path, x.last_index, x.last_page) = (s.last_path.clone(), s.last_index, s.last_page);
+        }
+    }
+
     /// Record a session (new or updated) as the most recent.
     pub fn upsert(&mut self, mut session: Session) {
         session.last_used = now();
@@ -660,6 +668,13 @@ mod tests {
         moved.last_path = Some("/a/3.jpg".into());
         st.merge(&base, moved);
         assert_eq!((st.recents[0].last_path.as_deref(), st.recents[0].duration), (Some(Path::new("/a/3.jpg")), 5.0));
+        // A phone went on from there, and is to show the desktop's place.
+        st.recents[0].last_path = Some("/a/50.jpg".into());
+        st.merge(&base, base.clone());
+        assert_eq!(st.recents[0].last_path.as_deref(), Some(Path::new("/a/50.jpg")));
+        base.last_path = Some("/a/10.jpg".into());
+        st.go_on_at(&base);
+        assert_eq!((st.recents[0].last_path.as_deref(), st.recents[0].duration), (Some(Path::new("/a/10.jpg")), 5.0));
         // Removed elsewhere: stays removed.
         st.remove(Path::new("/a"), Sort::Random);
         st.merge(&opened, desktop);

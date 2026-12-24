@@ -287,7 +287,7 @@ fn parse_seconds(text: &str) -> Option<f64> {
 /// that moved down under the pointer would take the next click.
 fn show_error(ctx: &egui::Context, rect: egui::Rect, width: f32, e: &str) {
     egui::Area::new(egui::Id::unique("picker-error"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .pivot(egui::Align2::CENTER_BOTTOM)
         .fixed_pos(egui::pos2(rect.center().x, rect.bottom() - 12.0))
         .interactable(false)

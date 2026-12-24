@@ -636,9 +636,10 @@ fn message_layout(p: &egui::Painter, rect: Rect, title: String, detail: String) 
 /// egui would keep the area on screen, sized at first by a guess (600 by
 /// 400) and then by what was laid out in it, from where that moved it to:
 /// a strip at the window's foot would rise and stay a tall, invisible pane
-/// over the picture, taking its clicks and wheel.
+/// over the picture, taking its clicks and wheel.  Below menus and panels,
+/// also when it comes up after them.
 fn strip(ctx: &egui::Context, id: Id, rect: Rect, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Area::new(id).fixed_pos(rect.min).default_size(rect.size()).constrain(false).order(Order::Foreground).show(ctx, |ui| {
+    egui::Area::new(id).fixed_pos(rect.min).default_size(rect.size()).constrain(false).order(Order::Middle).show(ctx, |ui| {
         ui.set_min_size(rect.size());
         add(ui);
     });
@@ -1074,6 +1075,38 @@ mod tests {
                 assert!(set.get().is_some_and(|v| (40.0..60.0).contains(&v)), "{:?} {case:?}", set.get());
             }
         }
+    }
+
+    #[test]
+    fn controls_that_come_up_under_a_panel_stay_under_it() {
+        let size = vec2(400.0, 300.0);
+        let bar = Rect::from_min_size(Pos2::ZERO, vec2(size.x, BAR_HEIGHT));
+        let at = bar.center();
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let ctx = egui::Context::default();
+        let mut frame = |controls: bool, events: Vec<egui::Event>| {
+            let (mut deleted, mut closed) = (false, false);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                if controls {
+                    let delete = |ui: &mut egui::Ui| deleted |= ui.add_sized(bar.size(), egui::Button::new("Delete")).clicked();
+                    strip(ui.ctx(), Id::unique("bar"), bar, delete);
+                }
+                let panel = egui::Modal::new(Id::unique("panel")).show(ui.ctx(), |ui| ui.label("Panel"));
+                closed |= panel.backdrop_response.clicked();
+            });
+            (deleted, closed)
+        };
+        for _ in 0..3 {
+            frame(false, Vec::new());
+        }
+        // The pointer moves: the controls come up.
+        for _ in 0..3 {
+            frame(true, vec![egui::Event::PointerMoved(at)]);
+        }
+        frame(true, vec![button(true)]);
+        assert_eq!(frame(true, vec![button(false)]), (false, true));
     }
 
     #[test]

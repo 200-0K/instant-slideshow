@@ -649,13 +649,21 @@
   els.continueBtn.addEventListener('mouseleave', () => setPathBar([HINT]));
 
   let recentsFailed = false;     // the banner shows a failed refresh
+  // The link of the app's "Play on phone": the first list that loads opens
+  // the slideshow that was on screen there.
+  let playLink = params.has('play');
   async function loadRecents() {
     try {
       const items = (await getJSON('/api/recents')).items || [];
       renderRecents(items);
       if (recentsFailed) els.banner.hidden = true;
       recentsFailed = false;
-      return items;
+      if (!playLink) return;
+      // Once: a reload or a bookmark shows the list.
+      playLink = false;
+      history.replaceState(null, '', K ? '/?k=' + encodeURIComponent(K) : '/');
+      const item = items.find((i) => i.play);
+      if (item) openViewer(item);
     } catch (e) {
       if (e.offline) {
         unreachable(e);
@@ -1517,6 +1525,10 @@
     }, () => { if (lastSent === key) lastSent = ''; });    // retried by the next flush
   }
 
+  // A slide can stay for an hour.  The PC, which stays awake for a page that
+  // asks for something, hears from one that plays all the while.
+  setInterval(() => { if (viewerOpen && !state.paused && !document.hidden) flushSession(false); }, 120000);
+
   window.addEventListener('pagehide', () => flushSession(true));
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
@@ -1542,13 +1554,7 @@
         tokenInUrls = (await fetch('/api/recents', { cache: 'no-store' })).status === 403;
       } catch (e) { /* unreachable for now: keep it */ }
     }
-    const items = await loadRecents();
-    // The link of the app's "Play on phone": straight to the slideshow that
-    // was on screen there.  Once: a reload or a bookmark shows the list.
-    if (!params.has('play') || !items) return;
-    history.replaceState(null, '', K ? '/?k=' + encodeURIComponent(K) : '/');
-    const item = items.find((i) => i.play);
-    if (item) openViewer(item);
+    loadRecents();
   }
 
   setPathBar([HINT]);
