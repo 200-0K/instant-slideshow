@@ -296,30 +296,49 @@ impl Viewer {
         });
     }
 
-    /// What is shown, and where in the collection.  In a narrow window the
-    /// name is shortened first, then left out, and then the counter.
+    /// What is shown, and where in the collection, with the folder it is in
+    /// below.  In a narrow window the name is shortened first, then left out
+    /// with its folder, and then the counter.
     fn title(&self, ui: &mut egui::Ui) {
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let counter = egui::WidgetText::from(RichText::new(self.counter()).color(Color32::from_gray(150)).size(13.0)).into_galley(
-                ui,
-                Some(egui::TextWrapMode::Extend),
-                f32::INFINITY,
-                egui::TextStyle::Body,
-            );
-            let room = ui.available_width() - counter.size().x - ui.spacing().item_spacing.x;
-            if let Some(id) = self.nav.current
-                && room > 40.0
-            {
-                ui.scope(|ui| {
-                    ui.set_max_width(room);
-                    let name = RichText::new(self.src.coll.name(id)).color(Color32::from_gray(235)).size(14.0);
-                    ui.add(egui::Label::new(name).truncate()).on_hover_text(self.src.coll.path(id).display().to_string());
+            ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+            // The bar under the text moves the window, and Ctrl+C is for the
+            // picture.
+            ui.style_mut().interaction.selectable_labels = false;
+            let galley = |ui: &egui::Ui, text: RichText, wrap, room| {
+                egui::WidgetText::from(text).into_galley(ui, Some(wrap), room, egui::TextStyle::Body)
+            };
+            // Light enough to read over a white picture.
+            let grey = Color32::from_gray(170);
+            let counter = RichText::new(self.counter()).color(grey).size(13.0);
+            let counter = galley(ui, counter, egui::TextWrapMode::Extend, f32::INFINITY);
+            let width = ui.available_width();
+            let room = width - counter.size().x - ui.spacing().item_spacing.x;
+            let Some(id) = self.nav.current.filter(|_| room > 40.0) else {
+                if counter.size().x <= width {
+                    ui.label(counter);
+                }
+                return;
+            };
+            let path = self.src.coll.path(id);
+            let name = RichText::new(self.src.coll.name(id)).color(Color32::from_gray(235)).size(14.0);
+            let name = galley(ui, name, egui::TextWrapMode::Truncate, room);
+            let folder = |text: String| RichText::new(text).color(grey).size(11.5);
+            let fits = |text: &str| galley(ui, folder(text.into()), egui::TextWrapMode::Extend, f32::INFINITY).size().x <= width;
+            let folder = galley(ui, folder(shorten_way(&self.session.source.way_to(&path), fits)), egui::TextWrapMode::Truncate, width);
+            let height = name.size().y + folder.size().y;
+            let at = pos2(ui.cursor().left(), ui.max_rect().center().y - height * 0.5);
+            let lines = Rect::from_min_size(at, vec2(width, height));
+            ui.scope_builder(UiBuilder::new().max_rect(lines).layout(Layout::top_down(Align::Min)), |ui| {
+                // As high as the text: a row is as high as a button otherwise.
+                ui.spacing_mut().interact_size.y = 0.0;
+                let full = path.display().to_string();
+                ui.horizontal(|ui| {
+                    ui.label(name).on_hover_text(&full);
+                    ui.label(counter);
                 });
-            }
-            if counter.size().x <= ui.available_width() {
-                ui.label(counter);
-            }
+                ui.label(folder).on_hover_text(&full);
+            });
         });
     }
 
@@ -641,6 +660,13 @@ fn strip(ctx: &egui::Context, id: Id, rect: Rect, add: impl FnOnce(&mut egui::Ui
     });
 }
 
+/// The folders `way` leads through in one line, without the first ones where
+/// all do not fit: the last says the most.
+fn shorten_way(way: &[String], fits: impl Fn(&str) -> bool) -> String {
+    let from = |i: usize| format!("{}{}", if i > 0 { "… › " } else { "" }, way[i..].join(" › "));
+    (0..way.len()).map(from).find(|text| fits(text)).unwrap_or_else(|| way.last().cloned().unwrap_or_default())
+}
+
 fn menu_item(ui: &mut egui::Ui, out: &mut Vec<Cmd>, label: &str, key: &str, cmd: Cmd) {
     if ui.add(egui::Button::new(label).shortcut_text(key)).clicked() {
         out.push(cmd);
@@ -928,6 +954,18 @@ mod tests {
             _ => None,
         });
         drawn.filter(|(_, r)| r.top() >= BAR_HEIGHT).collect()
+    }
+
+    #[test]
+    fn a_long_way_leaves_out_its_first_folders() {
+        let way = ["Travel", "Italy", "Rome"].map(String::from);
+        let at_most = |n: usize| shorten_way(&way, |text| text.chars().count() <= n);
+        assert_eq!(at_most(30), "Travel › Italy › Rome");
+        assert_eq!(at_most(20), "… › Italy › Rome");
+        assert_eq!(at_most(10), "… › Rome");
+        // The last on its own, to be cut at its end.
+        assert_eq!(at_most(3), "Rome");
+        assert_eq!(shorten_way(&[], |_| true), "");
     }
 
     #[test]

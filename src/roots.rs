@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::{Component, MAIN_SEPARATOR_STR, Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -70,6 +70,26 @@ impl Roots {
         })
     }
 
+    /// The folders on the way to the file `path`, for the eye: from the one
+    /// of these that holds it down to its own ("Travel", "Rome"), or for a
+    /// file of a list, all of them.  Where another of these has the same
+    /// name, it starts further up, where they differ.
+    pub fn way_to(&self, path: &Path) -> Vec<String> {
+        let mut way = path.parent().map(steps).unwrap_or_default();
+        if let Some(root) = self.holding(path, true).next() {
+            let root_steps = steps(root);
+            let n = root_steps.len();
+            let others: Vec<_> = self.0.iter().filter(|r| *r != root).map(|r| steps(r)).collect();
+            let apart = |k: &usize| !others.iter().any(|other| other.ends_with(&root_steps[n - k..]));
+            way.drain(..n - (1..n).find(apart).unwrap_or(n));
+        }
+        // The top of a Unix system needs no word, but on its own.
+        if way.len() > 1 && way[0] == MAIN_SEPARATOR_STR {
+            way.remove(0);
+        }
+        way
+    }
+
     /// All of them as one text, which `from_text` reads: how they are saved
     /// and named in the web view's addresses.  One path is its own text, as
     /// saved by the versions that knew only one; they cannot play several,
@@ -110,6 +130,20 @@ impl Roots {
 
 fn key_of(path: &Path) -> String {
     path_key(&path.to_string_lossy())
+}
+
+/// The folders that `path` names, from the drive.
+fn steps(path: &Path) -> Vec<String> {
+    let mut steps = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            // Of a drive: said with its letter.
+            Component::RootDir if !steps.is_empty() => {}
+            c => steps.push(c.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    steps
 }
 
 /// What a folder or list is called: its name, or all of its path for a
@@ -184,6 +218,32 @@ mod tests {
         assert!(!roots(&["/q"]).same(&a));
         assert_eq!(roots(&["/D/a", "/d/A"]).len(), if cfg!(windows) { 1 } else { 2 });
         assert_eq!(Roots::of([]), None);
+    }
+
+    #[test]
+    fn the_way_to_a_file_starts_at_the_folder_that_plays() {
+        let way = |all: &Roots, path: &str| all.way_to(Path::new(path)).join(" > ");
+        let one = roots(&["/p/Travel"]);
+        assert_eq!(way(&one, "/p/Travel/a.jpg"), "Travel");
+        assert_eq!(way(&one, "/p/Travel/Rome/Day 1/a.jpg"), "Travel > Rome > Day 1");
+        // Of two with one name, from where they differ.
+        let two = roots(&["/phone/DCIM/Camera", "/backup/DCIM/Camera", "/p/Travel"]);
+        assert_eq!(way(&two, "/phone/DCIM/Camera/a.jpg"), "phone > DCIM > Camera");
+        assert_eq!(way(&two, "/p/Travel/Rome/a.jpg"), "Travel > Rome");
+        let two = roots(&["/Camera", "/p/Camera"]);
+        assert_eq!(way(&two, "/Camera/x/a.jpg"), "Camera > x");
+        assert_eq!(way(&two, "/p/Camera/a.jpg"), "p > Camera");
+        // One in another that plays, and all there is.
+        assert_eq!(way(&roots(&["/p", "/p/Travel"]), "/p/Travel/a.jpg"), "p > Travel");
+        assert_eq!(way(&roots(&["/"]), "/a.jpg"), MAIN_SEPARATOR_STR);
+        // A list's file may be anywhere.
+        let list = roots(&["/lists/best.txt"]);
+        assert_eq!(way(&list, "/lists/./Rome/a.jpg"), "lists > Rome");
+        if cfg!(windows) {
+            assert_eq!(way(&roots(&["D:\\"]), "D:\\a.jpg"), "D:");
+            assert_eq!(way(&roots(&["D:\\Photos"]), "D:\\Photos\\Rome\\a.jpg"), "Photos > Rome");
+            assert_eq!(way(&list, "D:\\Photos\\a.jpg"), "D: > Photos");
+        }
     }
 
     #[test]

@@ -265,8 +265,9 @@ wheel), and the controls appear. They stay while the pointer is on them, then
 fade.
 
 The top bar shows the file's name and a counter: where you are, and how many
-there are. A line along the bar's bottom edge shows how far through you are.
-On the bar are:
+there are. Below the name is the folder it is in, from the one you are playing
+(`Travel › Rome`). A line along the bar's bottom edge shows how far through
+you are. On the bar are:
 
 - a button back to the start screen;
 - Previous, Play or Pause, and Next;
