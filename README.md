@@ -29,6 +29,7 @@ about as fast as last weekend's photos.
 ## Features
 
 - Plays photos, GIFs and videos in one slideshow, and lets each video finish
+- Plays [several folders](docs/USAGE.md#several-folders) as one, even from different drives
 - Shows the first picture in 0.2 to 0.3 seconds, even from a million files ([measured](BENCHMARKS.md))
 - Shuffles without repeats, or sorts by name, newest first or disk order
 - Remembers where you stopped in every folder
@@ -40,7 +41,7 @@ about as fast as last weekend's photos.
 - Needs no installer or account, and uploads nothing
 
 <p align="center">
-  <img src="docs/images/start-screen.png" width="80%" alt="The start screen: buttons to open a folder or a file, the order and slide time, and a list of recent slideshows to continue">
+  <img src="docs/images/start-screen.png" width="80%" alt="The start screen: buttons to open folders or a file, the order and slide time, and a list of recent slideshows to continue">
 </p>
 
 ## Download
