@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::media::anim::Wake;
 use crate::media::format::{Category, Format, category_of};
+use crate::roots::{in_short, name_of};
 use crate::store::group;
 pub use index::Mask;
 use index::OrderedIndex;
@@ -98,8 +99,9 @@ pub struct NewDir {
 pub struct DirBatch {
     pub id: u32,
     pub path: Box<str>,
-    /// Position of this folder in a file-system-order walk: the entry index
-    /// of each folder on the way down from the root.
+    /// Position of this folder in a file-system-order walk: its root's
+    /// place among the roots, then the entry index of each folder on the
+    /// way down from there.
     pub seqpath: Box<[u32]>,
     /// Entry index (in the folder) of `files[0]`.
     pub first_seq: u32,
@@ -121,6 +123,8 @@ pub enum Msg {
     /// A folder that could not be read (permissions, vanished, I/O error).
     /// Its last batch still follows, empty.
     Unreadable(PathBuf),
+    /// The same for one of the slideshow's own folders.
+    Missing(Missing),
     /// Files left out: online-only placeholders that opening would
     /// download (pictures, videos and subfolders), and others that cannot be
     /// shown (names that are not valid Unicode, broken links, unreadable
@@ -131,13 +135,25 @@ pub enum Msg {
         other: u32,
         folders: u32,
     },
-    /// The source failed as a whole (list file missing, root unreadable).
+    /// The source failed as a whole (list file missing, every one of the
+    /// slideshow's folders unreadable).
     Failed(String),
     Done,
 }
 
+/// A folder of the slideshow's own that could not be read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Missing {
+    pub path: PathBuf,
+    /// It is there; else it was moved or deleted, or its drive is not
+    /// connected.
+    pub found: bool,
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Stats {
+    /// Of the slideshow's folders, those it plays without.
+    pub missing: Vec<Missing>,
     pub unreadable_dirs: u32,
     /// Pictures, videos and subfolders not downloaded yet, which
     /// `ScanOptions::include_cloud` would show.
@@ -157,8 +173,10 @@ impl Stats {
     /// What was left out of the slideshow, for the user: "2 folders
     /// unreadable", "1,204 not downloaded".
     pub fn notes(&self) -> Vec<String> {
+        let missing = self.missing.iter().filter(|m| !m.found).count() as u32;
         [
-            (self.unreadable_dirs, "folder unreadable", "folders unreadable"),
+            (missing, "folder not found", "folders not found"),
+            (self.unreadable_dirs + self.missing.len() as u32 - missing, "folder unreadable", "folders unreadable"),
             (self.online_only, "not downloaded", "not downloaded"),
             (self.skipped, "file unreadable", "files unreadable"),
         ]
@@ -168,9 +186,19 @@ impl Stats {
         .collect()
     }
 
+    /// Which of its folders the slideshow plays without, for the user.
+    pub fn playing_without(&self) -> Option<String> {
+        let names = |found| self.missing.iter().filter(|m| m.found == found).map(|m| name_of(&m.path)).collect::<Vec<_>>();
+        let said = [("Can't find", names(false)), ("Can't read", names(true))];
+        let said: String =
+            said.iter().filter(|(_, names)| !names.is_empty()).map(|(what, names)| format!("{what} {}. ", in_short(names))).collect();
+        (!said.is_empty() && self.failure.is_none()).then(|| said + "Playing the rest.")
+    }
+
     /// Why a source that has been read to the end shows nothing, when that
-    /// is known: every reason, one a line.  Left-out subfolders come first,
-    /// as the likeliest, and one reason never hides another.
+    /// is known: every reason, one a line.  Folders that are not there and
+    /// left-out subfolders come first, as the likeliest, and one reason
+    /// never hides another.
     pub fn why_empty(&self) -> Option<String> {
         if let Some(f) = &self.failure {
             return Some(f.clone());
@@ -179,16 +207,17 @@ impl Stats {
             // A list: nothing else is counted for it.
             return Some(format!("{} of the list: no pictures or videos", count(self.non_media_lines, "line", "lines")));
         }
-        let mut why = Vec::new();
+        let gone = |m: &Missing| format!("{} {}", m.path.display(), if m.found { "cannot be read" } else { "was not found" });
+        let mut why: Vec<String> = self.missing.iter().map(gone).collect();
         if self.folders_left_out > 0 {
-            why.push("Subfolders are left out: see Include subfolders in the menu".to_owned());
+            why.push("Subfolders are left out: see Folders in the menu".to_owned());
         }
         if self.online_only > 0 {
             let files = count(self.online_only, "file is", "files are");
             why.push(format!("{files} online only. To show them, tick \u{201c}Include online-only files\u{201d} on the start screen."));
         }
-        // What could not be read; online-only files have their line above.
-        let unreadable = Stats { online_only: 0, ..self.clone() }.notes();
+        // What could not be read; the rest has its line above.
+        let unreadable = Stats { missing: Vec::new(), online_only: 0, ..self.clone() }.notes();
         if !unreadable.is_empty() {
             why.push(unreadable.join(", "));
         }
@@ -376,12 +405,15 @@ impl Collection {
         }
     }
 
-    /// A collection fed by a folder scan; returns it with the root's id.
-    pub fn for_folder(root: &str, sort: Sort, seed: u64) -> (Collection, u32) {
+    /// A collection fed by a scan of the folders `roots`, whose places among
+    /// them are their ids.
+    pub fn for_folders(roots: &[PathBuf], sort: Sort, seed: u64) -> Collection {
         let mut c = Collection::new(sort, seed, false);
-        let root_id = c.alloc_dir();
-        c.track_pending(root, &[]);
-        (c, root_id)
+        for root in roots {
+            let id = c.alloc_dir();
+            c.track_pending(&root.to_string_lossy(), &[id]);
+        }
+        c
     }
 
     pub fn for_list(sort: Sort, seed: u64) -> Collection {
@@ -484,6 +516,7 @@ impl Collection {
             Msg::Dir(batch) => self.apply_dir(batch),
             Msg::Paths { first_seq, paths } => self.apply_paths(first_seq, paths),
             Msg::Unreadable(_) => self.stats.unreadable_dirs += 1,
+            Msg::Missing(m) => self.stats.missing.push(m),
             Msg::Skipped { online_only, other, folders } => {
                 self.stats.online_only += online_only;
                 self.stats.skipped += other;
@@ -1027,18 +1060,18 @@ mod tests {
 
     #[test]
     fn name_order_streams_and_settles_folder_by_folder() {
-        let (mut c, root) = Collection::for_folder("/r", Sort::Name, 1);
+        let mut c = Collection::for_folders(&["/r".into()], Sort::Name, 1);
         assert_eq!(c.start_item(0xff), None);
         // Root holds b.jpg and two subfolders; "a" sorts first but files of
         // the root itself come before any subfolder.
-        c.apply(batch(root, "/r", &[], &["b.jpg", "a10.jpg", "a2.jpg"], vec![sub(1, "/r/z", &[0]), sub(2, "/r/a", &[1])]));
+        c.apply(batch(0, "/r", &[0], &["b.jpg", "a10.jpg", "a2.jpg"], vec![sub(1, "/r/z", &[0, 0]), sub(2, "/r/a", &[0, 1])]));
         let first = c.start_item(0xff).expect("root files are settled");
         assert_eq!(c.name(first), "a2.jpg");
         // /r/z arrives before /r/a: its files are not settled yet.
-        c.apply(batch(1, "/r/z", &[0], &["z.jpg"], vec![]));
+        c.apply(batch(1, "/r/z", &[0, 0], &["z.jpg"], vec![]));
         let z = c.at_rank(3, 0xff).unwrap();
         assert!(!c.is_settled(z));
-        c.apply(batch(2, "/r/a", &[1], &["x.jpg"], vec![]));
+        c.apply(batch(2, "/r/a", &[0, 1], &["x.jpg"], vec![]));
         assert!(c.is_settled(z));
         assert_eq!(names(&c), ["a2.jpg", "a10.jpg", "b.jpg", "x.jpg", "z.jpg"]);
         assert_eq!(c.pending_count(), 0);
@@ -1047,12 +1080,12 @@ mod tests {
     #[test]
     fn random_order_is_a_pure_function_of_seed_and_paths() {
         let build = |order: &[&str]| {
-            let (mut c, root) = Collection::for_folder("/r", Sort::Random, 42);
+            let mut c = Collection::for_folders(&["/r".into()], Sort::Random, 42);
             for (i, n) in order.iter().enumerate() {
                 c.apply(Msg::Dir(DirBatch {
-                    id: root,
+                    id: 0,
                     path: "/r".into(),
-                    seqpath: Box::new([]),
+                    seqpath: Box::new([0]),
                     first_seq: i as u32,
                     files: vec![FileEntry { name: n.to_string(), format: Format::Jpeg, mtime: 0 }],
                     subdirs: vec![],
@@ -1070,11 +1103,11 @@ mod tests {
 
     #[test]
     fn preregistered_item_keeps_its_id_when_found() {
-        let (mut c, root) = Collection::for_folder("/r", Sort::Name, 1);
+        let mut c = Collection::for_folders(&["/r".into()], Sort::Name, 1);
         let id = c.preregister(Path::new("/r/b.jpg"), 0).unwrap();
         assert!(!c.is_indexed(id));
         // Before discovery its neighbours are found by key.
-        c.apply(batch(root, "/r", &[], &["a.jpg", "b.jpg", "c.jpg"], vec![]));
+        c.apply(batch(0, "/r", &[0], &["a.jpg", "b.jpg", "c.jpg"], vec![]));
         assert!(c.is_indexed(id));
         assert_eq!(c.count(0xff), 3);
         assert_eq!(c.rank(id, 0xff), Some(1));
@@ -1159,10 +1192,10 @@ mod tests {
 
     #[test]
     fn previous_after_a_jump_is_the_one_before_in_the_order() {
-        let (mut c, root) = Collection::for_folder("/r", Sort::Name, 1);
+        let mut c = Collection::for_folders(&["/r".into()], Sort::Name, 1);
         let files: Vec<String> = (0..20).map(|k| format!("{k:02}.jpg")).collect();
         let names: Vec<&str> = files.iter().map(String::as_str).collect();
-        c.apply(batch(root, "/r", &[], &names, vec![]));
+        c.apply(batch(0, "/r", &[0], &names, vec![]));
         c.apply(Msg::Done);
         let mut nav = Navigator::new(0xff);
         nav.jump(c.at_rank(1, 0xff).unwrap());
@@ -1176,8 +1209,8 @@ mod tests {
 
     #[test]
     fn no_wrapping_while_the_scan_may_find_more() {
-        let (mut c, root) = Collection::for_folder("/r", Sort::Name, 1);
-        c.apply(batch(root, "/r", &[], &["a.jpg", "b.jpg"], vec![sub(1, "/r/sub", &[0])]));
+        let mut c = Collection::for_folders(&["/r".into()], Sort::Name, 1);
+        c.apply(batch(0, "/r", &[0], &["a.jpg", "b.jpg"], vec![sub(1, "/r/sub", &[0, 0])]));
         let mut nav = Navigator::new(0xff);
         nav.wrap = false;
         let a = nav.next(&c).unwrap();
@@ -1186,7 +1219,7 @@ mod tests {
         assert_eq!(nav.peek_next(&c), None);
         assert_eq!(nav.current, Some(b));
         // Once the scan is done (or stalls), the end wraps to the start.
-        c.apply(batch(1, "/r/sub", &[0], &[], vec![]));
+        c.apply(batch(1, "/r/sub", &[0, 0], &[], vec![]));
         c.apply(Msg::Done);
         nav.wrap = true;
         assert_eq!(nav.next(&c), Some(a));
@@ -1209,11 +1242,11 @@ mod tests {
 
     #[test]
     fn date_order_newest_first_and_ties_by_name() {
-        let (mut c, root) = Collection::for_folder("/r", Sort::Date, 0);
+        let mut c = Collection::for_folders(&["/r".into()], Sort::Date, 0);
         c.apply(Msg::Dir(DirBatch {
-            id: root,
+            id: 0,
             path: "/r".into(),
-            seqpath: Box::new([]),
+            seqpath: Box::new([0]),
             first_seq: 0,
             files: [("old.jpg", 10), ("new.jpg", 30), ("mid2.jpg", 20), ("mid1.jpg", 20)]
                 .iter()
@@ -1228,10 +1261,10 @@ mod tests {
     #[test]
     fn date_ties_across_folders_do_not_depend_on_delivery() {
         let build = |first_b: bool| {
-            let (mut c, root) = Collection::for_folder("/r", Sort::Date, 0);
-            c.apply(batch(root, "/r", &[], &[], vec![sub(1, "/r/b", &[0]), sub(2, "/r/a10", &[1]), sub(3, "/r/a9", &[2])]));
-            let mut dirs = vec![batch(1, "/r/b", &[0], &["y.jpg", "x.jpg"], vec![]), batch(2, "/r/a10", &[1], &["z.jpg"], vec![])];
-            dirs.push(batch(3, "/r/a9", &[2], &["w.jpg"], vec![]));
+            let mut c = Collection::for_folders(&["/r".into()], Sort::Date, 0);
+            c.apply(batch(0, "/r", &[0], &[], vec![sub(1, "/r/b", &[0, 0]), sub(2, "/r/a10", &[0, 1]), sub(3, "/r/a9", &[0, 2])]));
+            let mut dirs = vec![batch(1, "/r/b", &[0, 0], &["y.jpg", "x.jpg"], vec![]), batch(2, "/r/a10", &[0, 1], &["z.jpg"], vec![])];
+            dirs.push(batch(3, "/r/a9", &[0, 2], &["w.jpg"], vec![]));
             if !first_b {
                 dirs.reverse();
             }
@@ -1246,13 +1279,13 @@ mod tests {
 
     #[test]
     fn an_unreadable_folder_does_not_hold_back_its_siblings() {
-        let (mut c, root) = Collection::for_folder("/r", Sort::Name, 1);
-        c.apply(batch(root, "/r", &[], &[], vec![sub(1, "/r/a", &[0]), sub(2, "/r/b", &[1])]));
-        c.apply(batch(2, "/r/b", &[1], &["1.jpg"], vec![]));
+        let mut c = Collection::for_folders(&["/r".into()], Sort::Name, 1);
+        c.apply(batch(0, "/r", &[0], &[], vec![sub(1, "/r/a", &[0, 0]), sub(2, "/r/b", &[0, 1])]));
+        c.apply(batch(2, "/r/b", &[0, 1], &["1.jpg"], vec![]));
         assert_eq!(c.start_item(0xff), None, "/r/a is still to come");
         // What the scanner sends for a folder it cannot read.
         c.apply(Msg::Unreadable("/r/a".into()));
-        c.apply(batch(1, "/r/a", &[0], &[], vec![]));
+        c.apply(batch(1, "/r/a", &[0, 0], &[], vec![]));
         assert!(!c.done);
         assert_eq!(c.start_item(0xff).map(|id| c.name(id)), Some("1.jpg"));
         assert_eq!(c.stats.notes(), ["1 folder unreadable"]);
@@ -1372,7 +1405,7 @@ mod tests {
     fn says_what_was_left_out() {
         let mut st = Stats::default();
         assert_eq!(st.why_empty(), None);
-        let subfolders = "Subfolders are left out: see Include subfolders in the menu";
+        let subfolders = "Subfolders are left out: see Folders in the menu";
         let online = "1 file is online only. To show them, tick \u{201c}Include online-only files\u{201d} on the start screen.";
         let unreadable = "2 folders unreadable, 1,204 files unreadable";
         st.folders_left_out = 3;

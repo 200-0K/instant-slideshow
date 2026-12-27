@@ -18,9 +18,9 @@ fn main() {
         _list = Some(listfile::read_list(target.clone(), sort, feed));
         _scan = None;
     } else {
-        let (col, root) = Collection::for_folder(&target.to_string_lossy(), sort, 1);
-        c = col;
-        _scan = Some(scan::scan_folder(&target, root, c.dir_ids(), scan::ScanOptions::new(sort, true), feed));
+        let roots = [target.clone()];
+        c = Collection::for_folders(&roots, sort, 1);
+        _scan = Some(scan::scan_folders(&roots, c.dir_ids(), scan::ScanOptions::new(sort, true), feed));
         _list = None;
     }
     let mut first = None;

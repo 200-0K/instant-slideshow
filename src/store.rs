@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::collection::{Sort, path_key};
+use crate::collection::Sort;
 use crate::media::format::{ALL_CATEGORIES, filter_label};
+use crate::roots::Roots;
 
 pub const DEFAULT_DURATION: f64 = 30.0;
 pub const MIN_DURATION: f64 = 0.1;
@@ -56,11 +57,11 @@ pub enum SourceKind {
     List,
 }
 
-/// One slideshow: a source played in one order, with its own position.  The
-/// same folder in two orders is two sessions.
+/// One slideshow: its folders, or its list, played in one order, with its
+/// own position.  The same folders in two orders are two sessions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Session {
-    pub source: PathBuf,
+    pub source: Roots,
     pub kind: SourceKind,
     pub sort: Sort,
     pub duration: f64,
@@ -100,9 +101,9 @@ fn all_categories() -> u8 {
 }
 
 impl Session {
-    pub fn new(source: PathBuf, kind: SourceKind, sort: Sort, duration: f64, recursive: bool) -> Session {
+    pub fn new(source: impl Into<Roots>, kind: SourceKind, sort: Sort, duration: f64, recursive: bool) -> Session {
         Session {
-            source,
+            source: source.into(),
             kind,
             sort,
             duration: clamp_duration(duration),
@@ -117,8 +118,8 @@ impl Session {
         }
     }
 
-    pub fn same_as(&self, source: &Path, sort: Sort) -> bool {
-        self.sort == sort && path_key(&self.source.to_string_lossy()) == path_key(&source.to_string_lossy())
+    pub fn same_as(&self, source: &Roots, sort: Sort) -> bool {
+        self.sort == sort && self.source.same(source)
     }
 
     /// The media categories shown: the filter, or all when it names none.
@@ -137,24 +138,39 @@ impl Session {
         self.last_page = 0;
     }
 
-    /// Play a folder with or without its subfolders.  The position stays
-    /// only if its file is still in the slideshow, and the count is
-    /// unknown until the scan counts again.
+    /// Play the folders with or without their subfolders (see `refit`).
     pub fn set_recursive(&mut self, on: bool) {
-        if on == self.recursive || self.kind != SourceKind::Folder {
-            return;
+        if on != self.recursive && self.kind == SourceKind::Folder {
+            self.recursive = on;
+            self.refit();
         }
-        self.recursive = on;
-        let in_top = |p: &PathBuf| p.parent().is_some_and(|d| path_key(&d.to_string_lossy()) == path_key(&self.source.to_string_lossy()));
-        if !on && !self.last_path.as_ref().is_some_and(in_top) {
+    }
+
+    /// Play these folders instead (see `refit`).  What stays keeps its
+    /// random order: that is each file's own.
+    pub fn set_folders(&mut self, folders: Roots) {
+        self.source = folders;
+        self.refit();
+    }
+
+    /// The files are others now: the position stays only if its file is
+    /// still in the slideshow, and the count is unknown until the scan
+    /// counts again.
+    fn refit(&mut self) {
+        if !self.last_path.as_ref().is_some_and(|p| self.holds(p)) {
             self.last_path = None;
         }
         self.last_index = None;
         self.total = None;
     }
 
+    /// Whether the slideshow's folders hold the file `path`.
+    pub fn holds(&self, path: &Path) -> bool {
+        self.source.holding(path, self.recursive).next().is_some()
+    }
+
     pub fn name(&self) -> String {
-        self.source.file_name().map_or_else(|| self.source.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
+        self.source.name()
     }
 
     /// The order's name: "Random", "Name", "List order"...
@@ -348,22 +364,19 @@ pub struct Updates {
 }
 
 impl State {
-    pub fn find(&self, source: &Path, sort: Sort) -> Option<&Session> {
+    pub fn find(&self, source: &Roots, sort: Sort) -> Option<&Session> {
         self.recents.iter().find(|s| s.same_as(source, sort))
     }
 
-    pub fn find_mut(&mut self, source: &Path, sort: Sort) -> Option<&mut Session> {
+    pub fn find_mut(&mut self, source: &Roots, sort: Sort) -> Option<&mut Session> {
         self.recents.iter_mut().find(|s| s.same_as(source, sort))
     }
 
     /// The session for `source` in `sort`, or without one, its most recent.
-    pub fn find_any(&self, source: &Path, sort: Option<Sort>) -> Option<&Session> {
+    pub fn find_any(&self, source: &Roots, sort: Option<Sort>) -> Option<&Session> {
         match sort {
             Some(sort) => self.find(source, sort),
-            None => {
-                let key = path_key(&source.to_string_lossy());
-                self.recents.iter().find(|s| path_key(&s.source.to_string_lossy()) == key)
-            }
+            None => self.recents.iter().find(|s| s.source.same(source)),
         }
     }
 
@@ -408,13 +421,29 @@ impl State {
         self.recents.truncate(MAX_RECENTS);
     }
 
-    pub fn remove(&mut self, source: &Path, sort: Sort) {
+    /// Record `session` as the most recent: the slideshow of the folders
+    /// `before`, which plays others now.  One of several folders is still
+    /// itself, and plays them in its other orders too; a folder of its own
+    /// stays listed beside the new one.
+    pub fn change_folders(&mut self, before: &Roots, session: Session) {
+        let now = &session.source;
+        if before.len() > 1 && !before.same(now) {
+            let taken: Vec<Sort> = self.recents.iter().filter(|s| s.source.same(now)).map(|s| s.sort).collect();
+            for s in self.recents.iter_mut().filter(|s| s.source.same(before) && !taken.contains(&s.sort)) {
+                s.set_folders(now.clone());
+            }
+            self.recents.retain(|s| !s.source.same(before));
+        }
+        self.upsert(session);
+    }
+
+    pub fn remove(&mut self, source: &Roots, sort: Sort) {
         self.recents.retain(|s| !s.same_as(source, sort));
     }
 
     /// Make a listed session the most recent, as using it does, and return
     /// it for changing.
-    pub fn touch(&mut self, source: &Path, sort: Sort) -> Option<&mut Session> {
+    pub fn touch(&mut self, source: &Roots, sort: Sort) -> Option<&mut Session> {
         let pos = self.recents.iter().position(|s| s.same_as(source, sort))?;
         self.recents[..=pos].rotate_right(1);
         let s = &mut self.recents[0];
@@ -626,11 +655,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("cfg").join("state.json"));
         assert_eq!(store.load(), State::default());
-        store.edit(|st| st.upsert(Session::new("/a".into(), SourceKind::Folder, Sort::Name, 5.0, true)));
-        store.edit(|st| st.upsert(Session::new("/b".into(), SourceKind::List, Sort::Random, 0.01, true)));
+        store.edit(|st| st.upsert(Session::new("/a", SourceKind::Folder, Sort::Name, 5.0, true)));
+        store.edit(|st| st.upsert(Session::new("/b", SourceKind::List, Sort::Random, 0.01, true)));
         let st = store.load();
         assert_eq!(st.recents.len(), 2);
-        assert_eq!(st.recents[0].source, PathBuf::from("/b"));
+        assert_eq!(st.recents[0].source, "/b".into());
         assert_eq!(st.recents[0].duration, MIN_DURATION);
         // Damage the main file: the backup (previous save) is used.
         fs::write(store.path(), b"{not json").unwrap();
@@ -640,17 +669,17 @@ mod tests {
     #[test]
     fn sessions_are_per_source_and_order() {
         let mut st = State::default();
-        st.upsert(Session::new("/a".into(), SourceKind::Folder, Sort::Name, 5.0, true));
-        st.upsert(Session::new("/a".into(), SourceKind::Folder, Sort::Random, 5.0, true));
-        st.upsert(Session::new("/a/".into(), SourceKind::Folder, Sort::Name, 7.0, true));
+        st.upsert(Session::new("/a", SourceKind::Folder, Sort::Name, 5.0, true));
+        st.upsert(Session::new("/a", SourceKind::Folder, Sort::Random, 5.0, true));
+        st.upsert(Session::new("/a/", SourceKind::Folder, Sort::Name, 7.0, true));
         assert_eq!(st.recents.len(), 2);
-        assert_eq!(st.find(Path::new("/a"), Sort::Name).unwrap().duration, 7.0);
+        assert_eq!(st.find(&"/a".into(), Sort::Name).unwrap().duration, 7.0);
     }
 
     #[test]
     fn checkpoints_keep_what_changed_elsewhere() {
         let mut st = State::default();
-        let mut opened = Session::new("/a".into(), SourceKind::Folder, Sort::Random, 30.0, true);
+        let mut opened = Session::new("/a", SourceKind::Folder, Sort::Random, 30.0, true);
         opened.last_path = Some("/a/1.jpg".into());
         st.upsert(opened.clone());
         // The web view starts it over and sets its own slide time.
@@ -679,7 +708,7 @@ mod tests {
         st.go_on_at(&base);
         assert_eq!((st.recents[0].last_path.as_deref(), st.recents[0].duration), (Some(Path::new("/a/10.jpg")), 5.0));
         // Removed elsewhere: stays removed.
-        st.remove(Path::new("/a"), Sort::Random);
+        st.remove(&"/a".into(), Sort::Random);
         st.merge(&opened, desktop);
         assert!(st.recents.is_empty());
     }
@@ -699,7 +728,7 @@ mod tests {
 
     #[test]
     fn summary_counts_from_one_and_says_what_is_left_out() {
-        let mut s = Session::new("/a".into(), SourceKind::Folder, Sort::Name, 30.0, false);
+        let mut s = Session::new("/a", SourceKind::Folder, Sort::Name, 30.0, false);
         s.last_used = 0;
         s.last_path = Some("/a/8.jpg".into());
         s.last_index = Some(7);
@@ -715,7 +744,7 @@ mod tests {
 
     #[test]
     fn leaving_out_subfolders_keeps_only_a_position_still_in() {
-        let mut s = Session::new("/a".into(), SourceKind::Folder, Sort::Name, 30.0, true);
+        let mut s = Session::new("/a", SourceKind::Folder, Sort::Name, 30.0, true);
         let stopped = |s: &mut Session, path: &str| {
             s.last_path = Some(path.into());
             s.last_index = Some(4);
@@ -735,18 +764,59 @@ mod tests {
     }
 
     #[test]
+    fn a_slideshow_keeps_its_place_when_its_folders_change() {
+        let set = |paths: &[&str]| Roots::of(paths.iter().map(PathBuf::from)).unwrap();
+        let at = |source: Roots, sort, file: &str| {
+            let mut s = Session::new(source, SourceKind::Folder, sort, 5.0, true);
+            (s.last_path, s.last_index, s.total) = (Some(file.into()), Some(4), Some(9));
+            s
+        };
+        let rows = |st: &State| st.recents.iter().map(|s| (s.name(), s.sort)).collect::<Vec<_>>();
+        let place = |st: &State, i: usize| (st.recents[i].last_path.clone(), st.recents[i].last_index, st.recents[i].total);
+        let mut st = State::default();
+        st.upsert(at("/a".into(), Sort::Random, "/a/1.jpg"));
+        // A folder gets another: the slideshow of its own stays.
+        let mut s = st.recents[0].clone();
+        s.set_folders(set(&["/a", "/b"]));
+        assert_eq!((s.last_path.as_deref(), s.last_index, s.total), (Some(Path::new("/a/1.jpg")), None, None));
+        st.change_folders(&"/a".into(), s.clone());
+        assert_eq!(rows(&st), [("a + b".into(), Sort::Random), ("a".into(), Sort::Random)]);
+        assert_eq!(place(&st, 1), (Some("/a/1.jpg".into()), Some(4), Some(9)));
+        // Several get another, in all their orders.
+        st.upsert(at(set(&["/a", "/b"]), Sort::Name, "/b/2.jpg"));
+        st.upsert(at(set(&["/a", "/b"]), Sort::Date, "/a/3.jpg"));
+        let before = s.source.clone();
+        s.set_folders(before.with(["/c".into()]));
+        st.change_folders(&before, s.clone());
+        let all = "a + 2 more".to_owned();
+        assert_eq!(rows(&st), [(all.clone(), Sort::Random), (all.clone(), Sort::Date), (all, Sort::Name), ("a".into(), Sort::Random)]);
+        assert_eq!(place(&st, 2), (Some("/b/2.jpg".into()), None, None));
+        // One leaves, and with it the place that was in it.
+        let before = s.source.clone();
+        s.set_folders(before.without(Path::new("/b")).unwrap());
+        st.change_folders(&before, s.clone());
+        assert_eq!((place(&st, 1).0, place(&st, 2).0), (Some("/a/3.jpg".into()), None));
+        // Down to one that has a slideshow already: that one, from here.
+        s.set_folders("/a".into());
+        s.last_path = Some("/a/7.jpg".into());
+        st.change_folders(&set(&["/a", "/c"]), s);
+        assert_eq!(rows(&st), [("a".into(), Sort::Random), ("a".into(), Sort::Date), ("a".into(), Sort::Name)]);
+        assert_eq!(place(&st, 0).0.as_deref(), Some(Path::new("/a/7.jpg")));
+    }
+
+    #[test]
     fn touching_a_session_makes_it_the_most_recent() {
         let mut st = State::default();
         for p in ["/a", "/b", "/c"] {
-            st.upsert(Session::new(p.into(), SourceKind::Folder, Sort::Name, 5.0, true));
+            st.upsert(Session::new(p, SourceKind::Folder, Sort::Name, 5.0, true));
         }
         st.recents[2].last_used = 0;
-        st.touch(Path::new("/a"), Sort::Name).unwrap().last_index = Some(3);
-        let order: Vec<_> = st.recents.iter().map(|s| s.source.to_string_lossy().into_owned()).collect();
+        st.touch(&"/a".into(), Sort::Name).unwrap().last_index = Some(3);
+        let order: Vec<_> = st.recents.iter().map(|s| s.source.to_text()).collect();
         assert_eq!(order, ["/a", "/c", "/b"]);
         assert_eq!(st.recents[0].last_index, Some(3));
         assert!(st.recents[0].last_used > 0);
-        assert!(st.touch(Path::new("/a"), Sort::Random).is_none());
+        assert!(st.touch(&"/a".into(), Sort::Random).is_none());
     }
 
     #[test]

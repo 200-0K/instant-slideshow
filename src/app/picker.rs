@@ -145,13 +145,16 @@ impl Picker {
             }
         }
         ui.label(
-            RichText::new("Open a folder, a picture, or a list of files — or drop one on this window.").color(Color32::from_gray(150)),
+            RichText::new("Open folders, a picture, or a list of files — or drop them on this window.").color(Color32::from_gray(150)),
         );
         ui.add_space(14.0);
         ui.horizontal_wrapped(|ui| {
             let button = |icon, label| egui::Button::new((icon_atom(icon), RichText::new(label).size(15.0))).min_size(vec2(150.0, 34.0));
-            for (icon, label, cmd) in [(Icon::Folder, "Open folder…", Cmd::PickFolder), (Icon::Picture, "Open file…", Cmd::PickFile)] {
-                if reveal(ui.add(button(icon, label))).clicked() {
+            for (icon, label, tip, cmd) in [
+                (Icon::Folder, "Open folders…", "One, or several to play together: select them with Ctrl or Shift", Cmd::PickFolders),
+                (Icon::Picture, "Open file…", "A picture or video, to play its folder from there, or a list", Cmd::PickFile),
+            ] {
+                if reveal(ui.add(button(icon, label))).on_hover_text(tip).clicked() {
                     out.push(cmd);
                 }
             }
@@ -361,7 +364,7 @@ fn row_text(ui: &mut egui::Ui, s: &Session) {
     summary.append(s.order(), 0.0, TextFormat::simple(font.clone(), Color32::from_gray(205)));
     summary.append(&format!(" • {}", s.details()), 0.0, TextFormat::simple(font, Color32::from_gray(150)));
     ui.add(egui::Label::new(summary).truncate());
-    ui.add(egui::Label::new(RichText::new(s.source.display().to_string()).size(11.5).color(Color32::from_gray(100))).truncate());
+    ui.add(egui::Label::new(RichText::new(s.source.listed(", ")).size(11.5).color(Color32::from_gray(100))).truncate());
 }
 
 #[cfg(test)]

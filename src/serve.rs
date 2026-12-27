@@ -40,12 +40,14 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use xxhash_rust::xxh3::Xxh3Default;
 
 use crate::app::ops;
-use crate::collection::{Collection, Sort};
+use crate::collection::{Collection, Missing, Sort};
+use crate::drives;
 use crate::media::anim;
 use crate::media::format::Format;
 use crate::media::pdf;
 use crate::media::still::{self, Go};
 use crate::media::turn::BigTurn;
+use crate::roots::Roots;
 use crate::store::{self, Session, Settings, SourceKind, Store};
 
 mod banner;
@@ -225,7 +227,7 @@ impl PhoneView {
 
     /// Turn it on, for links that open the slideshow `play` (its source and
     /// order), or the list.
-    pub fn turn_on(&self, play: Option<(PathBuf, Sort)>) {
+    pub fn turn_on(&self, play: Option<(Roots, Sort)>) {
         let mut w = lock(&self.shared.window);
         (w.off, w.play) = (false, play);
     }
@@ -332,7 +334,7 @@ impl Shared {
 struct Window {
     off: bool,
     /// What a link with `play` opens: the slideshow that was on screen.
-    play: Option<(PathBuf, Sort)>,
+    play: Option<(Roots, Sort)>,
     /// When a phone last opened a link, or began to play what one opens.
     came: Option<Instant>,
     /// Who asked for something.
@@ -666,16 +668,16 @@ fn write_private(file: &Path, token: &str) -> std::io::Result<()> {
 
 // --- Sessions and playlists ---------------------------------------------------
 
-fn encode_id(source: &Path) -> String {
-    URL_SAFE_NO_PAD.encode(source.to_string_lossy().as_bytes())
+fn encode_id(source: &Roots) -> String {
+    URL_SAFE_NO_PAD.encode(source.to_text())
 }
 
-fn decode_id(id: &str) -> Result<PathBuf, ApiError> {
+fn decode_id(id: &str) -> Result<Roots, ApiError> {
     URL_SAFE_NO_PAD
         .decode(id.trim_end_matches('='))
         .ok()
         .and_then(|b| String::from_utf8(b).ok())
-        .map(PathBuf::from)
+        .map(|text| Roots::from_text(&text))
         .ok_or_else(|| api(400, "invalid slideshow id"))
 }
 
@@ -694,7 +696,7 @@ fn session(shared: &Shared, args: &Args) -> Result<(Session, Settings), ApiError
 type PlaylistKey = (String, SourceKind, Sort, u64, bool, u8);
 
 fn playlist_key(s: &Session) -> PlaylistKey {
-    (crate::collection::path_key(&s.source.to_string_lossy()), s.kind, s.sort, s.seed, s.recursive, s.mask())
+    (s.source.key(), s.kind, s.sort, s.seed, s.recursive, s.mask())
 }
 
 /// One session's slides in the desktop's order, shared by every request.
@@ -939,8 +941,9 @@ fn modified(path: &Path) -> Option<SystemTime> {
 
 /// Read a session's source to the end into a collection.
 fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
-    let stamp = modified(&s.source).ok_or_else(|| {
-        api(404, format!("{} cannot be found: it was moved or deleted, or its drive is not connected", s.source.display()))
+    // Of several folders, one that is there will do.
+    let stamp = s.source.iter().find_map(|path| modified(path)).ok_or_else(|| {
+        api(404, format!("{} cannot be found: it was moved or deleted, or its drive is not connected", s.source.listed(", ")))
     })?;
     let mut src = crate::app::source::open(s, crate::app::source::start_file(s), settings, Arc::new(|| {}));
     let coll = &mut src.coll;
@@ -977,7 +980,7 @@ fn with_playlist<T>(
     f: impl FnOnce(&mut Playlist) -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
     // Before the playlist is locked: a slow drive holds up only this request.
-    let listed = if refresh != Refresh::No && s.kind == SourceKind::List { modified(&s.source) } else { None };
+    let listed = if refresh != Refresh::No && s.kind == SourceKind::List { modified(&s.source[0]) } else { None };
     let key = playlist_key(s);
     let slot = {
         let mut cache = lock(&shared.playlists);
@@ -992,9 +995,17 @@ fn with_playlist<T>(
         }
         slot
     };
+    let back = refresh == Refresh::Open && any_back(&slot);
     let mut p = lock_slot(&slot);
     match p.as_mut() {
         None => *p = Some(build(s, settings)?),
+        // This open plays it already, however long that takes to scan.
+        Some(old) if back => {
+            let since = old.since();
+            let fresh = build(s, settings)?;
+            let listing = fresh.listing();
+            adopt(&mut p, Ok((fresh, listing)), since);
+        }
         Some(old) if !old.rebuilding && old.stale(refresh, listed) => {
             old.rebuilding = true;
             let since = old.since();
@@ -1011,6 +1022,18 @@ fn with_playlist<T>(
         Some(_) => {}
     }
     f(p.as_mut().expect("built above"))
+}
+
+/// Whether a folder the playlist was made without can be read now: its
+/// drive is connected again.  The drives are asked with the slot unlocked,
+/// so a slow one holds up only this request.
+fn any_back(slot: &Slot) -> bool {
+    let missing = lock_slot(slot).as_ref().map(|p| p.coll.stats.missing.clone()).unwrap_or_default();
+    let ask = |m: &Missing| {
+        let path = m.path.clone();
+        move || std::fs::read_dir(path).is_ok()
+    };
+    drives::answers(missing.iter().map(ask), Instant::now() + drives::ANSWER).any(|(_, there)| there)
 }
 
 /// Put a rescan's playlist (and its `listing`) in the slot, in place of the
@@ -1044,6 +1067,7 @@ fn adopt(slot: &mut Option<Playlist>, fresh: Result<(Playlist, u64), ApiError>, 
         Ok((new, listing)) if new.total() == old.total() && listing == old.listing() => {
             old.built = new.built;
             old.stamp = new.stamp;
+            old.coll.stats = new.coll.stats;
             old.rescan = false;
         }
         Ok((mut new, _)) => {
@@ -1080,10 +1104,14 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
         .recents
         .iter()
         .map(|s| {
-            let exists = s.source.exists();
-            let mut details = vec![s.source.to_string_lossy().into_owned()];
+            let paths: Vec<String> = s.source.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            let there: Vec<bool> = s.source.iter().map(|p| p.exists()).collect();
+            let exists = there.contains(&true);
+            let mut details = paths.clone();
             if !exists {
                 details.push("Not found - it was moved or deleted".into());
+            } else {
+                details.iter_mut().zip(there).filter(|(_, there)| !there).for_each(|(path, _)| path.push_str(" (not found)"));
             }
             json!({
                 "id": encode_id(&s.source),
@@ -1092,6 +1120,7 @@ fn recents(shared: &Shared) -> Result<Reply, ApiError> {
                 "order": s.order(),
                 "meta": s.summary(),
                 "kind": s.kind,
+                "paths": paths,
                 "details": details,
                 "exists": exists,
                 // What a link with `play` opens.
@@ -1110,18 +1139,20 @@ fn playlist_info(shared: &Shared, args: &Args) -> Result<(Reply, Session), ApiEr
     // stays on that file rather than its position.
     let anchor = if args.0.contains_key("i") { on_screen(&s, args)? } else { s.clone() };
     look_for_returns(shared, &s, &settings)?;
-    let (total, index, version, page, path) = with_playlist(shared, &s, &settings, Refresh::Open, |p| {
+    let (total, index, version, page, path, note) = with_playlist(shared, &s, &settings, Refresh::Open, |p| {
         let i = p.resume(&anchor);
         // Its page is of the file saved, not of one in its place.
         let same = anchor.last_path.as_ref().is_some_and(|want| p.coll.at_rank(i, p.mask).is_some_and(p.is(want)));
-        Ok((p.total(), i, p.version(), if same { anchor.last_page } else { 0 }, p.at(i, None).ok().map(|sl| sl.path)))
+        let page = if same { anchor.last_page } else { 0 };
+        Ok((p.total(), i, p.version(), page, p.at(i, None).ok().map(|sl| sl.path), p.coll.stats.playing_without()))
     })?;
     let reply = json_reply(
         200,
         &json!({
             "id": encode_id(&s.source),
             "name": s.name(),
-            "path": s.source.to_string_lossy(),
+            "path": s.source.listed("\n"),
+            "note": note,
             "sort": s.sort,
             "seed": s.seed,
             "total": total,
@@ -1734,10 +1765,10 @@ fn look_for_returns(shared: &Shared, s: &Session, settings: &Settings) -> Result
 }
 
 /// Whether another program deleted or moved `path` out of the session's
-/// folder, which is still there: one whose drive was unplugged, or whose
-/// share is down, has not lost its files.
+/// folder that held it, which is still there: one whose drive was
+/// unplugged, or whose share is down, has not lost its files.
 fn left_folder(s: &Session, path: &Path) -> bool {
-    ops::gone(path) && s.source.is_dir()
+    ops::gone(path) && s.source.holding(path, true).any(|root| root.is_dir())
 }
 
 // --- HTTP helpers ----------------------------------------------------------------
@@ -1950,7 +1981,7 @@ mod tests {
         // browser's cache cannot share with another page.
         let dir = tempfile::tempdir().unwrap();
         let (shared, photos) = serving(dir.path(), &["a.jpg", "b.tiff"]);
-        let id = json!({ "id": encode_id(&photos), "sort": "name" });
+        let id = json!({ "id": encode_id(&photos.as_path().into()), "sort": "name" });
         call(info, &shared, id.clone());
         let converted = |i: usize| {
             let mut args = id.clone();
@@ -2064,7 +2095,7 @@ mod tests {
         assert!(valid_token("a-Z_0.~"));
         assert!(!valid_token("a b"));
         let p = Path::new("/photos/été 2024");
-        assert_eq!(decode_id(&encode_id(p)).ok(), Some(p.to_path_buf()));
+        assert_eq!(decode_id(&encode_id(&p.into())).ok(), Some(p.into()));
         assert!(decode_id("%%%").is_err());
         let q = Args::from_query("id=a%20b+c&i=7");
         assert_eq!(q.str("id"), Some("a b c"));
@@ -2262,7 +2293,7 @@ mod tests {
         assert!(view.is_on() && !view.failed());
 
         let since = Instant::now();
-        view.turn_on(Some((photos.clone(), Sort::Name)));
+        view.turn_on(Some((photos.clone().into(), Sort::Name)));
         // Strangers do not count as a phone that came.
         assert_eq!(get(view.port, "/api/recents").0, 403);
         assert!(view.asked().is_none() && view.devices().is_empty());
@@ -2284,7 +2315,7 @@ mod tests {
         let shows = |view: &PhoneView| view.devices()[0].playing.as_ref().map(|s| (s.name(), s.last_path.clone(), s.last_index, s.total));
         assert_eq!((view.devices().len(), shows(&view)), (1, None));
         assert!(!view.taken_over(since));
-        let open = format!("/api/playlist?id={}&sort=name&k={}", encode_id(&photos), token(&view));
+        let open = format!("/api/playlist?id={}&sort=name&k={}", encode_id(&photos.as_path().into()), token(&view));
         assert_eq!(get(view.port, &open).0, 200);
         assert_eq!(shows(&view), Some(("photos".into(), Some(photos.join("a.jpg")), Some(0), Some(1))));
         assert!(view.taken_over(since));
@@ -2348,7 +2379,7 @@ mod tests {
     fn the_devices_are_told_apart() {
         let mut w = Window::default();
         let ip = |n: u8| Some(IpAddr::from([192, 168, 1, n]));
-        w.plays((ip(1), "iPhone"), Some(Session::new("/a".into(), SourceKind::Folder, Sort::Name, 5.0, true)));
+        w.plays((ip(1), "iPhone"), Some(Session::new("/a", SourceKind::Folder, Sort::Name, 5.0, true)));
         w.device((ip(2), "iPhone"));
         w.device((ip(1), "iPhone"));
         assert_eq!(w.devices.iter().map(|d| (d.address, d.playing.is_some())).collect::<Vec<_>>(), [(ip(1), true), (ip(2), false)]);
@@ -2373,7 +2404,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg"]);
         shared.store.edit(|st| st.settings.phones_can_delete = false);
-        let id = encode_id(&photos);
+        let id = encode_id(&photos.as_path().into());
         let (status, info) = call(info, &shared, json!({ "id": id, "sort": "name" }));
         assert_eq!((status, &info["can_delete"]), (200, &json!(false)));
         let (status, no) = call(delete, &shared, json!({ "id": id, "sort": "name", "i": 0, "v": info["version"] }));
@@ -2388,12 +2419,12 @@ mod tests {
     fn a_page_that_is_only_still_there_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg", "c.jpg"]);
-        let id = encode_id(&photos);
+        let id = encode_id(&photos.as_path().into());
         let (_, first) = call(save, &shared, json!({ "id": id, "sort": "name", "i": 1 }));
         // Watched further in the window, then something else.
         let other = Session::new(dir.path().join("other"), SourceKind::Folder, Sort::Name, 5.0, false);
         shared.store.edit(|st| {
-            st.touch(&photos, Sort::Name).unwrap().last_index = Some(2);
+            st.touch(&photos.as_path().into(), Sort::Name).unwrap().last_index = Some(2);
             st.upsert(other);
         });
         let before = shared.store.load().recents;
@@ -2431,7 +2462,7 @@ mod tests {
     fn a_file_already_gone_leaves_without_undo() {
         let dir = tempfile::tempdir().unwrap();
         let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg", "c.jpg"]);
-        let id = encode_id(&photos);
+        let id = encode_id(&photos.as_path().into());
         let (_, before) = call(info, &shared, json!({ "id": id, "sort": "name" }));
         // Another program removed the files, here with their folder, so the
         // trash is not asked.
@@ -2451,7 +2482,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
         let args = |more: Value| {
-            let mut args = json!({ "id": encode_id(&photos), "sort": "name" });
+            let mut args = json!({ "id": encode_id(&photos.as_path().into()), "sort": "name" });
             args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             args
         };
@@ -2472,7 +2503,8 @@ mod tests {
         let (_, saved) = call(save, &shared, args(json!({ "i": 2, "at": photos.join("c.jpg") })));
         assert_eq!(saved["index"], json!(1));
         assert_ne!(saved["version"], before["version"]);
-        let session = |st: &store::State| st.find(&photos, Sort::Name).map(|s| (s.last_path.clone(), s.last_index, s.total));
+        let session =
+            |st: &store::State| st.find(&photos.as_path().into(), Sort::Name).map(|s| (s.last_path.clone(), s.last_index, s.total));
         assert_eq!(session(&shared.store.load()), Some((Some(photos.join("c.jpg")), Some(1), Some(3))));
         // A file no longer listed, or none named: the position stands in.
         for at in [Some(photos.join("b.jpg")), None] {
@@ -2500,7 +2532,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let files = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg"];
         let (shared, photos) = serving(dir.path(), &files);
-        let id = json!({ "id": encode_id(&photos), "sort": "name" });
+        let id = json!({ "id": encode_id(&photos.as_path().into()), "sort": "name" });
         let with = |more: Value| {
             let mut args = id.clone();
             args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -2521,7 +2553,7 @@ mod tests {
         // A page that showed d.jpg from its cache saves the file now at its
         // position, never the one in the trash.
         call(save, &shared, with(json!({ "i": 3, "at": photos.join("d.jpg") })));
-        let last = shared.store.load().find(&photos, Sort::Name).and_then(|s| s.last_path.clone());
+        let last = shared.store.load().find(&photos.as_path().into(), Sort::Name).and_then(|s| s.last_path.clone());
         assert_eq!(last, Some(photos.join("f.jpg")));
         // One the page asks for makes it reload.
         std::fs::remove_file(photos.join("e.jpg")).unwrap();
@@ -2552,7 +2584,7 @@ mod tests {
         let then = SystemTime::now() - Duration::from_secs(60);
         write(&["a.jpg", "b.jpg", "c.jpg"], then);
         shared.store.edit(|st| st.upsert(Session::new(list.clone(), SourceKind::List, Sort::Native, 5.0, false)));
-        let id = json!({ "id": encode_id(&list), "sort": "native" });
+        let id = json!({ "id": encode_id(&list.as_path().into()), "sort": "native" });
         let with = |i: u64| {
             let mut args = id.clone();
             args.as_object_mut().unwrap().insert("i".into(), json!(i));
@@ -2583,7 +2615,7 @@ mod tests {
         let path = photos.join("b.pdf");
         std::fs::write(&path, pdf::tests::document(&[(40, 20), (20, 40)])).unwrap();
         let with = |more: Value| {
-            let mut args = json!({ "id": encode_id(&photos), "sort": "name" });
+            let mut args = json!({ "id": encode_id(&photos.as_path().into()), "sort": "name" });
             args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             args
         };
@@ -2621,7 +2653,7 @@ mod tests {
     fn a_folder_that_is_not_there_keeps_its_files() {
         let dir = tempfile::tempdir().unwrap();
         let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg"]);
-        let args = json!({ "id": encode_id(&photos), "sort": "name", "i": 0 });
+        let args = json!({ "id": encode_id(&photos.as_path().into()), "sort": "name", "i": 0 });
         let (_, before) = call(info, &shared, args.clone());
         // Its drive unplugged, say: the files are not gone from it.
         std::fs::rename(&photos, dir.path().join("away")).unwrap();
@@ -2630,10 +2662,51 @@ mod tests {
     }
 
     #[test]
+    fn several_folders_play_as_one_slideshow() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg"]);
+        let camera = dir.path().join("camera");
+        std::fs::create_dir(&camera).unwrap();
+        std::fs::write(camera.join("c.jpg"), b"picture").unwrap();
+        let both = Roots::from(photos.clone()).with([camera.clone()]);
+        shared.store.edit(|st| st.upsert(Session::new(both.clone(), SourceKind::Folder, Sort::Name, 5.0, false)));
+        let row = || call(|s, _| recents(s), &shared, json!({})).1["items"][0].clone();
+        let paths = json!([camera.to_string_lossy(), photos.to_string_lossy()]);
+        assert_eq!((&row()["name"], &row()["paths"], &row()["details"]), (&json!("camera + photos"), &paths, &paths));
+        assert_eq!(row()["id"], json!(encode_id(&both)));
+
+        let args = |i: usize| json!({ "id": encode_id(&both), "sort": "name", "i": i });
+        let (_, open) = call(info, &shared, args(0));
+        assert_eq!((&open["total"], &open["note"]), (&json!(3), &Value::Null));
+        // Its drive unplugged while it plays: its file is not gone.
+        std::fs::rename(&camera, dir.path().join("away")).unwrap();
+        let (_, saved) = call(save, &shared, args(0));
+        assert_eq!((&saved["version"], &saved["total"]), (&open["version"], &json!(3)));
+        // Opened again, the other plays and the page says so.
+        *lock(&shared.playlists) = VecDeque::new();
+        let (_, open) = call(info, &shared, args(0));
+        assert_eq!((&open["total"], &open["note"]), (&json!(2), &json!("Can't find camera. Playing the rest.")));
+        assert_eq!(row()["exists"], json!(true));
+        assert_eq!(row()["details"], json!([format!("{} (not found)", camera.display()), photos.to_string_lossy()]));
+        // Connected again, the next open has it: no wait for a rescan.
+        std::fs::rename(dir.path().join("away"), &camera).unwrap();
+        let (_, open) = call(info, &shared, args(0));
+        assert_eq!((&open["total"], &open["note"]), (&json!(3), &Value::Null));
+        // Without any, it does not open, and its row says so.
+        for folder in [&camera, &photos] {
+            std::fs::rename(folder, folder.with_extension("away")).unwrap();
+        }
+        *lock(&shared.playlists) = VecDeque::new();
+        let (status, why) = call(info, &shared, args(0));
+        assert!(status == 404 && !why.to_string().contains("\\u0000"), "{why}");
+        assert_eq!(row()["exists"], json!(false));
+    }
+
+    #[test]
     fn a_save_that_changes_nothing_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg"]);
-        let args = json!({ "id": encode_id(&photos), "sort": "name", "i": 1 });
+        let args = json!({ "id": encode_id(&photos.as_path().into()), "sort": "name", "i": 1 });
         let written = || std::fs::metadata(shared.store.path()).unwrap().modified().unwrap();
         call(save, &shared, args.clone());
         // Saved a minute ago, as the clock counts seconds.
@@ -2649,7 +2722,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         call(save, &shared, args.clone());
         assert_ne!(written(), other);
-        assert!(shared.store.load().recents[0].same_as(&photos, Sort::Name));
+        assert!(shared.store.load().recents[0].same_as(&photos.as_path().into(), Sort::Name));
         // The only file gone: the answer says so, with nothing to save.
         let (_, before) = call(info, &shared, args.clone());
         std::fs::remove_file(photos.join("a.jpg")).unwrap();
@@ -2675,8 +2748,8 @@ mod tests {
     fn a_file_gone_elsewhere_comes_back_when_put_back() {
         let dir = tempfile::tempdir().unwrap();
         let (shared, photos) = serving(dir.path(), &["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg"]);
-        let id = json!({ "id": encode_id(&photos), "sort": "name" });
-        let at_b = json!({ "id": encode_id(&photos), "sort": "name", "i": 1, "at": photos.join("b.jpg") });
+        let id = json!({ "id": encode_id(&photos.as_path().into()), "sort": "name" });
+        let at_b = json!({ "id": encode_id(&photos.as_path().into()), "sort": "name", "i": 1, "at": photos.join("b.jpg") });
         let trash = dir.path().join("trash");
         std::fs::create_dir(&trash).unwrap();
         let total = || {
@@ -2710,7 +2783,8 @@ mod tests {
         // And a file this server found gone when asked to delete it.
         let (_, before) = call(info, &shared, id.clone());
         std::fs::rename(photos.join("c.jpg"), trash.join("c.jpg")).unwrap();
-        let (_, gone) = call(delete, &shared, json!({ "id": encode_id(&photos), "sort": "name", "i": 2, "v": before["version"] }));
+        let (_, gone) =
+            call(delete, &shared, json!({ "id": encode_id(&photos.as_path().into()), "sort": "name", "i": 2, "v": before["version"] }));
         assert_eq!((&gone["gone"], &gone["total"]), (&json!(true), &json!(5)));
         std::fs::rename(trash.join("c.jpg"), photos.join("c.jpg")).unwrap();
         call(save, &shared, at_b);

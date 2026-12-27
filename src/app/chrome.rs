@@ -14,6 +14,7 @@ use crate::media::format::{Category, filter_label};
 use crate::store::{self, SourceKind};
 
 use super::Cmd;
+use super::folders;
 use super::phone::Ask;
 use super::slides::{Img, Slide};
 use super::texture::Texture;
@@ -199,11 +200,10 @@ impl Viewer {
             None if coll.done && coll.count(self.nav.mask) == 0 && !coll.is_empty() => {
                 (format!("No {} here", filter_label(self.nav.mask).to_lowercase()), "Press 0 to show everything".to_owned())
             }
-            None if coll.done => (
-                "No images or videos found".to_owned(),
-                coll.stats.why_empty().unwrap_or_else(|| self.session.source.display().to_string()),
-            ),
-            None => ("Looking for pictures…".to_owned(), self.session.source.display().to_string()),
+            None if coll.done => {
+                ("No images or videos found".to_owned(), coll.stats.why_empty().unwrap_or_else(|| self.session.source.listed("\n")))
+            }
+            None => ("Looking for pictures…".to_owned(), self.session.source.listed("\n")),
         };
         let p = ui.painter();
         for (at, galley) in message_layout(p, rect, title, detail) {
@@ -408,11 +408,7 @@ impl Viewer {
             ui.menu_button("Show", |ui| self.filter_choices(ui, out));
         }
         if self.session.kind == SourceKind::Folder {
-            let mut on = self.session.recursive;
-            if ui.checkbox(&mut on, "Include subfolders").changed() {
-                out.push(Cmd::Subfolders(on));
-                ui.close();
-            }
+            menu_item(ui, out, "Folders…", "", Cmd::Folders(folders::Ask::Show));
         }
         ui.separator();
         menu_item(ui, out, "Copy picture", "Ctrl+C", Cmd::View(Action::Copy));

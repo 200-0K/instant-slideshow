@@ -9,9 +9,12 @@
 mod awake;
 pub mod bench;
 pub mod chrome;
+mod folders;
 mod gfx;
+mod given;
 pub mod handoff;
 pub(crate) mod ops;
+mod panel;
 mod phone;
 mod picker;
 mod place;
@@ -22,7 +25,7 @@ mod updates;
 mod video;
 mod viewer;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -38,12 +41,15 @@ use winit::window::{CursorIcon, Fullscreen, Icon, ResizeDirection, WindowAttribu
 
 use crate::collection::Sort;
 use crate::media::loader::Wake;
-use crate::store::{Session, Settings, State, Store, WindowPlace};
+use crate::roots::{Roots, in_short};
+use crate::store::{Session, Settings, SourceKind, State, Store, WindowPlace};
 
 use awake::Need;
 use bench::Bench;
 use chrome::WinState;
 use gfx::Gfx;
+pub use given::first_playable;
+use given::{Arrived, Burst};
 use phone::Phone;
 use picker::Picker;
 use updates::Updates;
@@ -59,10 +65,10 @@ pub enum Cmd {
     Close,
     DragWindow,
     Picker,
-    PickFolder,
+    PickFolders,
     PickFile,
     /// Open what a file dialog picked.
-    Open(PathBuf),
+    Open(Vec<PathBuf>),
     /// No file dialog could be shown.
     NoDialog,
     /// What the user said about a file the Recycle Bin refused: see
@@ -79,8 +85,9 @@ pub enum Cmd {
     SaveSettings(Settings),
     /// Play the slideshow on screen in this order, from the same picture.
     Reorder(Sort),
-    /// Play the folder on screen with or without its subfolders.
+    /// Play the folders on screen with or without their subfolders.
     Subfolders(bool),
+    Folders(folders::Ask),
     Update(updates::Ask),
     Phone(phone::Ask),
 }
@@ -185,6 +192,8 @@ pub struct App {
     picker: Picker,
     updates: Updates,
     phone: Phone,
+    /// The panel of the slideshow's folders, while it is open.
+    folders: Option<folders::Panel>,
     /// Start the program again after this: it was updated.
     restart: bool,
     modifiers: ModifiersState,
@@ -368,6 +377,7 @@ impl App {
             picker: Picker::default(),
             updates,
             phone: Phone::default(),
+            folders: None,
             restart: false,
             modifiers: ModifiersState::empty(),
             cursor: None,
@@ -473,8 +483,8 @@ impl App {
         }
     }
 
-    /// Open a folder or file the user picked or dropped, as the start
-    /// screen's settings say.
+    /// Open what the user picked or dropped, as the start screen's settings
+    /// say.
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
         match first_playable(&paths) {
             Ok((t, note)) => self.open(&t, note),
@@ -490,10 +500,10 @@ impl App {
         self.show_noted(s, start, note);
     }
 
-    /// The folder or list on screen; None on the start screen.
-    fn showing(&self) -> Option<PathBuf> {
+    /// What plays on screen; None on the start screen.
+    fn showing(&self) -> Option<&Roots> {
         match &self.screen {
-            Screen::Viewer(v) => Some(v.session.source.clone()),
+            Screen::Viewer(v) => Some(&v.session.source),
             Screen::Picker => None,
         }
     }
@@ -503,8 +513,8 @@ impl App {
     /// window comes to the front even when nothing changes.
     fn arrived(&mut self, burst: &mut Burst, at: Instant, paths: Vec<PathBuf>) {
         let n = paths.len();
-        let Arrived { open, note } = burst.arrive(at, paths, self.showing().as_deref());
-        let opens = open.as_ref().map_or("nothing new".into(), |t| t.source.display().to_string());
+        let Arrived { open, note } = burst.arrive(at, paths, self.showing());
+        let opens = open.as_ref().map_or("nothing new".into(), |t| t.source.listed(", "));
         log::info!("paths handed over: {n}, opening {opens}{}", note.as_ref().map(|n| format!(", noting {n:?}")).unwrap_or_default());
         match (open, note) {
             (Some(t), note) => self.open(&t, note),
@@ -522,6 +532,7 @@ impl App {
     /// Save the slideshow's position and free its textures.
     fn leave_viewer(&mut self) {
         self.phone.close();
+        self.folders = None;
         if let Screen::Viewer(mut v) = std::mem::replace(&mut self.screen, Screen::Picker) {
             v.session_dirty = true;
             self.checkpoint(&mut v);
@@ -583,6 +594,9 @@ impl App {
     /// Show a message over what is on screen.
     fn say(&mut self, note: String) {
         match &mut self.screen {
+            Screen::Viewer(_) if self.folders.is_some() => {
+                self.folders.as_mut().expect("just seen").note = Some(note);
+            }
             Screen::Viewer(v) => v.toast(note),
             Screen::Picker => self.picker.error = Some(note),
         }
@@ -602,25 +616,86 @@ impl App {
         self.replay(s);
     }
 
-    /// Play the folder on screen again with or without its subfolders,
-    /// from the picture on screen if it is still in.
+    /// Play the folders on screen again with or without their subfolders,
+    /// from the picture on screen if it is still in (see `Viewer::refit`).
     fn subfolders(&mut self, on: bool) {
         let Screen::Viewer(v) = &self.screen else { return };
-        let mut s = v.session.clone();
-        s.last_path = v.current().map(|id| v.src.coll.path(id));
-        s.last_page = v.slide().map_or(0, |s| s.page);
-        s.set_recursive(on);
+        self.replay(v.refit(|s| s.set_recursive(on)));
+    }
+
+    fn ask_folders(&mut self, ask: folders::Ask) {
+        use folders::Ask;
+        let Screen::Viewer(v) = &mut self.screen else { return };
+        if v.session.kind != SourceKind::Folder {
+            return;
+        }
+        let playing = v.session.source.clone();
+        match ask {
+            Ask::Show => {
+                let paused = !v.paused;
+                v.set_paused(true, Instant::now());
+                self.folders = Some(folders::Panel::new(paused));
+            }
+            Ask::Close => {
+                if self.folders.take().is_some_and(|p| p.paused) {
+                    v.set_paused(false, Instant::now());
+                }
+            }
+            Ask::Pick => {
+                let dialog = rfd::FileDialog::new().set_title("Add folders to this slideshow");
+                self.pick(dialog, rfd::FileDialog::pick_folders, |folders| Cmd::Folders(Ask::Add { to: playing, folders }));
+            }
+            // Another slideshow may have come on screen meanwhile.
+            Ask::Add { to, folders } if to.same(&playing) => self.change_folders(&playing, playing.with(folders)),
+            Ask::Add { .. } => {}
+            Ask::Remove(folder) => {
+                if let Some(rest) = playing.without(&folder) {
+                    self.change_folders(&playing, rest);
+                }
+            }
+        }
+    }
+
+    /// Add the folders among `paths`, dropped on the open panel.
+    fn add_folders(&mut self, paths: &[PathBuf]) {
+        let Some(playing) = self.showing().cloned() else { return };
+        let (folders, others) = given::folders(paths);
+        self.change_folders(&playing, playing.with(folders));
+        if !others.is_empty() {
+            self.say(format!("Only folders can be added, not {}", in_short(&others)));
+        }
+    }
+
+    /// Have the slideshow on screen, of the folders `playing`, play `folders`
+    /// from now on (see `State::change_folders`), from the picture on screen
+    /// if it is still in.
+    fn change_folders(&mut self, playing: &Roots, folders: Roots) {
+        if let Some(p) = &mut self.folders {
+            p.note = None;
+        }
+        if folders.same(playing) {
+            return self.redraw();
+        }
+        self.reload_recents();
+        let Screen::Viewer(v) = &self.screen else { return };
+        let s = v.refit(|s| s.set_folders(folders));
+        self.state.change_folders(playing, s.clone());
+        let (before, now) = (playing.clone(), s.clone());
+        self.saver.save(move |st| st.change_folders(&before, now));
         self.replay(s);
     }
 
     /// Play the slideshow on screen as `s` instead: a new collection, but the
-    /// slide on screen stays as it is (see `Viewer::adopt`).
+    /// slide on screen stays as it is (see `Viewer::adopt`), and so does the
+    /// panel over it.
     fn replay(&mut self, s: Session) {
         // The slide on screen was there a moment ago.
         let shown = self.viewer().and_then(|v| v.current().map(|id| v.src.coll.path(id)));
         let start = if shown.is_some() && shown == s.last_path { source::start_seen(&s) } else { source::start(&s) };
         let carry = self.viewer().map(Viewer::carry);
+        let panel = self.folders.take();
         self.show(s, start);
+        self.folders = panel;
         if let (Some(c), Screen::Viewer(v)) = (carry, &mut self.screen) {
             v.adopt(c);
         }
@@ -643,10 +718,15 @@ impl App {
     }
 
     /// Ask a file dialog, owned by the window so that it stays in front
-    /// of it, for a path to open.  rfd answers None both for Cancel and
-    /// when no dialog could be shown (Linux without xdg-desktop-portal or
-    /// zenity); only the second is that quick.
-    fn pick(&mut self, dialog: rfd::FileDialog, pick: fn(rfd::FileDialog) -> Option<PathBuf>) {
+    /// of it, for paths to do `then` with.  rfd answers None both for Cancel
+    /// and when no dialog could be shown (Linux without xdg-desktop-portal
+    /// or zenity); only the second is that quick.
+    fn pick<P>(
+        &mut self,
+        dialog: rfd::FileDialog,
+        pick: impl FnOnce(rfd::FileDialog) -> Option<P> + Send + 'static,
+        then: impl FnOnce(P) -> Cmd + Send + 'static,
+    ) {
         let dialog = match &self.gfx {
             Some(g) => dialog.set_parent(&g.window),
             None => dialog,
@@ -654,7 +734,7 @@ impl App {
         self.ask(move || {
             let asked = Instant::now();
             match pick(dialog) {
-                Some(path) => Some(Cmd::Open(path)),
+                Some(picked) => Some(then(picked)),
                 None if cfg!(target_os = "linux") && asked.elapsed() < NO_DIALOG => Some(Cmd::NoDialog),
                 None => None,
             }
@@ -837,7 +917,7 @@ impl App {
         let win = WinState { fullscreen: gfx.window.fullscreen().is_some(), phone: self.phone.is_on() };
         let mut picture = false;
         let menu = egui::Popup::is_any_open(&gfx.egui);
-        let phone = &mut self.phone;
+        let (phone, folders) = (&mut self.phone, &self.folders);
         let out = match &mut self.screen {
             Screen::Viewer(v) => {
                 v.prepare(gfx);
@@ -845,6 +925,9 @@ impl App {
                 let out = gfx.frame(|ui| {
                     v.ui(ui, &mut cmds, win);
                     phone.ui(ui.ctx(), settings, &mut cmds);
+                    if let Some(p) = folders {
+                        p.ui(ui.ctx(), v, &mut cmds);
+                    }
                 });
                 picture = v.slide().is_some_and(|s| v.shown_at.is_some() && v.has_picture(s));
                 out
@@ -932,20 +1015,19 @@ impl App {
                 self.leave_viewer();
                 self.redraw();
             }
-            Cmd::PickFolder => self.pick(rfd::FileDialog::new().set_title("Open a folder"), rfd::FileDialog::pick_folder),
+            Cmd::PickFolders => self.pick(rfd::FileDialog::new().set_title("Open folders"), rfd::FileDialog::pick_folders, Cmd::Open),
             Cmd::PickFile => {
                 let dialog = rfd::FileDialog::new()
                     .set_title("Open a picture, video or list")
                     .add_filter("Pictures, videos and lists", &dialog_extensions())
                     .add_filter("All files", &["*"]);
-                self.pick(dialog, rfd::FileDialog::pick_file);
+                self.pick(dialog, rfd::FileDialog::pick_file, |path| Cmd::Open(vec![path]));
             }
-            Cmd::Open(path) => self.open_paths(vec![path]),
+            Cmd::Open(paths) => self.open_paths(paths),
             Cmd::NoDialog => {
-                self.picker.error = Some(
-                    "No file dialog is available: install xdg-desktop-portal or zenity, or drop a folder or file onto this window.".into(),
+                self.say(
+                    "No file dialog is available: install xdg-desktop-portal or zenity, or drop folders or a file onto this window.".into(),
                 );
-                self.redraw();
             }
             Cmd::Settle { path, erased } => {
                 if let Screen::Viewer(v) = &mut self.screen {
@@ -973,6 +1055,10 @@ impl App {
             }
             Cmd::Reorder(sort) => self.reorder(sort),
             Cmd::Subfolders(on) => self.subfolders(on),
+            Cmd::Folders(ask) => {
+                self.ask_folders(ask);
+                self.redraw();
+            }
             Cmd::Update(updates::Ask::Restart) => {
                 self.restart = true;
                 self.quit(event_loop);
@@ -1022,7 +1108,7 @@ impl App {
     /// Show the link that plays the slideshow on screen on a phone, from the
     /// same picture.  It pauses here, and goes on if no phone takes over.
     fn play_on_phone(&mut self) {
-        if self.phone.panel_open() {
+        if self.panel_open() {
             return;
         }
         let mut playing = None;
@@ -1067,7 +1153,7 @@ impl App {
             return;
         }
         // Over a panel the keys are the panel's: Tab and Enter, in egui.
-        if self.phone.panel_open() {
+        if self.panel_open() {
             return;
         }
         let Screen::Viewer(_) = self.screen else {
@@ -1125,8 +1211,8 @@ impl App {
     }
 
     /// What Esc does: it steps back one level.  An open menu closes first
-    /// (egui does that), then the phone's panel, the scrubber, then fullscreen, and then the
-    /// slideshow, back to the start screen.
+    /// (egui does that), then a panel, the scrubber, then fullscreen, and
+    /// then the slideshow, back to the start screen.
     fn escape(&self) -> Option<Cmd> {
         let g = self.gfx.as_ref()?;
         let viewer = match &self.screen {
@@ -1137,6 +1223,8 @@ impl App {
             None
         } else if self.phone.panel_open() {
             Some(Cmd::Phone(phone::Ask::Close))
+        } else if self.folders.is_some() {
+            Some(Cmd::Folders(folders::Ask::Close))
         } else if viewer.is_some_and(|v| v.scrubber) {
             Some(Cmd::View(Action::ToggleScrubber))
         } else if g.window.fullscreen().is_some() {
@@ -1183,10 +1271,14 @@ impl App {
 
     /// The viewer's keys work whatever egui thinks: it has no text fields,
     /// and Tab or an arrow key in a menu would otherwise take the keyboard.
-    /// So does Esc in the phone's panel, wherever it is open.
+    /// So does Esc in a panel, wherever it is open.
     fn keys_are_ours(&self) -> bool {
-        (matches!(self.screen, Screen::Viewer(_)) || self.phone.panel_open())
-            && !self.gfx.as_ref().is_some_and(|g| g.egui.text_edit_focused())
+        (matches!(self.screen, Screen::Viewer(_)) || self.panel_open()) && !self.gfx.as_ref().is_some_and(|g| g.egui.text_edit_focused())
+    }
+
+    /// Whether a panel is in front of the window (see `panel`).
+    fn panel_open(&self) -> bool {
+        self.phone.panel_open() || self.folders.is_some()
     }
 
     fn viewer(&mut self) -> Option<&mut Viewer> {
@@ -1683,7 +1775,11 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if !self.dropped.is_empty() {
             let dropped = std::mem::take(&mut self.dropped);
-            self.open_paths(dropped);
+            if self.folders.is_some() {
+                self.add_folders(&dropped);
+            } else {
+                self.open_paths(dropped);
+            }
         }
         if let Some(mut b) = self.batch.take() {
             let (launches, more) = b.arrivals.take();
@@ -1722,6 +1818,7 @@ impl ApplicationHandler<UserEvent> for App {
         let mut wake;
         let mut save = None;
         let mut audio = None;
+        let panel = self.panel_open();
         if let Screen::Viewer(v) = &mut self.screen {
             v.pump(self.gfx.as_mut(), now);
             let backlog = v.backlog;
@@ -1734,7 +1831,7 @@ impl ApplicationHandler<UserEvent> for App {
                 deadline = Some(deadline.map_or(d, |x| x.min(d)));
             }
             // Hide the pointer with the chrome, over the picture.
-            let hide = v.chrome_alpha(now) == 0.0 && !self.phone.panel_open() && self.cursor.is_some() && self.panning.is_none();
+            let hide = v.chrome_alpha(now) == 0.0 && !panel && self.cursor.is_some() && self.panning.is_none();
             if hide != self.cursor_hidden
                 && let Some(g) = &self.gfx
             {
@@ -1828,154 +1925,6 @@ fn any_case(ext: &str) -> String {
         .collect()
 }
 
-/// Of several folders or files given at once (dropped, or on the command
-/// line), the first known to hold something to play (see
-/// `source::plays`), else the first that opens at all, with a note saying
-/// so: one slideshow, not one after another.  Failing that, why the first
-/// cannot.  One path opens as it is.
-pub fn first_playable(paths: &[PathBuf]) -> Result<(source::Target, Option<String>), String> {
-    let note = |path: &PathBuf| (paths.len() > 1).then(|| format!("Opened {}: drop one folder or file at a time", viewer::file_name(path)));
-    // Looking inside lists and folders takes no longer than this in all.
-    let deadline = Instant::now() + source::AVAILABLE_WAIT;
-    let (mut first, mut error) = (None, None);
-    for path in paths {
-        match source::classify(path) {
-            Ok(t) if paths.len() == 1 || source::plays(&t, deadline) => return Ok((t, note(path))),
-            Ok(t) => {
-                first.get_or_insert((t, path));
-            }
-            Err(e) => {
-                error.get_or_insert(e);
-            }
-        }
-    }
-    match first {
-        Some((t, path)) => Ok((t, note(path))),
-        None => Err(error.unwrap_or_else(|| "Nothing to open".into())),
-    }
-}
-
-/// Launches this close together are one gesture: Explorer starts one for
-/// each of several selected files at once, while a user opening something
-/// else takes longer.
-const BURST: Duration = Duration::from_millis(500);
-
-/// Opens that came within BURST of each other (see `handoff`): the
-/// window's own launch and the launches Explorer started with it, or
-/// launches handed over later.  Between them they play one slideshow, of
-/// the first of their paths that plays.
-struct Burst {
-    /// When its latest launch came.
-    last: Instant,
-    /// Its paths so far, made absolute.
-    paths: Vec<PathBuf>,
-    /// Whether one of them plays, and so opened or was on screen already;
-    /// None until the window's own are looked at.
-    plays: Option<bool>,
-    /// The names of those that cannot play, and of those that play but did
-    /// not open, as another one had.
-    cannot: Vec<String>,
-    others: Vec<String>,
-    /// How paths are matched: as sessions are (`path_key`), so letter case
-    /// does not count on Windows.
-    key: fn(&str) -> String,
-}
-
-/// What a launch's paths handed over do (see `Burst::arrive`).
-struct Arrived {
-    /// The slideshow to play instead of the one on screen.
-    open: Option<source::Target>,
-    /// What to say about those that did not open.
-    note: Option<String>,
-}
-
-impl Burst {
-    /// The window's own launch: `paths`, at `started`.
-    fn new(started: Instant, paths: &[PathBuf]) -> Burst {
-        let paths = paths.iter().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())).collect();
-        Burst { last: started, paths, plays: None, cannot: Vec::new(), others: Vec::new(), key: crate::collection::path_key }
-    }
-
-    fn key(&self, path: &Path) -> String {
-        (self.key)(&path.to_string_lossy())
-    }
-
-    /// A launch's `paths`, handed over at `at`, while `on_screen` is the
-    /// folder or list on screen (None: the start screen).  After a pause, it
-    /// is the user opening something again: as a launch of its own would,
-    /// the first of its paths that plays opens, unless it is on screen
-    /// already.  Within a burst, only the first that plays opens, so the
-    /// window changes once at most: Explorer's several selected files make
-    /// one slideshow.  A path again, or of the slideshow on screen, changes
-    /// nothing; the note names those that cannot play, and those that play
-    /// but did not open.
-    fn arrive(&mut self, at: Instant, paths: Vec<PathBuf>, on_screen: Option<&Path>) -> Arrived {
-        if at.saturating_duration_since(self.last) > BURST {
-            *self = Burst { last: at, paths: Vec::new(), plays: Some(false), cannot: Vec::new(), others: Vec::new(), key: self.key };
-        }
-        self.last = self.last.max(at);
-        // Looking inside lists and folders takes no longer than this in all.
-        let deadline = Instant::now() + source::AVAILABLE_WAIT;
-        let playable = |path: &Path| source::classify(path).ok().filter(|t| source::plays(t, deadline));
-        let mut plays = self.plays.unwrap_or_else(|| self.paths.iter().any(|p| playable(p).is_some()));
-        let mut screen = on_screen.map(|s| self.key(s));
-        let (mut open, noted) = (None, self.cannot.len() + self.others.len());
-        for path in paths {
-            let key = self.key(&path);
-            if self.paths.iter().any(|p| self.key(p) == key) {
-                continue;
-            }
-            match playable(&path) {
-                None => self.cannot.push(named(&path)),
-                Some(t) => {
-                    let source = self.key(&t.source);
-                    if screen.as_ref() == Some(&source) {
-                        plays = true;
-                    } else if !plays {
-                        plays = true;
-                        screen = Some(source);
-                        open = Some(t);
-                    } else {
-                        self.others.push(named(&path));
-                    }
-                }
-            }
-            self.paths.push(path);
-        }
-        self.plays = Some(plays);
-        let note = (self.cannot.len() + self.others.len() > noted).then(|| self.note());
-        Arrived { open, note }
-    }
-
-    /// What the window says about the paths of the burst that did not open.
-    fn note(&self) -> String {
-        let mut said = Vec::new();
-        if !self.cannot.is_empty() {
-            said.push(format!("Can't play {}", listed(&self.cannot)));
-        }
-        if !self.others.is_empty() {
-            said.push(format!("Not opened: {} (one slideshow at a time)", listed(&self.others)));
-        }
-        said.join(". ")
-    }
-}
-
-/// What a note calls `path`: its name, or all of it for a drive.
-fn named(path: &Path) -> String {
-    let name = viewer::file_name(path);
-    if name.is_empty() { path.display().to_string() } else { name }
-}
-
-/// Names for a note: the first three, and how many more.
-fn listed(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [first @ .., last] if names.len() <= 3 => format!("{} and {last}", first.join(", ")),
-        _ => format!("{} and {} more", names[..3].join(", "), names.len() - 3),
-    }
-}
-
 /// Parse a sort order name from the command line.
 pub fn parse_sort(s: &str) -> Result<Sort, String> {
     Sort::parse(s).ok_or_else(|| format!("unknown order {s:?} (random, name, date, native)"))
@@ -1983,13 +1932,12 @@ pub fn parse_sort(s: &str) -> Result<Sort, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     use egui::pos2;
     use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
-    use super::{Burst, Cmd, Hit, Pressed, answered, closed_menu, lands_away, left_press, takes_away, tap_action, took_away, touch_down};
+    use super::{Cmd, Hit, Pressed, answered, closed_menu, lands_away, left_press, takes_away, tap_action, took_away, touch_down};
     use crate::app::viewer::Action;
     use crate::app::viewer::tests::{folder, name, scanned, shown, viewer};
     use crate::collection::Sort;
@@ -2275,139 +2223,5 @@ mod tests {
     fn dialog_globs_take_both_cases() {
         assert_eq!(super::any_case("jpg"), "[jJ][pP][gG]");
         assert_eq!(super::any_case("m3u8"), "[mM]3[uU]8");
-    }
-
-    /// A folder to hand paths over from: a.jpg and b.jpg, x/c.png and
-    /// y/d.png, a list that plays and one that names nothing there, an empty
-    /// folder and a document.
-    struct Handing {
-        dir: tempfile::TempDir,
-        start: Instant,
-    }
-
-    impl Handing {
-        fn new() -> Handing {
-            let dir = tempfile::tempdir().unwrap();
-            for sub in ["x", "y", "empty"] {
-                std::fs::create_dir(dir.path().join(sub)).unwrap();
-            }
-            for name in ["a.jpg", "b.jpg", "x/c.png", "y/d.png", "notes.docx"] {
-                std::fs::write(dir.path().join(name), b"").unwrap();
-            }
-            std::fs::write(dir.path().join("photos.txt"), "b.jpg\n").unwrap();
-            std::fs::write(dir.path().join("nothing.txt"), "milk\neggs\n").unwrap();
-            Handing { dir, start: Instant::now() }
-        }
-
-        /// The path of `name`; "" is the folder itself.
-        fn at(&self, name: &str) -> PathBuf {
-            if name.is_empty() { self.dir.path().to_path_buf() } else { self.dir.path().join(name) }
-        }
-
-        /// The window's own launch, with `names`.
-        fn burst(&self, names: &[&str]) -> Burst {
-            Burst::new(self.start, &names.iter().map(|n| self.at(n)).collect::<Vec<_>>())
-        }
-
-        /// `names` handed over `ms` after the window started, while
-        /// `on_screen` plays (None: the start screen): the folder or list
-        /// that opens, and the note.
-        fn arrive(&self, b: &mut Burst, ms: u64, names: &[&str], on_screen: Option<&str>) -> (Option<PathBuf>, Option<String>) {
-            let paths = names.iter().map(|n| self.at(n)).collect();
-            let a = b.arrive(self.start + Duration::from_millis(ms), paths, on_screen.map(|n| self.at(n)).as_deref());
-            (a.open.map(|t| t.source), a.note)
-        }
-    }
-
-    fn not_opened(names: &str) -> Option<String> {
-        Some(format!("Not opened: {names} (one slideshow at a time)"))
-    }
-
-    /// Explorer's several selected files of one folder are all in the
-    /// slideshow its first opened; so is a file opened twice.
-    #[test]
-    fn handed_over_paths_on_screen_change_nothing() {
-        let h = Handing::new();
-        let mut b = h.burst(&["a.jpg"]);
-        assert_eq!(h.arrive(&mut b, 50, &["b.jpg"], Some("")), (None, None));
-        assert_eq!(h.arrive(&mut b, 80, &["a.jpg", "b.jpg", "a.jpg"], Some("")), (None, None));
-        // Opened again a moment later, as an impatient double click does.
-        assert_eq!(h.arrive(&mut b, 1500, &["a.jpg"], Some("")), (None, None));
-        assert_eq!(h.arrive(&mut b, 2500, &["b.jpg"], Some("")), (None, None));
-        // A list on screen, opened again.
-        let mut b = h.burst(&["photos.txt"]);
-        assert_eq!(h.arrive(&mut b, 100, &["photos.txt"], Some("photos.txt")), (None, None));
-        assert_eq!(h.arrive(&mut b, 1000, &["photos.txt"], Some("photos.txt")), (None, None));
-    }
-
-    /// After a pause the user is opening something else: as a launch of its
-    /// own would, it plays, even when the user has moved on since.
-    #[test]
-    fn a_later_open_plays_as_a_launch_of_its_own() {
-        let h = Handing::new();
-        let mut b = h.burst(&["a.jpg"]);
-        assert_eq!(h.arrive(&mut b, 1500, &["x/c.png"], Some("")), (Some(h.at("x")), None));
-        // The start screen, or another slideshow, is on screen.
-        assert_eq!(h.arrive(&mut b, 2200, &["a.jpg"], None), (Some(h.at("")), None));
-        assert_eq!(h.arrive(&mut b, 2900, &["y/d.png"], Some("photos.txt")), (Some(h.at("y")), None));
-        // Of several in one launch, the first that plays.
-        let note = "Can't play gone.jpg. Not opened: b.jpg (one slideshow at a time)";
-        assert_eq!(h.arrive(&mut b, 3600, &["gone.jpg", "x/c.png", "b.jpg"], Some("y")), (Some(h.at("x")), Some(note.into())));
-    }
-
-    /// Launches close together are one gesture, Explorer's several selected
-    /// files: they play one slideshow, the window's own if it plays, and the
-    /// window changes once at most.
-    #[test]
-    fn a_burst_of_launches_plays_one_slideshow() {
-        let h = Handing::new();
-        let mut b = h.burst(&["a.jpg"]);
-        assert_eq!(h.arrive(&mut b, 100, &["x/c.png"], Some("")), (None, not_opened("c.png")));
-        assert_eq!(h.arrive(&mut b, 300, &["b.jpg"], Some("")), (None, None));
-        // Each within BURST of the one before, however long they go on.
-        assert_eq!(h.arrive(&mut b, 700, &["y/d.png"], Some("")), (None, not_opened("c.png and d.png")));
-        assert_eq!(h.arrive(&mut b, 1100, &["x/c.png"], Some("")), (None, None));
-        assert_eq!(h.arrive(&mut b, 1700, &["x/c.png"], Some("")), (Some(h.at("x")), None));
-        // The window's own has nothing to play (it did not open, or holds
-        // nothing): the first of them that plays opens.
-        for (own, on_screen) in [("gone.jpg", None), ("notes.docx", None), ("empty", Some("empty")), ("nothing.txt", Some("nothing.txt"))] {
-            let mut b = h.burst(&[own]);
-            assert_eq!(h.arrive(&mut b, 100, &["x/c.png"], on_screen), (Some(h.at("x")), None), "{own}");
-            assert_eq!(h.arrive(&mut b, 200, &["y/d.png", "x/c.png"], Some("x")), (None, not_opened("d.png")), "{own}");
-            assert_eq!(h.arrive(&mut b, 1000, &["x/c.png"], Some("x")), (None, None), "{own}");
-        }
-    }
-
-    /// What cannot play is named, never told to be dropped one at a time.
-    #[test]
-    fn handed_over_paths_that_cannot_play_are_named() {
-        let h = Handing::new();
-        let mut b = h.burst(&["a.jpg"]);
-        assert_eq!(h.arrive(&mut b, 1000, &["notes.docx"], Some("")), (None, Some("Can't play notes.docx".into())));
-        let note = "Can't play notes.docx, gone.jpg, empty and 1 more";
-        assert_eq!(h.arrive(&mut b, 1100, &["gone.jpg", "empty", "nothing.txt"], Some("")), (None, Some(note.into())));
-        assert_eq!(h.arrive(&mut b, 1200, &["notes.docx"], Some("")), (None, None));
-        assert_eq!(h.arrive(&mut b, 3000, &["empty"], None), (None, Some("Can't play empty".into())));
-        assert_eq!(h.arrive(&mut b, 3100, &["notes.docx"], None), (None, Some("Can't play empty and notes.docx".into())));
-        assert_eq!(super::named(Path::new("/")), "/");
-    }
-
-    /// Paths match as sessions do: on Windows letter case does not count,
-    /// and the slideshow on screen keeps the spelling it was first played
-    /// with (see `source::session_for`).
-    #[test]
-    fn handed_over_paths_match_as_sessions_do() {
-        let h = Handing::new();
-        let mut b = h.burst(&["x/c.png"]);
-        b.key = |p| crate::collection::path_key(p).to_lowercase();
-        assert_eq!(h.arrive(&mut b, 100, &["X/C.PNG"], Some("X")), (None, None));
-        assert_eq!(h.arrive(&mut b, 1000, &["x/c.png"], Some("X")), (None, None));
-        // Where case counts, they are another folder and file.
-        #[cfg(not(windows))]
-        {
-            let mut b = h.burst(&["x/c.png"]);
-            assert_eq!(h.arrive(&mut b, 100, &["X/C.PNG"], Some("x")), (None, Some("Can't play C.PNG".into())));
-            assert_eq!(h.arrive(&mut b, 1000, &["x/c.png"], Some("X")), (Some(h.at("x")), None));
-        }
     }
 }

@@ -20,9 +20,10 @@ use instant_slideshow::store::{self, Store};
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// A folder, a picture or video (its folder plays, starting there), or a
-    /// .txt list of files.  Of several, the first that holds something to
-    /// play opens.  Without one, the start screen opens.
+    /// Folders, which play together, a picture or video (its folder plays,
+    /// starting there), or a .txt list of files.  Of several of these, the
+    /// first that holds something to play opens.  Without any, the start
+    /// screen opens.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
     /// Seconds per slide.
@@ -497,7 +498,8 @@ mod tests {
         let paths: Vec<PathBuf> = ["gone.jpg", "notes.docx", "b.jpg", "c.png"].iter().map(|n| dir.path().join(n)).collect();
         let (target, note) = app::first_playable(&paths).unwrap();
         assert_eq!(target.start_file, Some(dir.path().join("b.jpg")));
-        assert_eq!(note.as_deref(), Some("Opened b.jpg: drop one folder or file at a time"));
+        // The other picture plays with it, in the same folder.
+        assert_eq!(note.as_deref(), Some("Can't play gone.jpg and notes.docx"));
         // One path is no news.
         let (target, note) = app::first_playable(&paths[3..]).unwrap();
         assert_eq!((target.start_file, note), (Some(dir.path().join("c.png")), None));
@@ -532,18 +534,23 @@ mod tests {
             let paths: Vec<PathBuf> = names.iter().map(|n| at(n)).collect();
             app::first_playable(&paths).map(|(t, note)| (t.source, t.start_file, note.unwrap_or_default()))
         };
-        let b = (dir.path().to_path_buf(), Some(at("b.jpg")), "Opened b.jpg: drop one folder or file at a time".to_owned());
+        let b = |note: &str| Ok((dir.path().into(), Some(at("b.jpg")), note.to_owned()));
         for before in ["notes.txt", "blank.txt", "missing.m3u", "empty", "docs", "hidden", "gone.jpg"] {
-            assert_eq!(first(&[before, "b.jpg"]), Ok(b.clone()), "{before} first");
+            assert_eq!(first(&[before, "b.jpg"]), b(&format!("Can't play {before}")), "{before} first");
         }
-        assert_eq!(first(&["notes.txt", "empty", "gone.jpg", "docs", "b.jpg", "photos.txt"]), Ok(b));
+        assert_eq!(
+            first(&["notes.txt", "empty", "gone.jpg", "docs", "b.jpg", "photos.txt"]),
+            b("Can't play gone.jpg, empty, docs and 1 more. Not opened: photos.txt (one slideshow at a time)")
+        );
         // A list or folder that does hold something opens, subfolders too.
-        assert_eq!(first(&["notes.txt", "photos.txt", "b.jpg"]).unwrap().0, at("photos.txt"));
-        assert_eq!(first(&["empty", "deep", "b.jpg"]).unwrap().0, at("deep"));
+        let source = |names: &[&str]| first(names).unwrap().0;
+        assert_eq!(source(&["notes.txt", "photos.txt", "b.jpg"]), at("photos.txt").into());
+        assert_eq!(source(&["deep", "b.jpg"]), at("deep").into());
+        // Folders play together, one with nothing in it yet too.
+        assert_eq!(source(&["empty", "deep", "b.jpg"]).listed(" "), format!("{} {}", at("deep").display(), at("empty").display()));
         // Nothing plays: the first that opens at all, as on its own.
-        let none = first(&["gone.jpg", "notes.txt", "empty"]).unwrap();
-        assert_eq!((none.0, none.2.as_str()), (at("notes.txt"), "Opened notes.txt: drop one folder or file at a time"));
-        assert_eq!(first(&["empty"]).unwrap(), (at("empty"), None, String::new()));
+        assert_eq!(first(&["gone.jpg", "notes.txt", "empty"]), Ok((at("empty").into(), None, "Can't play gone.jpg and notes.txt".into())));
+        assert_eq!(first(&["empty"]), Ok((at("empty").into(), None, String::new())));
         assert!(first(&["gone.jpg", "nope"]).unwrap_err().contains("gone.jpg"));
     }
 }
