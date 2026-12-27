@@ -79,13 +79,14 @@ impl Roots {
         if let Some(root) = self.holding(path, true).next() {
             let root_steps = steps(root);
             let n = root_steps.len();
-            let others: Vec<_> = self.0.iter().filter(|r| *r != root).map(|r| steps(r)).collect();
+            let alike = self.0.iter().filter(|r| r.file_name() == root.file_name() && *r != root);
+            let others: Vec<_> = alike.map(|r| steps(r)).collect();
             let apart = |k: &usize| !others.iter().any(|other| other.ends_with(&root_steps[n - k..]));
             way.drain(..n - (1..n).find(apart).unwrap_or(n));
         }
-        // The top of a Unix system needs no word, but on its own.
-        if way.len() > 1 && way[0] == MAIN_SEPARATOR_STR {
-            way.remove(0);
+        // Directly in the top of a Unix system.
+        if way.is_empty() {
+            way.push(MAIN_SEPARATOR_STR.into());
         }
         way
     }
@@ -132,18 +133,11 @@ fn key_of(path: &Path) -> String {
     path_key(&path.to_string_lossy())
 }
 
-/// The folders that `path` names, from the drive.
+/// The folders that `path` names, from its drive if it has one: none for the
+/// top of a Unix system.
 fn steps(path: &Path) -> Vec<String> {
-    let mut steps = Vec::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            // Of a drive: said with its letter.
-            Component::RootDir if !steps.is_empty() => {}
-            c => steps.push(c.as_os_str().to_string_lossy().into_owned()),
-        }
-    }
-    steps
+    let named = path.components().filter(|c| *c != Component::RootDir);
+    named.map(|c| c.as_os_str().to_string_lossy().into_owned()).collect()
 }
 
 /// What a folder or list is called: its name, or all of its path for a

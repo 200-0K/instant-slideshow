@@ -302,16 +302,12 @@ impl Viewer {
     fn title(&self, ui: &mut egui::Ui) {
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
-            // The bar under the text moves the window, and Ctrl+C is for the
-            // picture.
-            ui.style_mut().interaction.selectable_labels = false;
-            let galley = |ui: &egui::Ui, text: RichText, wrap, room| {
-                egui::WidgetText::from(text).into_galley(ui, Some(wrap), room, egui::TextStyle::Body)
+            let line = |text: &str, size, grey, room| {
+                let text = RichText::new(text).size(size).color(Color32::from_gray(grey));
+                egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), room, egui::TextStyle::Body)
             };
-            // Light enough to read over a white picture.
-            let grey = Color32::from_gray(170);
-            let counter = RichText::new(self.counter()).color(grey).size(13.0);
-            let counter = galley(ui, counter, egui::TextWrapMode::Extend, f32::INFINITY);
+            // The small print is light enough to read over a white picture.
+            let counter = line(&self.counter(), 13.0, 170, f32::INFINITY);
             let width = ui.available_width();
             let room = width - counter.size().x - ui.spacing().item_spacing.x;
             let Some(id) = self.nav.current.filter(|_| room > 40.0) else {
@@ -321,15 +317,11 @@ impl Viewer {
                 return;
             };
             let path = self.src.coll.path(id);
-            let name = RichText::new(self.src.coll.name(id)).color(Color32::from_gray(235)).size(14.0);
-            let name = galley(ui, name, egui::TextWrapMode::Truncate, room);
-            let folder = |text: String| RichText::new(text).color(grey).size(11.5);
-            let fits = |text: &str| galley(ui, folder(text.into()), egui::TextWrapMode::Extend, f32::INFINITY).size().x <= width;
-            let folder = galley(ui, folder(shorten_way(&self.session.source.way_to(&path), fits)), egui::TextWrapMode::Truncate, width);
-            let height = name.size().y + folder.size().y;
-            let at = pos2(ui.cursor().left(), ui.max_rect().center().y - height * 0.5);
-            let lines = Rect::from_min_size(at, vec2(width, height));
-            ui.scope_builder(UiBuilder::new().max_rect(lines).layout(Layout::top_down(Align::Min)), |ui| {
+            let name = line(self.src.coll.name(id), 14.0, 235, room);
+            let folder = |text: &str| line(text, 11.5, 170, width);
+            let folder = folder(&shorten_way(&self.session.source.way_to(&path), |text| !folder(text).elided));
+            let size = vec2(width, name.size().y + folder.size().y);
+            ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
                 // As high as the text: a row is as high as a button otherwise.
                 ui.spacing_mut().interact_size.y = 0.0;
                 let full = path.display().to_string();
@@ -656,6 +648,9 @@ fn message_layout(p: &egui::Painter, rect: Rect, title: String, detail: String) 
 fn strip(ctx: &egui::Context, id: Id, rect: Rect, add: impl FnOnce(&mut egui::Ui)) {
     egui::Area::new(id).fixed_pos(rect.min).default_size(rect.size()).constrain(false).order(Order::Middle).show(ctx, |ui| {
         ui.set_min_size(rect.size());
+        // A drag or a double-click on a text is for the strip, and Ctrl+C
+        // for the picture.
+        ui.style_mut().interaction.selectable_labels = false;
         add(ui);
     });
 }
