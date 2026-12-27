@@ -1155,11 +1155,10 @@ mod tests {
             c.apply(lines(&["/l/./b.jpg", "/l/./a.jpg", "/l/./c.jpg", "/l/./sub/d.jpg"]));
             c.apply(Msg::Done);
             assert_eq!(c.count(0xff), 4);
-            for name in ["a.jpg", "b.jpg", "c.jpg", "sub/d.jpg"] {
-                let path = Path::new("/l/.").join(name);
-                let found = c.from(c.place(&path).unwrap(), 0xff).unwrap();
-                assert_eq!(c.path(found), path);
-                assert!(name != "c.jpg" || early == Some(found));
+            // As a session saves each.
+            for id in (0..4).map(|k| c.at_rank(k, 0xff).unwrap()) {
+                assert_eq!(c.from(c.place(&c.path(id)).unwrap(), 0xff), Some(id));
+                assert_eq!(c.name(id) == "c.jpg", early == Some(id));
             }
         }
     }

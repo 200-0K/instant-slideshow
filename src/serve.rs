@@ -932,14 +932,14 @@ impl Playlist {
         if self.coll.at_rank(hint, self.mask).is_some_and(&is_want) {
             return hint;
         }
-        if let Some(place) = self.coll.place(want) {
-            return self.coll.from(place, self.mask).and_then(rank).unwrap_or(hint);
-        }
-        // Or the file is the one registered when the playlist was built;
-        // searching every position is the rare fallback.
+        // Or the file is the one registered when the playlist was built.
         if let Some(k) = self.start.filter(|&id| is_want(id)).and_then(rank) {
             return k;
         }
+        if let Some(place) = self.coll.place(want) {
+            return self.coll.from(place, self.mask).and_then(rank).unwrap_or(hint);
+        }
+        // Searching every position is the rare fallback.
         if want.is_file() { self.search(is_want).map_or(hint, |(k, _)| k) } else { hint }
     }
 
