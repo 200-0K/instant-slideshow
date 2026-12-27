@@ -8,6 +8,8 @@ decoding and the settings store.
 src/
   main.rs            command line, log, errors; starts the window or server
   store.rs           settings + recent sessions (state.json), locked edits
+  roots.rs           what a slideshow plays: its folders, or its list file
+  drives.rs          asking drives that may not answer, for a set time
   update.rs          the newest release, and putting it in the program's place
   collection/        what a slideshow contains, in its order
     mod.rs           Collection: item arena, orders, filter, rank/select
@@ -41,9 +43,12 @@ src/
     chrome.rs        drawing: the slide, fading controls, seek bar, scrubber
     picker.rs        the start screen
     updates.rs       updates as the start screen shows them
+    panel.rs         a panel in front of the window, as the next two are
+    folders.rs       "Folders": what the slideshow on screen is made of
     phone.rs         "Play on phone": the web view in the app, its QR code
     place.rs         where the window opens; its place, saved
-    source.rs        opening a folder, list or file as a session
+    source.rs        opening folders, a list or a file as a session
+    given.rs         what paths given at once play, and what is left out
     handoff.rs       Windows: one window for Explorer's several launches
     ops.rs           blocking file operations on their own thread
     texture.rs       GPU textures, freed only between frames
@@ -79,9 +84,10 @@ asked on a thread of their own, for 1.5 s at most, so a sleeping or
 unplugged drive does not freeze the window: without an answer, a slideshow
 resumes at its saved place in the order instead, and a file just opened, or
 the slide on screen when the order changes, shows all the same. Of several
-paths opened at once, lists and folders are looked into the same way (a
-list's first MiB, a folder's first 10,000 entries, 1.5 s for all of them)
-for the first that holds something to play. Scanning never opens files,
+paths opened at once (`app/given.rs`), the folders are one slideshow, and
+they, the files and the lists are looked into the same way (a list's first
+MiB, a folder's first 10,000 entries, 1.5 s for all of them) for the first
+that holds something to play. Scanning never opens files,
 because opening is what is slow under antivirus and what downloads cloud
 placeholders. The file type comes from the extension, and the decoder checks
 the contents: a GIF, WebP or PNG file decodes and animates as whichever of
@@ -98,13 +104,31 @@ TypeScript share those names, and only opening a file tells them apart (a
 cold scan of 48,000 TypeScript files took 70 ms, and 1 s when it looked
 inside each).
 
-A new order or subfolder setting builds the slideshow again, starting at the
-current file as at a saved position. The slide on screen is carried across
-(`Viewer::carry`, `Viewer::adopt`): its picture, animation or playing video
-(or why it cannot be shown), the pause, the slide timer and the zoom, so
-nothing blinks or starts over. While a video still opens, the picture held
-before it is carried too. Files that failed are carried by path and count
-again as the scan finds them.
+**Several folders are one source.** A session's `source` is a `Roots`: a set
+of folders in natural order of their paths, so the same folders are the same
+slideshow whatever order they were picked in. It is saved as one text, the
+paths joined by NUL, which no path holds. Version 2.3.0 writes the whole file
+again from what it understood: it keeps such a text as it is (a folder it does
+not find), while a list in its place would make it start the file afresh, and
+it would drop a field of its own. One folder is saved as it always was. One
+scan reads them all into one collection. It first asks for their real paths,
+all at once, and leaves a folder that another one's walk reaches, or that is
+another one by a different path, to that one, so every file is listed once.
+One whose drive takes more than 0.5 s to say joins when it does, and holds up
+no other. A folder that cannot be read is told of (`Msg::Missing`) and leaves
+the others playing; only when none can is the source gone. The place of a
+file that is not there still follows from its path by name and at random
+(`Collection::place`), so a slideshow continues beside it, once the scan has
+got that far: its position alone would be off by the files its folder took
+along.
+
+A new order, other folders or the subfolder setting builds the slideshow
+again, starting at the current file as at a saved position. The slide on
+screen is carried across (`Viewer::carry`, `Viewer::adopt`): its picture,
+animation or playing video (or why it cannot be shown), the pause, the slide
+timer and the zoom, so nothing blinks or starts over. While a video still
+opens, the picture held before it is carried too. Files that failed are
+carried by path and count again as the scan finds them.
 
 **The event loop sleeps.** `App::about_to_wait` gathers the next moment
 anything changes on its own and sleeps until then, or until input or a
@@ -281,10 +305,10 @@ having let that window come to the front (`AllowSetForegroundWindow`).
 Otherwise it makes the pipe (the first to do so wins) and, for 3 s after
 it started, takes other launches' paths (`app/handoff.rs`), each with when
 it came. Each is the user opening something: the window comes to the
-front, restored if minimised, and `Burst` (`app/mod.rs`) decides the rest.
+front, restored if minimised, and `Burst` (`app/given.rs`) decides the rest.
 Launches within 0.5 s of each other, the window's own first among them,
 are one gesture and play one slideshow, the first of their paths that
-plays, so Explorer's several files change the window once at most. A path
+plays (folders handed over together count as one), so Explorer's several files change the window once at most. A path
 already on screen (the same file again, a file of the folder on screen, or
 the list on screen), matched as sessions are, so letter case aside on
 Windows, changes nothing. After a pause, a path that plays elsewhere
@@ -343,7 +367,10 @@ window ends the old one in every other, and in `--serve` without a `--token`.
 
 - **Addressing.** Slides are addressed as session + position, and their
   pictures and videos as session + build + file id, never by path, so a URL
-  cannot name an arbitrary file.
+  cannot name an arbitrary file. A session's id holds its folders' paths, and
+  is only compared with those of the saved sessions. When the window changes a
+  slideshow's folders, the old id leads to the new ones for as long as the app
+  runs, so a phone that plays it goes on.
 - **Version check.** Each playlist has a `version` that changes whenever the
   position-to-file mapping changes, for example after a delete. A delete that
   carries a stale version gets 409, rather than trashing whatever now sits
@@ -408,7 +435,9 @@ window ends the old one in every other, and in `--serve` without a `--token`.
   same files in the same order keeps the old playlist, so clients keep
   their version. One during which a delete or undo began or finished is
   dropped, as its scan may have read the folder before the file left or
-  came back; the next open scans again.
+  came back; the next open scans again. An open of a slideshow made without a
+  folder that can be read again waits for the new scan, so that it plays at
+  once.
 - **Access.** Every API call needs the token, given as `?k=`, the
   `X-Auth-Token` header or the cookie the page sets. Tokens are compared in
   constant time. Changes (POST) must carry a JSON body and must not come
@@ -483,7 +512,10 @@ common change has one place to start:
   and collection orders and filters;
 - the scanner against real temporary trees (links, links into linked or
   hidden folders in every order, links past a folder that cannot be
-  listed, unreadable folders);
+  listed, unreadable folders), and of several folders, in each other, by
+  links or missing, each file listed once;
+- sets of folders: the same however spelled, their text, their names, and
+  the folders that hold a file (`roots.rs`);
 - list parsing (encodings and code pages, cleaned and relative lines);
 - decoders (orientation in every container, scaled JPEG, size limits, big
   JPEG XL photos one at a time and what each colour type costs,
@@ -503,8 +535,9 @@ common change has one place to start:
   picture held before a video that opens, failed sharper decodes, vector
   zoom steps, which files count as failed, a deleted file that was already
   gone, a held seek bar keeping the slide, a slide the filter turns out not
-  to show giving way, a filter that shows nothing saying so, and the
-  counter placing no slide beyond its count (`app/viewer.rs`), where a
+  to show giving way, a filter that shows nothing saying so, a folder that
+  is missing told of once, changed folders playing on from the slide on
+  screen or the next that stays, and the counter placing no slide beyond its count (`app/viewer.rs`), where a
   seek in a video lands and when one that stopped, at its end or short of
   it or in a slow seek, counts as ended, and the length it then shows
   (`app/video.rs`), and an animation waiting for its decoder
@@ -531,12 +564,12 @@ common change has one place to start:
 - opening (everything, from the file opened), reordering and the start
   screen's defaults, the start file and folder checked within a time
   limit, and on Windows following a shortcut (`app/source.rs`);
-- several paths on the command line, of which the first known to hold
-  something to play opens, only launches with nothing but paths handing
-  them over, and `--last` and `--serve` refusing them (`main.rs`), what
-  paths other launches handed over open and say: in bursts, again, on
-  screen, elsewhere, after the user moved on, unplayable, and in another
-  letter case on Windows (`app/mod.rs`), the hand-over's message, its
+- several paths on the command line, of which the folders together or the
+  first known to hold something to play opens, only launches with nothing
+  but paths handing them over, and `--last` and `--serve` refusing them
+  (`main.rs`), what paths other launches handed over open and say: in
+  bursts, again, on screen, elsewhere, after the user moved on, unplayable,
+  and in another letter case on Windows (`app/given.rs`), the hand-over's message, its
   paths made absolute (`app/handoff.rs`), and why libmpv did not load
   (`media/mpv.rs`);
 - an update from a server of the test's own, in the place of a program that
@@ -556,7 +589,8 @@ common change has one place to start:
   on screen, files deleted or renamed elsewhere leaving before a page shows
   them, a list keeping its missing files and read again when written, saves
   that change nothing writing nothing, a folder that is not there keeping
-  its files, failed undos kept for another try, which rescans are swapped
+  its files, several folders played as one, without one that is missing and
+  with it again once it is back, failed undos kept for another try, which rescans are swapped
   in, files found gone coming back once put back, and a big conversion
   waiting for its turn without a place, the newest picture of a page going
   first, two pages on one address told apart, one passed over twice going

@@ -1,5 +1,5 @@
 INSTANT SLIDESHOW
-Plays the photos, GIFs and videos of any folder.
+Plays the photos, GIFs and videos of any folder, or of several together.
 
 START
   Windows   Run instant-slideshow.exe. Keep libmpv-2.dll next to it: it plays
@@ -9,7 +9,7 @@ START
             distribution: libmpv2 (Debian, Ubuntu), mpv-libs (Fedora) or
             mpv (Arch).
 
-  Then drop a folder on the window.
+  Then drop a folder on the window, or several.
 
 UPDATES
   When a new version is out, the start screen shows an Update button. To turn

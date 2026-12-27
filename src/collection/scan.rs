@@ -7,6 +7,11 @@
 //! ahead in parallel, which is where the throughput comes from (per-folder
 //! latency, not CPU, dominates directory listing).
 //!
+//! A slideshow of several folders is one scan of them all.  Each file is
+//! listed once, also when one of the folders lies in another, or is another
+//! by a different path (see `queue_roots`), and one that cannot be read (its
+//! drive is not connected) leaves the others playing.
+//!
 //! Scanning never opens or stats files except for their modification time
 //! in Date order (free on Windows, one `statx` per file elsewhere) and the
 //! targets of symbolic links: opening is what is slow under antivirus, and
@@ -15,6 +20,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -22,12 +28,16 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{DirBatch, FileEntry, Msg, NewDir, Sort, modified_ns, natural};
+use super::{DirBatch, FileEntry, Missing, Msg, NewDir, Sort, modified_ns, natural};
+use crate::drives::{ANSWER, ask};
 use crate::media::format::Format;
 
 /// Files per message: big enough to amortise channel traffic, small enough
 /// that applying one never stalls a frame.
 const CHUNK: usize = 1024;
+/// Several folders have a thread each and one more, as far as this goes: a
+/// drive that does not answer holds up its own folder only.
+const MAX_THREADS: usize = 16;
 
 /// The sending half of a source: a channel plus a coalesced wake-up, so a
 /// scan producing thousands of messages a second wakes the UI once per
@@ -171,23 +181,25 @@ struct Shared {
     dir_ids: Arc<AtomicU32>,
     opts: ScanOptions,
     feed: Feed,
-    root_id: u32,
-    root: PathBuf,
+    roots: Vec<PathBuf>,
+    /// Why each folder of `roots` that cannot be read cannot.
+    missing: Mutex<Vec<String>>,
     links: Mutex<Links>,
-    /// Whether `Links::skip` has anything in it, so that a tree without
-    /// links never takes the lock.
+    /// Whether `Links::skip` has anything in it, so that otherwise nothing
+    /// takes the lock.
     skipping: AtomicBool,
 }
 
-/// The linked folders a scan reads besides the root (see `Shared::follow`).
+/// The linked folders a scan reads besides its roots (see `Shared::follow`).
 #[derive(Default)]
 struct Links {
-    /// The root's real path, once a link needs it.
-    root: Option<PathBuf>,
+    /// The real paths of the roots being read, as far as they are known.
+    roots: Vec<Option<PathBuf>>,
     /// Real paths of the linked folders followed.
     trees: Vec<PathBuf>,
-    /// Where a linked folder's walk would reach one of `trees` a second
-    /// time (as walked), to be left out there.
+    /// Where the walk of a linked folder, or of a root that joined late,
+    /// would reach one of `roots` or `trees` a second time (as walked), to
+    /// be left out there.
     skip: HashSet<PathBuf>,
 }
 
@@ -204,52 +216,149 @@ impl Drop for Scan {
     }
 }
 
-pub fn scan_folder(root: &Path, root_id: u32, dir_ids: Arc<AtomicU32>, opts: ScanOptions, feed: Feed) -> Scan {
-    let root_str: Box<str> = root.to_string_lossy().into();
-    let key = walk_key(opts.sort, &root_str, &[]);
-    let threads = opts.threads.max(1);
+/// Read the folders `roots` into the collection made for them (see
+/// `Collection::for_folders`).
+pub fn scan_folders(roots: &[PathBuf], dir_ids: Arc<AtomicU32>, opts: ScanOptions, feed: Feed) -> Scan {
+    start(roots, dir_ids, opts, feed, queue_roots)
+}
+
+/// Start the workers, the first with `queue_roots`.
+fn start(roots: &[PathBuf], dir_ids: Arc<AtomicU32>, opts: ScanOptions, feed: Feed, queue_roots: fn(&Shared)) -> Scan {
+    let threads = match roots.len() {
+        1 => opts.threads.max(1),
+        n => opts.threads.max((n + 1).min(MAX_THREADS)),
+    };
     let shared = Arc::new(Shared {
-        queue: Mutex::new(Queue {
-            heap: BinaryHeap::from([Reverse(Job { key, id: root_id, path: root_str, seqpath: Box::new([]) })]),
-            busy: 0,
-        }),
+        // The first worker is busy: it queues the roots.
+        queue: Mutex::new(Queue { heap: BinaryHeap::new(), busy: 1 }),
         ready: Condvar::new(),
         cancel: AtomicBool::new(false),
         live_workers: AtomicUsize::new(threads),
         dir_ids,
         opts,
         feed,
-        root_id,
-        root: root.to_path_buf(),
-        links: Mutex::default(),
+        roots: roots.to_vec(),
+        missing: Mutex::default(),
+        links: Mutex::new(Links { roots: vec![None; roots.len()], ..Links::default() }),
         skipping: AtomicBool::new(false),
     });
     for i in 0..threads {
         let shared = shared.clone();
-        thread::Builder::new().name(format!("scan-{i}")).spawn(move || worker(&shared)).expect("spawning a scan thread");
+        let run = move || {
+            if i == 0 {
+                queue_roots(&shared);
+                done_queueing(&shared);
+            }
+            worker(&shared);
+        };
+        thread::Builder::new().name(format!("scan-{i}")).spawn(run).expect("spawning a scan thread");
     }
     Scan { shared }
 }
 
+/// A folder's place in the order the scan reads them in.
 fn walk_key(sort: Sort, path: &str, seqpath: &[u32]) -> WalkKey {
     match sort {
         Sort::Name => WalkKey::Name(NaturalKey(path.into())),
-        _ => WalkKey::Seq(seqpath.into()),
+        Sort::Native => WalkKey::Seq(seqpath.into()),
+        // Any order does.  The root last: from every root in turn, so that
+        // the first pictures are not all of one.
+        Sort::Random | Sort::Date => WalkKey::Seq([&seqpath[1..], &seqpath[..1]].concat().into()),
     }
+}
+
+/// Queue the roots.  Several may lie in each other, or be the same one by
+/// different paths (a link, a drive letter for a network share), which only
+/// their drives can tell.  Those that say soon are looked at together, so
+/// that each file is listed by the same path every time; one whose drive
+/// takes longer (a hard disk that was asleep) joins when it says, and holds
+/// up no other.
+fn queue_roots(sh: &Shared) {
+    if sh.roots.len() == 1 {
+        // On its own, only a link needs to know (see `Shared::follow`).
+        return queue(sh, vec![root_job(sh, 0)]);
+    }
+    let asked = ask(sh.roots.iter().cloned().map(|root| move || real_path(&root)));
+    let mut soon: Vec<_> = asked.by(Instant::now() + ANSWER).map(|(i, real)| (real, i)).collect();
+    // A folder comes before those in it, which are left to it.
+    soon.sort_by(|(a, i), (b, j)| a.as_ref().ok().cmp(&b.as_ref().ok()).then(i.cmp(j)));
+    queue(sh, root_jobs(sh, soon));
+    for (i, real) in asked.rest() {
+        if sh.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        queue(sh, root_jobs(sh, [(real, i)]));
+    }
+}
+
+fn root_job(sh: &Shared, i: usize) -> Job {
+    let path: Box<str> = sh.roots[i].to_string_lossy().into();
+    let seqpath: Box<[u32]> = Box::new([i as u32]);
+    Job { key: walk_key(sh.opts.sort, &path, &seqpath), id: i as u32, path, seqpath }
+}
+
+/// The jobs for `roots`, by their real paths, but for those that the walk of
+/// another reaches: every file is listed once.
+fn root_jobs(sh: &Shared, roots: impl IntoIterator<Item = (io::Result<PathBuf>, usize)>) -> Vec<Job> {
+    let mut links = sh.links.lock().expect("scan links poisoned");
+    let mut jobs = Vec::new();
+    for (real, i) in roots {
+        let job = root_job(sh, i);
+        match real {
+            Ok(real) if sh.claim(&mut links, &sh.roots[i], &real) => {
+                links.roots[i] = Some(real);
+                jobs.push(job);
+            }
+            Ok(_) => send_batch(sh, &job, 0, Vec::new(), Vec::new(), true),
+            Err(e) => unreadable(sh, &job, &e),
+        }
+    }
+    jobs
+}
+
+/// The real path of a folder, or its path as it is where the drive tells no
+/// other: some virtual ones do not, and Windows then says "not found" of a
+/// folder that is there.  An error if it is not.
+fn real_path(folder: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(folder).or_else(|_| fs::metadata(folder).map(|_| folder.to_path_buf()))
+}
+
+/// The folder of `job` cannot be read: `e` is why.
+fn unreadable(sh: &Shared, job: &Job, e: &io::Error) {
+    let path = PathBuf::from(&*job.path);
+    if job.seqpath.len() == 1 {
+        sh.feed.send(Msg::Missing(Missing { path, found: e.kind() != io::ErrorKind::NotFound }));
+        sh.missing.lock().expect("scan failures poisoned").push(format!("Cannot read {}: {e}", job.path));
+    } else {
+        sh.feed.send(Msg::Unreadable(path));
+    }
+    // Its (empty) last batch marks it read: until then, nothing that sorts
+    // after it would count as settled.
+    send_batch(sh, job, 0, Vec::new(), Vec::new(), true);
 }
 
 fn worker(sh: &Shared) {
     while let Some(job) = next_job(sh) {
         let children = read_folder(sh, &job);
-        let mut q = sh.queue.lock().expect("scan queue poisoned");
-        q.heap.extend(children.into_iter().map(Reverse));
-        q.busy -= 1;
-        drop(q);
-        sh.ready.notify_all();
+        queue(sh, children);
+        done_queueing(sh);
     }
     if sh.live_workers.fetch_sub(1, Ordering::AcqRel) == 1 && !sh.cancel.load(Ordering::Acquire) {
-        sh.feed.send(Msg::Done);
+        let missing = std::mem::take(&mut *sh.missing.lock().expect("scan failures poisoned"));
+        sh.feed.send(if missing.len() == sh.roots.len() { Msg::Failed(missing.join("\n")) } else { Msg::Done });
     }
+}
+
+/// Add what a busy worker found to the folders to read.
+fn queue(sh: &Shared, jobs: Vec<Job>) {
+    sh.queue.lock().expect("scan queue poisoned").heap.extend(jobs.into_iter().map(Reverse));
+    sh.ready.notify_all();
+}
+
+/// A busy worker has no more to add, for now.
+fn done_queueing(sh: &Shared) {
+    sh.queue.lock().expect("scan queue poisoned").busy -= 1;
+    sh.ready.notify_all();
 }
 
 /// The next folder to read, or `None` when the scan is finished or cancelled.
@@ -293,7 +402,7 @@ enum Skip {
 /// `meta` gives the entry's own metadata, not its link target's; it is only
 /// asked for where attributes exist.
 #[cfg(windows)]
-fn skip_by_attributes(meta: impl FnOnce() -> std::io::Result<fs::Metadata>, opts: &ScanOptions) -> Option<Skip> {
+fn skip_by_attributes(meta: impl FnOnce() -> io::Result<fs::Metadata>, opts: &ScanOptions) -> Option<Skip> {
     use std::os::windows::fs::MetadataExt;
     const HIDDEN: u32 = 0x2;
     const SYSTEM: u32 = 0x4;
@@ -306,30 +415,41 @@ fn skip_by_attributes(meta: impl FnOnce() -> std::io::Result<fs::Metadata>, opts
 }
 
 #[cfg(not(windows))]
-fn skip_by_attributes(_: impl FnOnce() -> std::io::Result<fs::Metadata>, _: &ScanOptions) -> Option<Skip> {
+fn skip_by_attributes(_: impl FnOnce() -> io::Result<fs::Metadata>, _: &ScanOptions) -> Option<Skip> {
     None
 }
 
 impl Shared {
-    /// Whether to read the folder a link (or junction) leads to: not when
-    /// the walk of the root or of a tree already being read reaches it, or
-    /// when it holds the root (a loop).  A folder that holds a tree followed
-    /// earlier is read, all but that tree: every file is listed once,
-    /// whichever link the scan reaches first.
-    fn follow(&self, link: &Path) -> bool {
+    /// Whether to read the folder a link (or junction) in the walk of root
+    /// `home` leads to: not when it holds `home` (a loop), or is being read
+    /// already (see `claim`).
+    fn follow(&self, link: &Path, home: usize) -> bool {
         let Ok(target) = fs::canonicalize(link) else { return false };
         let mut links = self.links.lock().expect("scan links poisoned");
-        let Links { root, trees, skip } = &mut *links;
-        let root = root.get_or_insert_with(|| fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone()));
-        if root.starts_with(&target) || std::iter::once(&*root).chain(trees.iter()).any(|t| self.walk_reaches(t, &target)) {
+        let root = &self.roots[home];
+        if links.roots[home].get_or_insert_with(|| fs::canonicalize(root).unwrap_or_else(|_| root.clone())).starts_with(&target) {
             return false;
         }
-        let inner: Vec<PathBuf> = trees.iter().filter_map(|t| t.strip_prefix(&target).ok()).map(|rel| link.join(rel)).collect();
+        let claimed = self.claim(&mut links, link, &target);
+        if claimed {
+            links.trees.push(target);
+        }
+        claimed
+    }
+
+    /// Whether the walk may read the folder `path`, whose real path is
+    /// `real`: not if a walk already under way reaches it.  Folders inside it
+    /// that are being read already are left out of its walk.
+    fn claim(&self, links: &mut Links, path: &Path, real: &Path) -> bool {
+        let read = || links.roots.iter().flatten().chain(&links.trees);
+        if read().any(|t| t == real || self.opts.recursive && self.walk_reaches(t, real)) {
+            return false;
+        }
+        let inner: Vec<PathBuf> = read().filter_map(|t| t.strip_prefix(real).ok()).map(|rel| path.join(rel)).collect();
         if !inner.is_empty() {
-            skip.extend(inner);
+            links.skip.extend(inner);
             self.skipping.store(true, Ordering::Release);
         }
-        trees.push(target);
         true
     }
 
@@ -353,8 +473,8 @@ impl Shared {
         })
     }
 
-    /// Whether the walk must leave out subfolder `name` of `parent`: a link
-    /// leads to it, and the scan reads it there.
+    /// Whether the walk must leave out subfolder `name` of `parent`: the scan
+    /// reads it by another path.
     fn skipped(&self, parent: &str, name: &str) -> bool {
         self.skipping.load(Ordering::Acquire)
             && self.links.lock().expect("scan links poisoned").skip.contains(&Path::new(parent).join(name))
@@ -366,15 +486,8 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
     let opts = &sh.opts;
     let rd = match fs::read_dir(&*job.path) {
         Ok(rd) => rd,
-        Err(e) if job.id == sh.root_id => {
-            sh.feed.send(Msg::Failed(format!("Cannot read {}: {e}", job.path)));
-            return Vec::new();
-        }
-        Err(_) => {
-            sh.feed.send(Msg::Unreadable(PathBuf::from(&*job.path)));
-            // Its (empty) last batch marks it read: until then, nothing that
-            // sorts after it would count as settled.
-            send_batch(sh, job, 0, Vec::new(), Vec::new(), true);
+        Err(e) => {
+            unreadable(sh, job, &e);
             return Vec::new();
         }
     };
@@ -443,7 +556,7 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
                 continue;
             }
             let read = match target {
-                Some(_) => sh.follow(&entry.path()),
+                Some(_) => sh.follow(&entry.path(), job.seqpath[0] as usize),
                 None => !sh.skipped(&job.path, name),
             };
             if read {
@@ -525,9 +638,13 @@ mod tests {
     }
 
     fn run(root: &Path, sort: Sort, recursive: bool) -> Collection {
-        let (mut c, root_id) = Collection::for_folder(&root.to_string_lossy(), sort, 7);
+        run_all(&[root.to_path_buf()], ScanOptions::new(sort, recursive))
+    }
+
+    fn run_all(roots: &[PathBuf], opts: ScanOptions) -> Collection {
+        let mut c = Collection::for_folders(roots, opts.sort, 7);
         let (feed, inbox) = channel(Arc::new(|| {}));
-        let _scan = scan_folder(root, root_id, c.dir_ids(), ScanOptions::new(sort, recursive), feed);
+        let _scan = scan_folders(roots, c.dir_ids(), opts, feed);
         inbox.drain_to_end(|m| c.apply(m));
         assert!(c.done);
         c
@@ -558,6 +675,37 @@ mod tests {
         let mut all = rel(&run(dir.path(), Sort::Random, true), dir.path());
         all.sort();
         assert_eq!(all.len(), 6);
+    }
+
+    /// A folder joins the scan after one in it that is being read, or before:
+    /// the drive that holds them was slow to say where one is.
+    #[test]
+    fn a_folder_that_joins_late_lists_nothing_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        let real = fs::canonicalize(dir.path()).unwrap();
+        fn join(sh: &Shared, order: [usize; 2]) {
+            for i in order {
+                queue(sh, root_jobs(sh, [(real_path(&sh.roots[i]), i)]));
+                // Read to the end before the next one joins.
+                while !sh.queue.lock().unwrap().heap.is_empty() || sh.queue.lock().unwrap().busy > 1 {
+                    thread::yield_now();
+                }
+            }
+        }
+        for (first, queue_roots) in [("outer", (|sh| join(sh, [0, 1])) as fn(&Shared)), ("inner", |sh| join(sh, [1, 0]))] {
+            for sort in [Sort::Name, Sort::Random] {
+                let roots = [real.clone(), real.join("sub2")];
+                let mut c = Collection::for_folders(&roots, sort, 7);
+                let (feed, inbox) = channel(Arc::new(|| {}));
+                let _scan = start(&roots, c.dir_ids(), ScanOptions::new(sort, true), feed, queue_roots);
+                inbox.drain_to_end(|m| c.apply(m));
+                let mut found = rel(&c, &real);
+                found.sort();
+                let all = ["a.png", "b.jpg", "sub10/x.jpg", "sub2/deep/w.webp", "sub2/y.gif", "sub2/z.mp4"];
+                assert_eq!(found, all, "{first} first, {sort:?}");
+            }
+        }
     }
 
     #[test]
@@ -596,9 +744,10 @@ mod tests {
         if fs::read_dir(&locked).is_ok() {
             return; // running as root: nothing is unreadable
         }
-        let (mut c, root_id) = Collection::for_folder(&dir.path().to_string_lossy(), Sort::Name, 7);
+        let roots = [dir.path().to_path_buf()];
+        let mut c = Collection::for_folders(&roots, Sort::Name, 7);
         let (feed, inbox) = channel(Arc::new(|| {}));
-        let _scan = scan_folder(dir.path(), root_id, c.dir_ids(), ScanOptions::new(Sort::Name, true), feed);
+        let _scan = scan_folders(&roots, c.dir_ids(), ScanOptions::new(Sort::Name, true), feed);
         let mut msgs = Vec::new();
         inbox.drain_to_end(|m| msgs.push(m));
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
@@ -637,26 +786,28 @@ mod tests {
         assert_eq!(c.stats.skipped, 1, "the dangling link");
     }
 
-    /// Assert that a scan of `root` lists the files named `expected` (in
-    /// name order), in every order, with 1, 2 and 8 threads, five times
-    /// each: the workers reach links in a different order every time.
+    /// Assert that a scan of the folders `roots` lists the files named
+    /// `expected` (in name order), in every order, with 1, 2 and 8 threads,
+    /// five times each: the workers reach links in a different order every
+    /// time.  By the same paths each time, unless a link in them leads there.
     #[cfg(unix)]
-    fn assert_listed_once(root: &Path, include_hidden: bool, expected: &[&str]) {
+    fn assert_listed_once(roots: &[PathBuf], include_hidden: bool, expected: &[&str]) -> Vec<PathBuf> {
+        let mut listed = Vec::new();
         for sort in Sort::ALL {
             for threads in [1, 2, 8] {
                 for _ in 0..5 {
-                    let (mut c, root_id) = Collection::for_folder(&root.to_string_lossy(), sort, 7);
-                    let (feed, inbox) = channel(Arc::new(|| {}));
-                    let opts = ScanOptions { threads, include_hidden, ..ScanOptions::new(sort, true) };
-                    let _scan = scan_folder(root, root_id, c.dir_ids(), opts, feed);
-                    inbox.drain_to_end(|m| c.apply(m));
-                    let mut names: Vec<_> = rel(&c, root).iter().map(|p| p.rsplit('/').next().unwrap().to_owned()).collect();
+                    let c = run_all(roots, ScanOptions { threads, include_hidden, ..ScanOptions::new(sort, true) });
+                    let mut paths: Vec<PathBuf> = (0..c.count(0xff)).map(|k| c.path(c.at_rank(k, 0xff).unwrap())).collect();
+                    paths.sort();
+                    let mut names: Vec<_> = paths.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
                     names.sort();
-                    let at = format!("{} {sort:?} {threads} hidden {include_hidden}", root.display());
-                    assert_eq!(names, expected, "{at}: {:?}", rel(&c, root));
+                    assert_eq!(names, expected, "{roots:?} {sort:?} {threads} hidden {include_hidden}: {paths:?}");
+                    listed.push(paths);
                 }
             }
         }
+        listed.dedup();
+        if listed.len() == 1 { listed.remove(0) } else { Vec::new() }
     }
 
     /// Make each empty file of `files` under `dir`, and each link of
@@ -693,7 +844,7 @@ mod tests {
         ] {
             make(dir.path(), &[], links);
             for include_hidden in [false, true] {
-                assert_listed_once(&dir.path().join(root), include_hidden, expected);
+                assert_listed_once(&[dir.path().join(root)], include_hidden, expected);
             }
         }
         // Links into the root's own hidden folders, the inner one first by
@@ -702,10 +853,117 @@ mod tests {
         make(dir.path(), &["r7/t.jpg", "r7/.h/x.jpg", "r7/.h/sub/s.jpg"], &[("r7/fav", "r7/.h/sub"), ("r7/more", "r7/.h")]);
         make(dir.path(), &["r8/t.jpg", "r8/.h/x.jpg", "r8/.h/sub/s.jpg"], &[("r8/fav", "r8/.h/sub"), ("r8/a", "r8/.h")]);
         for include_hidden in [false, true] {
-            assert_listed_once(&dir.path().join("r6"), include_hidden, &hid);
-            assert_listed_once(&dir.path().join("r7"), include_hidden, &["s.jpg", "t.jpg", "x.jpg"]);
-            assert_listed_once(&dir.path().join("r8"), include_hidden, &["s.jpg", "t.jpg", "x.jpg"]);
+            assert_listed_once(&[dir.path().join("r6")], include_hidden, &hid);
+            assert_listed_once(&[dir.path().join("r7")], include_hidden, &["s.jpg", "t.jpg", "x.jpg"]);
+            assert_listed_once(&[dir.path().join("r8")], include_hidden, &["s.jpg", "t.jpg", "x.jpg"]);
         }
+    }
+
+    /// Folders in each other, or the same by other paths, list every file
+    /// once, and by the same path each time.
+    #[cfg(unix)]
+    #[test]
+    fn several_folders_list_every_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["a/1.jpg", "a/sub/2.jpg", "a/sub/deep/3.jpg", "a/.h/4.jpg", "b/5.jpg", "x/6.jpg", "x/in/7.jpg", "x/in/8/9.jpg"];
+        let links =
+            [("again", "a"), ("inner", "a/sub"), ("b/out", "x"), ("c/up", ""), ("x/in/back", "x"), ("d/fav", "a/sub"), ("d/b", "b")];
+        make(dir.path(), &files, &links);
+        make(dir.path(), &["c/c.jpg"], &[]);
+        let at = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|n| dir.path().join(n)).collect() };
+        for (roots, hidden, expected, places) in [
+            (&["a", "b"][..], false, &["1.jpg", "2.jpg", "3.jpg", "5.jpg", "6.jpg", "7.jpg", "9.jpg"][..], None),
+            // One in another, in either order, and by a link.
+            (&["a", "a/sub"], false, &["1.jpg", "2.jpg", "3.jpg"], Some(&["a/1.jpg", "a/sub/2.jpg", "a/sub/deep/3.jpg"][..])),
+            (&["a/sub/deep", "a"], false, &["1.jpg", "2.jpg", "3.jpg"], Some(&["a/1.jpg", "a/sub/2.jpg", "a/sub/deep/3.jpg"])),
+            (&["inner", "a"], false, &["1.jpg", "2.jpg", "3.jpg"], Some(&["a/1.jpg", "a/sub/2.jpg", "a/sub/deep/3.jpg"])),
+            // One twice, by a link: as the first.
+            (&["again", "a"], false, &["1.jpg", "2.jpg", "3.jpg"], Some(&["again/1.jpg", "again/sub/2.jpg", "again/sub/deep/3.jpg"])),
+            // One that the other's walk leaves out plays for itself, once.
+            (&["a", "a/.h"], false, &["1.jpg", "2.jpg", "3.jpg", "4.jpg"], None),
+            (&["a", "a/.h"], true, &["1.jpg", "2.jpg", "3.jpg", "4.jpg"], None),
+            // A link in one leads to another, into one, or to a folder that
+            // holds one, which itself has a link back out.
+            (&["b", "x"], false, &["5.jpg", "6.jpg", "7.jpg", "9.jpg"], Some(&["b/5.jpg", "x/6.jpg", "x/in/7.jpg", "x/in/8/9.jpg"])),
+            (&["b", "x/in"], false, &["5.jpg", "6.jpg", "7.jpg", "9.jpg"], None),
+            (&["d", "a"], false, &["1.jpg", "2.jpg", "3.jpg", "5.jpg", "6.jpg", "7.jpg", "9.jpg"], None),
+            // A link up to the folder that holds them all is no way round.
+            (&["c", "a"], false, &["1.jpg", "2.jpg", "3.jpg", "c.jpg"], Some(&["a/1.jpg", "a/sub/2.jpg", "a/sub/deep/3.jpg", "c/c.jpg"])),
+        ] {
+            let listed = assert_listed_once(&at(roots), hidden, expected);
+            if let Some(places) = places {
+                assert_eq!(listed, at(places), "{roots:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn several_folders_play_one_after_the_other_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        fs::write(dir.path().join("sub2/deep/a.jpg"), b"").unwrap();
+        let roots = ["sub2/deep", "sub10"].map(|n| dir.path().join(n));
+        for sort in [Sort::Name, Sort::Native] {
+            let c = run_all(&roots, ScanOptions::new(sort, true));
+            let mut names = rel(&c, dir.path());
+            assert_eq!(names.pop().as_deref(), Some("sub10/x.jpg"), "{sort:?}");
+            names.sort();
+            assert_eq!(names, ["sub2/deep/a.jpg", "sub2/deep/w.webp"], "{sort:?}");
+        }
+        // Without subfolders, one in another plays for itself.
+        let c = run_all(&["", "sub2"].map(|n| dir.path().join(n)), ScanOptions::new(Sort::Name, false));
+        assert_eq!(rel(&c, dir.path()), ["a.png", "b.jpg", "sub2/y.gif", "sub2/z.mp4"]);
+        // And by its own path twice, once.
+        let c = run_all(&["sub2", "sub2/../sub2"].map(|n| dir.path().join(n)), ScanOptions::new(Sort::Name, false));
+        assert_eq!(c.count(0xff), 2);
+    }
+
+    /// The others play without a folder that is not there.
+    /// As on a Windows drive without a letter of its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_whose_real_path_cannot_be_told_is_there_all_the_same() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        // Linux leads to a deleted folder that is still open, by a path that
+        // names none.
+        let gone = dir.path().join("gone");
+        fs::create_dir(&gone).unwrap();
+        let open = fs::File::open(&gone).unwrap();
+        fs::remove_dir(&gone).unwrap();
+        let folder = PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), open.as_raw_fd()));
+        assert_eq!(fs::canonicalize(&folder).unwrap_err().kind(), io::ErrorKind::NotFound);
+
+        assert_eq!(real_path(&folder).unwrap(), folder);
+        assert_eq!(real_path(&gone).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let roots = [folder, dir.path().to_path_buf()];
+        let c = run_all(&roots, ScanOptions::new(Sort::Name, true));
+        assert_eq!((&c.stats.missing[..], c.is_empty()), (&[][..], false));
+    }
+
+    #[test]
+    fn a_missing_folder_leaves_the_others_playing() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        let [gone, sub, inner] = ["gone", "sub2", "sub2/gone"].map(|n| dir.path().join(n));
+        for sort in Sort::ALL {
+            let c = run_all(&[gone.clone(), sub.clone(), inner.clone()], ScanOptions::new(sort, true));
+            assert_eq!(c.count(0xff), 3);
+            let mut missing = c.stats.missing.clone();
+            missing.sort_by(|a, b| a.path.cmp(&b.path));
+            assert_eq!(missing, [&gone, &inner].map(|p| Missing { path: p.clone(), found: false }), "{sort:?}");
+            assert_eq!((c.stats.notes(), c.stats.failure.is_some()), (vec!["2 folders not found".to_owned()], false));
+            assert!(c.start_item(0xff).is_some());
+        }
+        // None is there: that is a failure, and says so of each.
+        let why = run_all(&[gone.clone(), inner.clone()], ScanOptions::new(Sort::Name, true)).stats.failure.unwrap();
+        assert!([&gone, &inner].iter().all(|p| why.contains(&*p.to_string_lossy())), "{why}");
+        // The one that is there is empty.
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let why = run_all(&[empty, gone.clone()], ScanOptions::new(Sort::Name, true)).stats.why_empty();
+        assert_eq!(why, Some(format!("{} was not found", gone.display())));
     }
 
     #[cfg(unix)]
@@ -733,7 +991,7 @@ mod tests {
         let c = run(dir.path(), Sort::Name, false);
         assert_eq!(c.count(0xff), 0);
         let why = c.stats.why_empty().unwrap();
-        assert_eq!(why, "Subfolders are left out: see Include subfolders in the menu\n2 files unreadable");
+        assert_eq!(why, "Subfolders are left out: see Folders in the menu\n2 files unreadable");
     }
 
     #[cfg(windows)]

@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::collection::{Navigator, Sort};
+use crate::collection::{Missing, Navigator, Sort};
 use crate::media::format::{ALL_CATEGORIES, Category, Format, filter_label};
 use crate::media::loader::{self, Job, Loader, Output, Wake, Want};
 use crate::media::pdf;
 use crate::media::still::fit;
+use crate::roots::name_of;
 use crate::store::{self, Session, Settings};
 
 use super::gfx::Gfx;
@@ -105,6 +106,7 @@ pub struct Carry {
     failed: Vec<(PathBuf, Instant)>,
     /// The decodes that came back, which `known` holds the outcome of.
     tried: Vec<Want>,
+    told_missing: Vec<Missing>,
 }
 
 /// A slide held on screen while the next opens, carried to a rebuilt
@@ -116,6 +118,9 @@ struct Held {
     known: Known,
     player: Option<AnimPlayer>,
 }
+
+/// How far `Viewer::refit` looks for a slide that stays.
+const REFIT_STEPS: usize = 10_000;
 
 /// Deletes that can be undone, at most.
 pub const MAX_UNDO: usize = 100;
@@ -151,8 +156,8 @@ pub struct Viewer {
     page: u32,
     /// How many pages the documents seen so far have.
     pages: HashMap<u32, u32>,
-    /// The resume file is gone: start at its old position instead.
-    resume_rank: Option<usize>,
+    /// The saved file is not there: go on from its place instead.
+    resuming: bool,
     loader: Loader,
     ops: Ops,
     /// Decode size: the screen, so going fullscreen needs no new decode.
@@ -215,6 +220,8 @@ pub struct Viewer {
     pub backlog: bool,
     /// The filter was said to show nothing (see `filter_empty`).
     told_empty: bool,
+    /// The folders said not to be there (see `tell_missing`).
+    told_missing: Vec<Missing>,
 }
 
 impl Viewer {
@@ -222,7 +229,7 @@ impl Viewer {
     /// once.
     pub fn new(mut session: Session, start: Option<source::StartFile>, settings: &Settings, wake: Wake, bound: (u32, u32)) -> Viewer {
         let src = source::open(&session, start, settings, wake.clone());
-        let resume_rank = if src.start.is_none() && session.last_path.is_some() { session.last_index } else { None };
+        let resuming = src.start.is_none() && session.last_path.is_some();
         let mask = session.mask();
         session.filter = mask;
         let now = Instant::now();
@@ -230,7 +237,7 @@ impl Viewer {
             nav: Navigator::new(mask),
             page: 0,
             pages: HashMap::new(),
-            resume_rank,
+            resuming,
             loader: Loader::new(Loader::default_workers(), settings.animation_budget_mb as usize * (1 << 20), wake.clone()),
             ops: Ops::new(wake.clone()),
             bound,
@@ -269,6 +276,7 @@ impl Viewer {
             wake: wake.clone(),
             backlog: false,
             told_empty: false,
+            told_missing: Vec::new(),
             saved: session.clone(),
             session,
             src,
@@ -300,6 +308,32 @@ impl Viewer {
         }
     }
 
+    /// The session with `change` made to what it plays: from the slide on
+    /// screen, or if that leaves, from the next one that stays.
+    pub fn refit(&self, change: impl FnOnce(&mut Session)) -> Session {
+        let mut s = self.session.clone();
+        change(&mut s);
+        let Some(current) = self.nav.current else {
+            // Still looking for the saved file: it, or what follows it, is
+            // what the new slideshow looks for.
+            s.last_path.clone_from(&self.session.last_path);
+            return s;
+        };
+        let coll = &self.src.coll;
+        // Whether a folder stays, by its number.
+        let mut folders = HashMap::new();
+        let mut stays = |id: &u32| *folders.entry(coll.dir_id(*id)).or_insert_with(|| s.holds(&coll.path(*id)));
+        let next = if stays(&current) {
+            Some(current)
+        } else {
+            coll.following(current, self.nav.mask, self.nav.hint).take(REFIT_STEPS).find(stays)
+        };
+        s.last_page = if next == Some(current) { self.page } else { 0 };
+        // A whole library leaves: the new slideshow finds what follows.
+        s.last_path = Some(coll.path(next.unwrap_or(current)));
+        s
+    }
+
     /// Hand the slide on screen over to the same slideshow rebuilt (see
     /// `adopt`); this one is about to be left.
     pub fn carry(&mut self) -> Carry {
@@ -326,16 +360,18 @@ impl Viewer {
             view: self.view,
             failed: self.failed_files.drain().map(|(id, at)| (self.src.coll.path(id), at)).collect(),
             tried: std::mem::take(&mut self.tried),
+            told_missing: std::mem::take(&mut self.told_missing),
         }
     }
 
     /// Take over from the slideshow this one replaces (in another order,
-    /// with or without subfolders).  If it starts on the same file, that
+    /// of other folders, with or without subfolders).  If it starts on the same file, that
     /// file stays on screen as it was: no blank frame, a video plays on from
     /// where it was, and its slide time goes on; while it opens, the slide
     /// before stays up as it would have.  It stays paused if it was.
     pub fn adopt(&mut self, c: Carry) {
         self.paused = c.paused;
+        self.told_missing = c.told_missing;
         self.try_start();
         let start = self.nav.current.map(|id| (id, self.src.coll.path(id)));
         let same = match (&start, &c.slide) {
@@ -456,6 +492,7 @@ impl Viewer {
         // slideshow waits for it rather than starting over.
         self.nav.wrap = self.src.coll.done || now.duration_since(self.grew_at) > SCAN_IDLE;
         self.try_start();
+        self.tell_missing();
         // Prefetch neighbours change as the scan inserts items; re-plan at a
         // gentle pace while it runs.
         if grew && now.duration_since(self.planned_at) > Duration::from_millis(250) {
@@ -577,32 +614,63 @@ impl Viewer {
         if quiet <= CHROME_HOLD { 1.0 } else { 1.0 - ((quiet - CHROME_HOLD).as_secs_f32() / CHROME_FADE.as_secs_f32()).min(1.0) }
     }
 
+    /// Say which folders the slideshow plays without, as they turn out not
+    /// to be there.
+    fn tell_missing(&mut self) {
+        let missing = &self.src.coll.stats.missing;
+        if missing.iter().all(|m| self.told_missing.contains(m)) {
+            return;
+        }
+        self.told_missing.clone_from(missing);
+        // Without any, that is what is on screen instead of a slide.
+        if missing.len() < self.session.source.len()
+            && let Some(note) = self.src.coll.stats.playing_without()
+        {
+            self.toast(note);
+        }
+    }
+
     fn try_start(&mut self) {
         if self.nav.current.is_some() {
             return;
         }
         let coll = &self.src.coll;
         let mask = self.nav.mask;
+        let mut back = false;
         let id = if let Some(id) = self.src.start.take() {
             self.nav.jump(id);
             self.nav.hint = self.session.last_index;
             self.went_to(Instant::now());
             self.page = self.session.last_page;
             return;
-        } else if let Some(rank) = self.resume_rank {
+        } else if self.resuming {
+            let saved = self.session.last_path.as_deref().unwrap_or(Path::new(""));
+            // By its position only where its path says nothing: a folder
+            // that is not there takes its files' numbers with it, but leaves
+            // the others in their order.
+            let id = if let Some(place) = coll.place(saved) {
+                coll.from(place, mask)
+            } else {
+                let at = self.session.last_index.unwrap_or(0);
+                coll.at_rank(if coll.done { at.min(coll.count(mask).saturating_sub(1)) } else { at }, mask)
+            };
+            // It is there after all: its drive took its time.
+            back = id.is_some_and(|id| coll.path(id) == saved);
             let settled_order = matches!(coll.sort(), Sort::Name | Sort::Native);
-            let ready = coll.done || (settled_order && coll.at_rank(rank, mask).is_some_and(|id| coll.is_settled(id)));
-            if !ready {
+            if !(back || coll.done || settled_order && id.is_some_and(|id| coll.is_settled(id))) {
                 return;
             }
-            self.resume_rank = None;
-            coll.at_rank(rank.min(coll.count(mask).saturating_sub(1)), mask)
+            self.resuming = false;
+            id
         } else {
             coll.start_item(mask).or_else(|| if coll.done { coll.at_rank(0, mask) } else { None })
         };
         if let Some(id) = id {
             self.nav.jump(id);
             self.went_to(Instant::now());
+            if back {
+                self.page = self.session.last_page;
+            }
         }
     }
 
@@ -1051,7 +1119,7 @@ impl Viewer {
         match reply {
             Reply::Deleted { path } => {
                 let hint = if ops::CAN_RESTORE { " — Ctrl+Z to undo" } else { "" };
-                self.toast(format!("Moved {} to the trash{hint}", file_name(&path)));
+                self.toast(format!("Moved {} to the trash{hint}", name_of(&path)));
             }
             Reply::Refused { id, path, why } => {
                 // Not in the trash, so not for undo.
@@ -1061,13 +1129,13 @@ impl Viewer {
             Reply::DeleteFailed { id, path, error } => {
                 self.src.coll.restore(id);
                 self.undo.retain(|d| d.id != Some(id));
-                self.toast(format!("Could not delete {}: {error}", file_name(&path)));
+                self.toast(format!("Could not delete {}: {error}", name_of(&path)));
                 self.plan_needed = true;
             }
             Reply::Gone { id, path } => {
                 // Out of the slideshow already, and in no trash to undo.
                 self.undo.retain(|d| d.id != Some(id));
-                self.toast(format!("{} was already gone", file_name(&path)));
+                self.toast(format!("{} was already gone", name_of(&path)));
             }
             Reply::Restored { id, path } => {
                 // A file deleted in another slideshow comes back in the
@@ -1077,14 +1145,14 @@ impl Viewer {
                     self.nav.jump(id);
                     self.went_to(Instant::now());
                 }
-                self.toast(format!("Restored {}", file_name(&path)));
+                self.toast(format!("Restored {}", name_of(&path)));
             }
             Reply::RestoreFailed { id, path, error } => {
                 let again = if error.retry { " — Ctrl+Z to try again" } else { "" };
-                self.toast(format!("Could not restore {}: {error}{again}", file_name(&path)));
+                self.toast(format!("Could not restore {}: {error}{again}", name_of(&path)));
                 // Still in the trash: back on top, for the next Ctrl+Z.
                 if error.retry {
-                    let name = file_name(&path);
+                    let name = name_of(&path);
                     self.undo.push(Deleted { id, path, name });
                     if self.undo.len() > MAX_UNDO {
                         self.undo.remove(0);
@@ -1306,7 +1374,7 @@ impl Viewer {
     pub fn settle(&mut self, path: &Path, erased: Option<Result<(), String>>) {
         let Some(at) = self.refused.iter().position(|r| r.path == path) else { return };
         let id = self.refused.remove(at).id;
-        let name = file_name(path);
+        let name = name_of(path);
         if let Some(Ok(())) = erased {
             self.toast(format!("Deleted {name}"));
             return;
@@ -1342,7 +1410,7 @@ impl Viewer {
         // A source that could not be read (a drive unplugged) keeps what
         // was known about it.
         let coll = &self.src.coll;
-        if coll.done && coll.is_empty() && coll.stats.failure.is_some() {
+        if coll.done && coll.is_empty() && !(coll.stats.failure.is_none() && coll.stats.missing.is_empty()) {
             return None;
         }
         if let Some(id) = self.nav.current {
@@ -1430,15 +1498,11 @@ fn none_found(mask: u8, done: bool) -> String {
     if done { format!("{what}: none found — 0 to show everything") } else { format!("{what}: none found yet") }
 }
 
-/// The file's name, for messages.
-pub fn file_name(path: &Path) -> String {
-    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
     use crate::media::still::{Pixels, Still};
+    use crate::roots::Roots;
     use crate::store::SourceKind;
     use std::sync::Arc;
 
@@ -1480,7 +1544,7 @@ pub mod tests {
 
     /// The file on screen.
     pub fn name(v: &Viewer) -> String {
-        v.current().map(|id| file_name(&v.src.coll.path(id))).unwrap_or_default()
+        v.current().map(|id| name_of(&v.src.coll.path(id))).unwrap_or_default()
     }
 
     /// A step, and the file and page then on screen.
@@ -1568,6 +1632,144 @@ pub mod tests {
         x.adopt(w.carry());
         assert_eq!(name(&x), "c.png");
         assert!(x.paused && x.paused_elapsed() == Duration::ZERO && x.cache.peek(id.into()).is_none());
+    }
+
+    /// A slideshow of the folders `names` in `dir`, at `at`.
+    fn of(dir: &Path, names: &[&str], sort: Sort, at: &str) -> Viewer {
+        let folders = Roots::of(names.iter().map(|n| dir.join(n))).unwrap();
+        let mut s = Session::new(folders, SourceKind::Folder, sort, 5.0, true);
+        s.seed = 7;
+        s.last_path = Some(dir.join(at));
+        begin(s)
+    }
+
+    fn begin(s: Session) -> Viewer {
+        let start = source::start_file(&s);
+        Viewer::new(s, start, &Settings::default(), Arc::new(|| {}), (64, 64))
+    }
+
+    /// The folders a, b and c, of two pictures each.
+    fn folders() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a/1.png", "a/2.png", "b/3.png", "b/4.png", "c/5.png", "c/6.png"] {
+            std::fs::create_dir_all(dir.path().join(name).parent().unwrap()).unwrap();
+            image::GrayImage::new(8, 8).save(dir.path().join(name)).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_is_told_of_once_and_the_others_play_on() {
+        let dir = folders();
+        let order = |v: &mut Viewer| {
+            scanned(v);
+            (0..v.src.coll.count(v.nav.mask))
+                .map(|i| name_of(&v.src.coll.path(v.src.coll.at_rank(i, v.nav.mask).unwrap())))
+                .collect::<Vec<_>>()
+        };
+        let random = order(&mut of(dir.path(), &["a", "b", "c"], Sort::Random, "a/1.png"));
+        std::fs::rename(dir.path().join("b"), dir.path().join("away")).unwrap();
+
+        let mut v = of(dir.path(), &["a", "b", "c"], Sort::Name, "b/4.png");
+        shown(&mut v);
+        scanned(&mut v);
+        // On from where it was, not from the start.
+        assert_eq!(name(&v), "5.png");
+        assert_eq!(v.toast.take().map(|t| t.0).as_deref(), Some("Can't find b. Playing the rest."));
+        let mut w = begin(v.refit(|s| s.sort = Sort::Date));
+        w.adopt(v.carry());
+        shown(&mut w);
+        scanned(&mut w);
+        assert_eq!((name(&w).as_str(), w.toast.is_none()), ("5.png", true));
+
+        // In random order too: the others keep theirs.
+        let left: Vec<_> = random.iter().filter(|n| !["3.png", "4.png"].contains(&n.as_str())).cloned().collect();
+        for at in ["3.png", "4.png"] {
+            let mut v = of(dir.path(), &["a", "b", "c"], Sort::Random, &format!("b/{at}"));
+            shown(&mut v);
+            assert_eq!(order(&mut v), left);
+            let after = random.iter().cycle().skip_while(|n| *n != at).find(|n| left.contains(n));
+            assert_eq!(Some(&name(&v)), after);
+        }
+
+        // None is there: that is what the window says, and nothing is saved.
+        let mut v = of(dir.path(), &["b", "d"], Sort::Name, "b/4.png");
+        scanned(&mut v);
+        v.session_dirty = true;
+        assert!(v.toast.is_none() && v.checkpoint().is_none() && v.src.coll.stats.why_empty().is_some());
+    }
+
+    /// However little of the scan has come in, it does not start elsewhere
+    /// and save that as its place.
+    #[test]
+    fn a_slideshow_whose_file_is_gone_waits_for_what_follows_it() {
+        use crate::collection::{Collection, scan};
+        let dir = folders();
+        let roots = [dir.path().to_path_buf()];
+        for sort in [Sort::Name, Sort::Random] {
+            let mut s = Session::new(roots[0].clone(), SourceKind::Folder, sort, 5.0, true);
+            let gone = dir.path().join("b/3a.png");
+            (s.seed, s.last_path) = (7, Some(gone.clone()));
+            let mut v = begin(s);
+            v.src.coll = Collection::for_folders(&roots, sort, 7);
+            let (feed, inbox) = scan::channel(Arc::new(|| {}));
+            let _scan = scan::scan_folders(&roots, v.src.coll.dir_ids(), scan::ScanOptions::new(sort, true), feed);
+            let mut messages = Vec::new();
+            inbox.drain_to_end(|m| messages.push(m));
+            let (feed, inbox) = scan::channel(Arc::new(|| {}));
+            v.src.inbox = inbox;
+            for m in messages {
+                feed.send(m);
+                v.pump(None, Instant::now());
+            }
+            let coll = &v.src.coll;
+            let next = coll.from(coll.place(&gone).unwrap(), v.nav.mask);
+            assert!(coll.done && v.current() == next, "{sort:?}: {}", name(&v));
+            assert!(sort != Sort::Name || name(&v) == "4.png");
+        }
+    }
+
+    #[test]
+    fn folders_changed_before_a_slide_shows_leave_the_place() {
+        let dir = folders();
+        for (sort, gone) in [(Sort::Random, "b"), (Sort::Date, "a"), (Sort::Name, "c")] {
+            let v = of(dir.path(), &["a", "b", "c"], sort, "b/gone.png");
+            assert_eq!(v.current(), None);
+            let rest = v.session.source.without(&dir.path().join(gone)).unwrap();
+            let s = v.refit(|s| s.set_folders(rest));
+            assert_eq!((s.last_path, s.source.len()), (Some(dir.path().join("b/gone.png")), 2), "{sort:?}");
+        }
+    }
+
+    #[test]
+    fn changed_folders_play_on_from_the_slide_on_screen_or_the_next_that_stays() {
+        let dir = folders();
+        let without = |v: &Viewer, name: &str| {
+            let rest = v.session.source.without(&dir.path().join(name)).unwrap();
+            v.refit(|s| s.set_folders(rest))
+        };
+        for sort in [Sort::Name, Sort::Random, Sort::Date, Sort::Native] {
+            let mut v = of(dir.path(), &["a", "b", "c"], sort, "b/3.png");
+            shown(&mut v);
+            scanned(&mut v);
+            let mut stays = begin(without(&v, "a"));
+            shown(&mut stays);
+            assert_eq!(name(&stays), "3.png", "{sort:?}");
+            // The next one on from it, as it would have come.
+            let next = without(&v, "b");
+            while v.src.coll.path(v.current().unwrap()).starts_with(dir.path().join("b")) {
+                v.apply(Action::Next);
+            }
+            assert_eq!(next.last_path, v.current().map(|id| v.src.coll.path(id)), "{sort:?}");
+            let mut leaves = begin(next);
+            shown(&mut leaves);
+            assert_eq!(name(&leaves), name(&v), "{sort:?}");
+            // Folders added: the same slide.
+            let more = v.session.source.with([dir.path().join("d")]);
+            let mut added = begin(v.refit(|s| s.set_folders(more)));
+            shown(&mut added);
+            assert_eq!(name(&added), name(&v), "{sort:?}");
+        }
     }
 
     #[test]
@@ -1717,7 +1919,7 @@ pub mod tests {
         let mut w = viewer(dir.path(), Sort::Random, "d.mp4");
         w.adopt(v.carry());
         let held = w.last_drawn.expect("a slide held");
-        assert_eq!(file_name(&w.src.coll.path(held.id)), "c.png");
+        assert_eq!(name_of(&w.src.coll.path(held.id)), "c.png");
         assert!(w.cache.contains(held) && w.nav_at == nav_at);
 
         // Starting elsewhere, nothing is held.
@@ -1756,7 +1958,7 @@ pub mod tests {
         let mut w = open(true, "d.mp4");
         w.adopt(v.carry());
         let held = w.last_drawn.expect("a slide held");
-        assert_eq!(file_name(&w.src.coll.path(held.id)), "0.webp");
+        assert_eq!(name_of(&w.src.coll.path(held.id)), "0.webp");
         scanned(&mut w);
         assert!(w.players.contains_key(&held.id));
         // Once the video shows (here: why it cannot), it lets go.

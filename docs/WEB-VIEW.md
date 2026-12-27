@@ -25,7 +25,9 @@ phone, and nothing is uploaded: the pictures come straight from your computer.
 The slideshow opens on the phone at the picture that was on the screen, and the
 computer stays paused there. If no phone comes, it goes on when you close the
 panel. From the start screen, pick one of your recent slideshows on the phone.
-(Of two with the same name, each shows the folder it is in.)
+(Of two with the same name, each shows the folder it is in.) A slideshow of
+[several folders](USAGE.md#several-folders) is one of them; change its folders on
+the computer.
 
 The panel also has:
 

@@ -1,14 +1,17 @@
-//! Opening what the user picked: a folder, a list file, or one media file
+//! Opening what the user picked: folders, a list file, or one media file
 //! (whose folder becomes the slideshow, starting at that file).
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::collection::listfile::{self, ListRead};
 use crate::collection::scan::{self, Inbox, Scan, ScanOptions};
 use crate::collection::{Collection, Sort, modified_ns};
+use crate::drives::{ask, within};
 use crate::media::format::{ALL_CATEGORIES, Format};
 use crate::media::loader::Wake;
+use crate::roots::Roots;
 use crate::store::{Session, Settings, SourceKind, State};
 
 /// How long the window waits on a drive to learn what is there: whether a
@@ -16,43 +19,82 @@ use crate::store::{Session, Settings, SourceKind, State};
 /// several paths given at once hold.
 pub(crate) const AVAILABLE_WAIT: Duration = Duration::from_millis(1500);
 
-/// `f`'s answer, worked out on a thread of its own, if it comes by
-/// `deadline`.  A drive that does not answer (asleep, or out of reach)
-/// would otherwise hold up the window; the thread is left to finish.
-pub(crate) fn within<T: Send + 'static>(deadline: Instant, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let run = move || {
-        let _ = tx.send(f());
-    };
-    std::thread::Builder::new().name("check".into()).spawn(run).ok()?;
-    rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
-}
-
-/// A folder or list to play, and the file to start at, if any.
+/// Folders or a list to play, and the file to start at, if any.
+#[derive(Clone)]
 pub struct Target {
-    pub source: PathBuf,
+    pub source: Roots,
     pub kind: SourceKind,
     pub start_file: Option<PathBuf>,
 }
 
-/// Work out what `path` is: for a Windows shortcut, what it points to.
-pub fn classify(path: &Path) -> Result<Target, String> {
-    #[cfg(windows)]
-    let path = &shortcut_target(path).unwrap_or_else(|| path.to_path_buf());
-    let path = lexical(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
-    let meta = std::fs::metadata(&path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-    if meta.is_dir() {
-        return Ok(Target { source: path, kind: SourceKind::Folder, start_file: None });
+impl Target {
+    /// A folder itself, not a file in it.
+    pub fn is_folder(&self) -> bool {
+        self.kind == SourceKind::Folder && self.start_file.is_none()
     }
+}
+
+/// The path to open for `path`: for a Windows shortcut, what it points to.
+fn leads_to(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(target) = shortcut_target(path) {
+        return lexical(&target);
+    }
+    lexical(path)
+}
+
+fn is_shortcut(path: &Path) -> bool {
+    cfg!(windows) && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+}
+
+/// What `path` is, as its drive says.
+fn look_at(path: PathBuf) -> Result<Target, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    if meta.is_dir() { Ok(folder(path)) } else { file(path) }
+}
+
+/// What each of `paths` is.  One whose drive has not said by `deadline` is
+/// what its name says: the scan tells what is there.
+pub fn classify_all(paths: &[PathBuf], deadline: Instant) -> Vec<Result<Target, String>> {
+    classify_by(paths, deadline, look_at)
+}
+
+fn classify_by(paths: &[PathBuf], deadline: Instant, look_at: fn(PathBuf) -> Result<Target, String>) -> Vec<Result<Target, String>> {
+    // Known first: a shortcut and what it points to are often on two drives.
+    let leads: Arc<[OnceLock<PathBuf>]> = paths.iter().map(|_| OnceLock::new()).collect();
+    let asks = paths.iter().cloned().enumerate().map(|(i, path)| {
+        let leads = leads.clone();
+        move || look_at(leads[i].get_or_init(|| leads_to(&path)).clone())
+    });
+    let mut all: Vec<_> = paths.iter().map(|_| None).collect();
+    for (i, what) in ask(asks).by(deadline) {
+        all[i] = Some(what);
+    }
+    let by_name = |i: usize| match leads[i].get() {
+        None if is_shortcut(&paths[i]) => Err(format!("Cannot open {}: its drive does not answer", paths[i].display())),
+        to => {
+            let path = to.cloned().unwrap_or_else(|| lexical(&paths[i]));
+            Ok(file(path.clone()).unwrap_or_else(|_| folder(path)))
+        }
+    };
+    all.into_iter().enumerate().map(|(i, what)| what.unwrap_or_else(|| by_name(i))).collect()
+}
+
+fn folder(path: PathBuf) -> Target {
+    Target { source: path.into(), kind: SourceKind::Folder, start_file: None }
+}
+
+/// What a file plays, by its name.
+fn file(path: PathBuf) -> Result<Target, String> {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     if name.ends_with(".txt") || name.ends_with(".m3u") || name.ends_with(".m3u8") {
-        return Ok(Target { source: path, kind: SourceKind::List, start_file: None });
+        return Ok(Target { source: path.into(), kind: SourceKind::List, start_file: None });
     }
     if Format::from_name(&name).is_none() {
         return Err(format!("{} is not an image, a video, or a list of files", path.display()));
     }
-    let folder = path.parent().ok_or("the file has no folder")?.to_path_buf();
-    Ok(Target { source: folder, kind: SourceKind::Folder, start_file: Some(path) })
+    let folder = path.parent().ok_or("the file has no folder")?;
+    Ok(Target { source: folder.into(), kind: SourceKind::Folder, start_file: Some(path) })
 }
 
 /// How much of a list `plays` reads, and how many entries of a folder and
@@ -62,18 +104,17 @@ const LOOK_ENTRIES: usize = 10_000;
 
 /// Whether `t` is known to hold something to play: a picture or video, a
 /// list that names one that is there, or a folder where one turns up soon
-/// (in a subfolder too).  Looked for on a thread of its own until
-/// `deadline`; what does not answer by then is not known to.
+/// (in a subfolder too).  Looked for until `deadline`; what does not answer
+/// by then is not known to.
 pub fn plays(t: &Target, deadline: Instant) -> bool {
     if t.start_file.is_some() {
         return true;
     }
-    let (kind, path) = (t.kind, t.source.clone());
-    let look = move || match kind {
-        SourceKind::List => list_plays(&path, deadline),
-        SourceKind::Folder => folder_plays(&path, deadline),
+    let look = match t.kind {
+        SourceKind::List => list_plays,
+        SourceKind::Folder => folder_plays,
     };
-    within(deadline, look) == Some(true)
+    ask(t.source.iter().cloned().map(|path| move || look(&path, deadline))).by(deadline).any(|(_, plays)| plays)
 }
 
 fn list_plays(list: &Path, deadline: Instant) -> bool {
@@ -130,7 +171,7 @@ fn shortcut_target(path: &Path) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows::core::{Interface, PCWSTR};
 
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+    if !is_shortcut(path) {
         return None;
     }
     let link: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -152,13 +193,13 @@ fn shortcut_target(path: &Path) -> Option<PathBuf> {
     (len > 0).then(|| PathBuf::from(OsString::from_wide(&target[..len])))
 }
 
-/// `path` with "." and ".." worked out from the text, as `absolute` does
-/// on Windows but not elsewhere: "Trip/.." is the session of the folder
-/// above Trip.  Symbolic links stay, so a folder opened through one keeps
-/// its sessions.
+/// `path` made absolute, with "." and ".." worked out from the text, as
+/// `absolute` does on Windows but not elsewhere: "Trip/.." is the session of
+/// the folder above Trip.  Symbolic links stay, so a folder opened through
+/// one keeps its sessions.
 fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for c in path.components() {
+    for c in std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).components() {
         match c {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -172,21 +213,26 @@ fn lexical(path: &Path) -> PathBuf {
 
 /// Whether a remembered session can be played, and the file it starts at
 /// (see `start`), asked together.  A folder or list deleted, moved or on a
-/// drive that is not connected cannot be played.  A drive that does not
-/// answer at once gets the benefit of the doubt (the scan reports what it
-/// finds), so the window never waits on it for long: AVAILABLE_WAIT in all.
+/// drive that is not connected cannot be played; of several folders, those
+/// that are there can.  A drive that does not answer at once gets the
+/// benefit of the doubt (the scan reports what it finds), so the window
+/// never waits on it for long: AVAILABLE_WAIT in all.
 pub fn check(session: &Session) -> Result<Option<StartFile>, String> {
     let deadline = Instant::now() + AVAILABLE_WAIT;
-    let path = session.source.clone();
-    match within(deadline, move || std::fs::metadata(&path).map(|_| ())) {
-        Some(Ok(())) => Ok(start_by(session, deadline)),
-        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(format!("{} is not available: it was moved or deleted, or its drive is not connected.", session.source.display()))
-        }
-        Some(Err(e)) => Err(format!("Cannot open {}: {e}", session.source.display())),
-        // Nor would its start file answer.
-        None => Ok(None),
+    let asks = session.source.iter().cloned().map(|path| move || std::fs::metadata(path).map(|_| ()));
+    let mut cannot = Vec::new();
+    for (i, there) in ask(asks).by(deadline) {
+        let path = session.source[i].display();
+        cannot.push(match there {
+            Ok(()) => return Ok(start_by(session, deadline)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                format!("{path} is not available: it was moved or deleted, or its drive is not connected.")
+            }
+            Err(e) => format!("Cannot open {path}: {e}"),
+        });
     }
+    // One that did not answer may play; its start file would not answer.
+    if cannot.len() == session.source.len() { Err(cannot.join("\n")) } else { Ok(None) }
 }
 
 /// The file a session starts at, known to be there, and when it was
@@ -200,7 +246,13 @@ pub struct StartFile {
 /// The file `session` starts at (`Session::last_path`), if it is there.
 /// It waits for the drive: on the window's thread, use `start` instead.
 pub fn start_file(session: &Session) -> Option<StartFile> {
-    start_at(session.last_path.clone()?)
+    start_at(in_it(session)?)
+}
+
+/// The file `session` starts at, unless its folders no longer hold it: one
+/// that left with a folder only marks the place.
+fn in_it(session: &Session) -> Option<PathBuf> {
+    session.last_path.clone().filter(|path| session.holds(path))
 }
 
 fn start_at(path: PathBuf) -> Option<StartFile> {
@@ -209,14 +261,14 @@ fn start_at(path: PathBuf) -> Option<StartFile> {
 }
 
 /// `start_file`, if the drive says within AVAILABLE_WAIT.  Without it the
-/// slideshow starts at the saved position's number once the scan has
-/// counted that far.
+/// slideshow starts at its place in the order once the scan has got that far
+/// (see `Viewer::try_start`).
 pub fn start(session: &Session) -> Option<StartFile> {
     start_by(session, Instant::now() + AVAILABLE_WAIT)
 }
 
 fn start_by(session: &Session, deadline: Instant) -> Option<StartFile> {
-    let path = session.last_path.clone()?;
+    let path = in_it(session)?;
     within(deadline, move || start_at(path)).flatten()
 }
 
@@ -224,7 +276,7 @@ fn start_by(session: &Session, deadline: Instant) -> Option<StartFile> {
 /// or the slide on screen): if the drive does not answer in time, it is
 /// shown all the same, and Date order places it once the scan reaches it.
 pub fn start_seen(session: &Session) -> Option<StartFile> {
-    let path = session.last_path.clone()?;
+    let path = in_it(session)?;
     let found = path.clone();
     within(Instant::now() + AVAILABLE_WAIT, move || start_at(found)).unwrap_or(Some(StartFile { path, mtime: 0 }))
 }
@@ -238,11 +290,7 @@ pub fn start_opened(t: &Target, session: &Session) -> Option<StartFile> {
 /// The session to play `target` with in `sort`: the remembered one for
 /// that source and order, or a new one with the default settings.
 pub fn session_for(target: &Target, state: &State, sort: Sort) -> Session {
-    let key = crate::collection::path_key(&target.source.to_string_lossy());
-    let found = state
-        .recents
-        .iter()
-        .find(|s| s.sort == sort && s.kind == target.kind && crate::collection::path_key(&s.source.to_string_lossy()) == key);
+    let found = state.find(&target.source, sort).filter(|s| s.kind == target.kind);
     let st = &state.settings;
     let mut s = found.cloned().unwrap_or_else(|| Session::new(target.source.clone(), target.kind, sort, st.duration, st.recursive));
     if let Some(file) = &target.start_file {
@@ -299,21 +347,21 @@ pub struct Source {
     pub start: Option<u32>,
 }
 
-/// Start reading `session`'s folder or list, showing `start` at once.
+/// Start reading `session`'s folders or list, showing `start` at once.
 pub fn open(session: &Session, start: Option<StartFile>, settings: &Settings, wake: Wake) -> Source {
     let (feed, inbox) = scan::channel(wake);
     let (mut coll, scan, list) = match session.kind {
         SourceKind::Folder => {
-            let (coll, root) = Collection::for_folder(&session.source.to_string_lossy(), session.sort, session.seed);
+            let coll = Collection::for_folders(&session.source, session.sort, session.seed);
             let mut opts = ScanOptions::new(session.sort, session.recursive);
             opts.include_hidden = settings.include_hidden;
             opts.include_cloud = settings.include_cloud_files;
-            let scan = scan::scan_folder(&session.source, root, coll.dir_ids(), opts, feed);
+            let scan = scan::scan_folders(&session.source, coll.dir_ids(), opts, feed);
             (coll, Some(scan), None)
         }
         SourceKind::List => {
             let coll = Collection::for_list(session.sort, session.seed);
-            (coll, None, Some(listfile::read_list(session.source.clone(), session.sort, feed)))
+            (coll, None, Some(listfile::read_list(session.source[0].clone(), session.sort, feed)))
         }
     };
     let start = start.and_then(|s| coll.preregister(&s.path, s.mtime));
@@ -324,11 +372,36 @@ pub fn open(session: &Session, start: Option<StartFile>, settings: &Settings, wa
 mod tests {
     use super::*;
 
+    fn classify(path: &Path) -> Result<Target, String> {
+        look_at(leads_to(path))
+    }
+
     #[test]
     fn dots_in_paths_are_worked_out() {
-        assert_eq!(lexical(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
-        assert_eq!(lexical(Path::new("/a/..")), PathBuf::from("/"));
-        assert_eq!(lexical(Path::new("/..")), PathBuf::from("/"));
+        // On Windows, on the drive in use.
+        let whole = |path: &str| std::path::absolute(path).unwrap();
+        assert_eq!(lexical(Path::new("/a/b/../c/./d")), whole("/a/c/d"));
+        assert_eq!(lexical(Path::new("/a/..")), whole("/"));
+        assert_eq!(lexical(Path::new("/..")), whole("/"));
+        assert_eq!(lexical(Path::new("d/../e")), whole("e"));
+    }
+
+    /// What `paths` are if their drives say nothing.
+    fn unanswered(paths: &[PathBuf]) -> Vec<Result<Target, String>> {
+        classify_by(paths, Instant::now() + Duration::from_secs(2), |_| {
+            std::thread::sleep(Duration::from_secs(60));
+            Err("too late".into())
+        })
+    }
+
+    #[test]
+    fn what_does_not_answer_is_what_its_name_says() {
+        let paths = ["/nas/Trip", "/nas/Trip/a.jpg", "/nas/best.m3u"].map(|p| std::path::absolute(p).unwrap());
+        let all: Vec<_> =
+            unanswered(&paths).into_iter().map(|what| what.unwrap()).map(|t| (t.kind, t.source[0].clone(), t.start_file)).collect();
+        let [trip, a, best] = paths;
+        let wanted = [(SourceKind::Folder, trip.clone(), None), (SourceKind::Folder, trip, Some(a)), (SourceKind::List, best, None)];
+        assert_eq!(all, wanted);
     }
 
     #[cfg(windows)]
@@ -353,14 +426,17 @@ mod tests {
         }
         let t = classify(&lnk).unwrap();
         // The temporary folder may be spelled in 8.3 names, the target not.
-        assert_eq!(t.source.canonicalize().unwrap(), photos.canonicalize().unwrap());
+        assert_eq!(t.source[0].canonicalize().unwrap(), photos.canonicalize().unwrap());
         assert_eq!(t.kind, SourceKind::Folder);
+        // Its target's drive does not answer: still the target, not the link.
+        let t = unanswered(std::slice::from_ref(&lnk)).remove(0).unwrap();
+        assert!(t.is_folder() && t.source[0].ends_with("Photos"));
         // Not a shortcut: left as it is.
         assert_eq!(shortcut_target(&dir.path().join("Photos")), None);
     }
 
     fn folder(sort: Sort, duration: f64, recursive: bool) -> Session {
-        Session::new("/pics".into(), SourceKind::Folder, sort, duration, recursive)
+        Session::new("/pics", SourceKind::Folder, sort, duration, recursive)
     }
 
     #[test]
@@ -436,16 +512,21 @@ mod tests {
         s.last_path = Some(dir.path().to_path_buf());
         assert!(start(&s).is_none());
         // The folder gone too.
-        s.source = dir.path().join("gone");
+        s.source = dir.path().join("gone").into();
         assert!(check(&s).unwrap_err().contains("is not available"));
+        // Of several folders, one that is there will do.
+        s.source = s.source.with([dir.path().join("lost")]);
+        assert_eq!(check(&s).unwrap_err().lines().count(), 2);
+        s.source = s.source.with([dir.path().to_path_buf()]);
+        s.last_path = Some(photo.clone());
+        assert_eq!(check(&s).unwrap().map(|f| f.path), Some(photo));
+        // A file its folders do not hold is not where it starts.
+        s.last_path = Some(dir.path().parent().unwrap().join("b.jpg"));
+        assert!(start_seen(&s).is_none());
     }
 
     #[test]
     fn what_does_not_answer_in_time_is_not_waited_for() {
-        let t = Instant::now();
-        assert_eq!(within(t + Duration::from_millis(50), || std::thread::sleep(Duration::from_secs(3))), None);
-        assert!(t.elapsed() < Duration::from_secs(1));
-        assert_eq!(within(t + Duration::from_secs(5), || 7), Some(7));
         // A folder not looked into in time is not known to play; a picture
         // is, with no look.
         let dir = tempfile::tempdir().unwrap();

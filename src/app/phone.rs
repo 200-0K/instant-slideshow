@@ -2,17 +2,18 @@
 //! panel that shows its link as a QR code.  Nothing listens on the network
 //! before the user first asks for it, and it ends with the app.
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, CornerRadius, Layout, RichText, vec2};
 use qrcode::{Color, EcLevel, QrCode};
 
 use super::Cmd;
-use super::chrome::{ACCENT, Icon, icon_button};
+use super::chrome::ACCENT;
 use super::ops::open_clipboard;
+use super::panel::{self, RED, small, text};
 use super::picker::reveal;
 use crate::collection::Sort;
+use crate::roots::Roots;
 use crate::serve::{Device, Link, PhoneView};
 use crate::store::{self, Session, Settings, Store};
 
@@ -36,8 +37,6 @@ pub enum Ask {
 /// The computer stays awake this long after a phone last asked for something,
 /// so that one that was locked for a moment finds it.
 const WATCHING: Duration = Duration::from_secs(5 * 60);
-
-const RED: Color32 = Color32::from_rgb(240, 120, 110);
 
 #[derive(Default)]
 pub struct Phone {
@@ -66,7 +65,7 @@ struct Panel {
 /// The slideshow on screen when the panel opens.
 pub struct Playing {
     pub name: String,
-    pub source: PathBuf,
+    pub source: Roots,
     pub sort: Sort,
     /// It was paused for the panel.
     pub paused: bool,
@@ -104,7 +103,7 @@ impl Phone {
         self.panel = Some(Panel { playing: name, links, at: 0, code: None, problem: None, since, paused, copied: false });
     }
 
-    fn turn_on(&mut self, store: Option<&Store>, play: Option<(PathBuf, Sort)>) -> Result<Vec<Link>, String> {
+    fn turn_on(&mut self, store: Option<&Store>, play: Option<(Roots, Sort)>) -> Result<Vec<Link>, String> {
         if self.view.as_ref().is_some_and(PhoneView::failed) {
             self.view = None;
         }
@@ -124,6 +123,13 @@ impl Phone {
     pub fn close(&mut self) -> bool {
         let go_on = !self.taken_over();
         self.panel.take().is_some_and(|p| p.paused) && go_on
+    }
+
+    /// See `PhoneView::folders_changed`.
+    pub fn folders_changed(&self, before: &Roots, now: &Roots) {
+        if let Some(v) = &self.view {
+            v.folders_changed(before, now);
+        }
     }
 
     pub fn turn_off(&self) {
@@ -170,38 +176,8 @@ impl Phone {
         let devices = self.view.as_ref().map(PhoneView::devices).unwrap_or_default();
         // Phones come, move on and go.
         ctx.request_repaint_after(Duration::from_secs(1));
-        let screen = ctx.content_rect().size();
-        let margin = if screen.x < 480.0 || screen.y < 400.0 { 12.0 } else { 22.0 };
-        let width = (screen.x - 2.0 * margin - 16.0).min(640.0);
-        let frame = egui::Frame::new()
-            .fill(Color32::from_gray(30))
-            .stroke(egui::Stroke::new(1.0, Color32::from_gray(60)))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(margin);
-        // An id of its own each time: no button keeps the focus from the last.
-        let modal = egui::Modal::new(egui::Id::unique(("phone", p.since)))
-            .frame(frame)
-            .backdrop_color(Color32::from_black_alpha(170))
-            .show(ctx, |ui| {
-                ui.set_width(width);
-                // Room to grow into: a phone more is a row more.
-                ui.set_max_height(screen.y - 2.0 * margin - 16.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Play on phone").size(18.0).color(Color32::from_gray(240)));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(ui, Icon::Close, "Close (Esc)").clicked() {
-                            out.push(Cmd::Phone(Ask::Close));
-                        }
-                    });
-                });
-                // In a small window it scrolls.
-                let room = ui.available_height();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_space(10.0);
-                    p.body(ui, vec2(width, room), &devices, settings, out);
-                });
-            });
-        if modal.backdrop_response.clicked() {
+        let close = panel::show(ctx, "Play on phone", p.since, 640.0, |ui, room| p.body(ui, room, &devices, settings, out));
+        if close {
             out.push(Cmd::Phone(Ask::Close));
         }
     }
@@ -327,14 +303,6 @@ impl Panel {
         }
         ui.label(small("Anyone with the link can see your recent slideshows. Keep the app open while you watch."));
     }
-}
-
-fn text(s: &str) -> RichText {
-    RichText::new(s).color(Color32::from_gray(225))
-}
-
-fn small(s: &str) -> RichText {
-    RichText::new(s).size(12.0).color(Color32::from_gray(140))
 }
 
 /// A row for a connected device: what it is, and what it shows.

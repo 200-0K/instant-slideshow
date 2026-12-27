@@ -3,6 +3,20 @@
 What is new in each version. The files are on the
 [releases page](https://github.com/200-0K/instant-slideshow/releases).
 
+## 2.4.0
+
+Play several folders as one slideshow.
+
+- **Open folders.** Select several at once with Ctrl or Shift, or drop them on the window together. They can be on different drives.
+- **Change them while it plays.** **Folders…** in the ☰ menu adds folders and takes them out, and the picture on screen stays. Include subfolders is there now too.
+- **A drive that isn't connected** doesn't stop the slideshow. The app says which folder is missing and plays the rest.
+- **See which folder a picture is in.** It is in small print under the file's name.
+- Your phone plays them as well, as one slideshow like any other.
+
+Several things dropped at once used to open only the first. Now all the folders among them play.
+
+Fixed: a double-click on the file's name in the top bar goes fullscreen, as on the rest of the bar.
+
 ## 2.3.0
 
 Watch on your phone with one click.

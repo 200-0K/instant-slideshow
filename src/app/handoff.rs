@@ -248,7 +248,7 @@ mod pipe {
     pub fn hand_over(name: &str, message: Vec<u8>) -> Option<bool> {
         let until = Instant::now() + HAND_OVER_WAIT;
         let name = name.to_owned();
-        crate::app::source::within(until, move || send(&name, &message, until)).unwrap_or(Some(false))
+        crate::drives::within(until, move || send(&name, &message, until)).unwrap_or(Some(false))
     }
 
     fn send(name: &str, message: &[u8], until: Instant) -> Option<bool> {

@@ -8,6 +8,8 @@ Everything the app does. For a short introduction, see the
 - [Opening something](#opening-something)
 - [Command line options](#command-line-options)
 - [What it can play from](#what-it-can-play-from)
+- [Several folders](#several-folders)
+- [What is left out](#what-is-left-out)
 - [Orders](#orders)
 - [How slides are timed](#how-slides-are-timed)
 - [Formats](#formats)
@@ -40,7 +42,7 @@ install libmpv from your distribution:
 - Arch: `pacman -S mpv`
 
 The Open buttons use the desktop's file dialog, through xdg-desktop-portal or
-zenity. With neither, drop a folder or file onto the window instead.
+zenity. With neither, drop folders or a file onto the window instead.
 
 Without libmpv everything else still works; video slides show a short message.
 
@@ -75,22 +77,23 @@ unpack it over the old one.
 
 ## Opening something
 
-Start the app and you get the start screen: open a folder or a file, or carry
-on with a recent slideshow. You can also drop a folder or file onto the window
-or, on Windows, onto a shortcut to the app.
+Start the app and you get the start screen: open folders or a file, or carry
+on with a recent slideshow. You can also drop them onto the window or, on
+Windows, onto a shortcut to the app.
 
 Or say what you want from a terminal:
 
 ```
 instant-slideshow                       # the start screen
 instant-slideshow D:\Photos             # play a folder (and its subfolders)
+instant-slideshow D:\Photos E:\Trips    # play both together
 instant-slideshow list.txt -d 5 -s name # a list file, 5 s per slide, by name
 instant-slideshow photo.jpg             # that photo's folder, starting there
 instant-slideshow --last                # continue the most recent slideshow
 instant-slideshow --last -s name        # the same, by name, from the same picture
 ```
 
-A folder or file you open shows everything in it, in the order, slide time and
+What you open shows everything in it, in the order, slide time and
 choice of subfolders set on the start screen, unless the options below say
 otherwise. A recent slideshow that you continue, from the start screen or with
 `--last`, keeps its own order, slide time and subfolders, and its choice of what
@@ -108,7 +111,7 @@ continues the most recent slideshow.
 | --- | --- |
 | `-d, --duration SECONDS` | Seconds per slide (0.1 to 3600). |
 | `-s, --sort ORDER` | `random`, `name`, `date` or `native`: see [Orders](#orders). |
-| `--no-recursive`, `--recursive` | Only the folder itself, or its subfolders too. |
+| `--no-recursive`, `--recursive` | Only the folders themselves, or their subfolders too. |
 | `--last` | Continue the most recent slideshow (in another order with `-s`). |
 | `--import FILE` | Import sessions from the old Python version's `recents.json`. |
 | `--serve` | Start the web view without the window. It has its own options, `--port`, `--host` and `--token`: see [the web view](WEB-VIEW.md). |
@@ -118,6 +121,7 @@ continues the most recent slideshow.
 
 - **A folder**, with or without its subfolders. Links and junctions to folders
   are followed, and each folder plays once however many links lead to it.
+- **[Several folders](#several-folders)**, as one slideshow.
 - **One file.** Its folder plays, starting at that file.
 - **A list of files**: a `.txt`, `.m3u` or `.m3u8` file with one path or
   `file://` URI per line. Lines that start with `#` are skipped, and a relative
@@ -130,6 +134,36 @@ every JPEG under a folder:
 dir /s /b D:\Photos\*.jpg > list.txt            Windows (Command Prompt)
 find ~/Pictures -iname '*.jpg' > list.txt       Linux
 ```
+
+## Several folders
+
+**Open folders…** takes one or several: hold Ctrl or Shift to select them. Or
+drop them on the window together. They play as one slideshow, which remembers
+its place like any other and shows on the start screen as "Camera + Travel" or
+"Camera + 2 more".
+
+To change what plays, open **Folders…** in the ☰ menu:
+
+<p align="center">
+  <img src="images/folders.png" width="80%" alt="The Folders panel over a slideshow: three folders with their paths, a button on each to leave it out, an Add folders button and an Include subfolders checkbox">
+</p>
+
+- **Add folders…** adds more, from any drive. You can also drop them on the
+  window while the panel is open.
+- **×** leaves a folder out of the slideshow. No file is deleted.
+- **Include subfolders** goes for all of them.
+
+The picture on screen stays, unless its folder left. If you add folders to a
+slideshow of one, that one stays on the start screen too, with its own place.
+
+If a folder can't be found, because its drive isn't connected, say, the app
+tells you and plays the rest. It plays again the next time you open the
+slideshow with the drive connected.
+
+By name, the folders play one after the other, in the order the panel lists
+them. A folder inside another one doesn't play twice.
+
+## What is left out
 
 Hidden files and folders are left out, and so are OneDrive and other cloud
 files that have not been downloaded yet. [Settings](SETTINGS.md) can bring both
@@ -145,7 +179,8 @@ in.
 | Disk order, or List order | `native` | As the files lie on the disk or, for a list, the list's own order. |
 
 Changing the order in a slideshow keeps the picture on screen, paused or
-playing as it was. So does switching Include subfolders on or off.
+playing as it was. So does changing its [folders](#several-folders), as long as the
+picture's own folder stays.
 
 ## How slides are timed
 
@@ -230,8 +265,9 @@ wheel), and the controls appear. They stay while the pointer is on them, then
 fade.
 
 The top bar shows the file's name and a counter: where you are, and how many
-there are. A line along the bar's bottom edge shows how far through you are.
-On the bar are:
+there are. Below the name is the folder it is in, from the one you are playing
+(`Travel › Rome`). A line along the bar's bottom edge shows how far through
+you are. On the bar are:
 
 - a button back to the start screen;
 - Previous, Play or Pause, and Next;
@@ -241,7 +277,7 @@ On the bar are:
   a delete to undo;
 - the slide time: click it for a choice, or scroll over it;
 - the order, and what to show;
-- a menu: Start screen, Jump to, Include subfolders, Copy picture, Open in the
+- a menu: Start screen, Jump to, Folders, Copy picture, Open in the
   default app, Show in folder, Play on phone, Rotate, Delete and Undo.
 
 In a window too narrow for all of them, Previous and Next make way (the keys
@@ -251,7 +287,7 @@ Videos get a seek bar at the bottom, with the volume beside it. The slide stays
 while you hold the seek bar's handle, and the video then plays to its end from
 where you let go.
 
-The taskbar shows the name of the folder or list that is playing.
+The taskbar shows the name of the folders or list that are playing.
 
 ## Touch screens
 
@@ -268,7 +304,7 @@ cannot be undone.
 
 ## Picking up where you stopped
 
-Every folder or list, in each order, remembers where you stopped, and the start
+Every slideshow, in each order, remembers where you stopped, and the start
 screen lists them, up to the 50 most recent. The same folder by name and in
 random order counts as two slideshows, each with its own place.
 
@@ -285,9 +321,9 @@ where it stopped, and keeps the screen on while it plays.
 ## Several files at once
 
 **Drop or pass several things**, onto the window or the exe, from Explorer's
-Send to, or on the command line, and the first that holds something to play
-opens, with a note saying so. A list or folder with no pictures or videos in it
-is passed over.
+Send to, or on the command line, and the folders among them play together. If
+there are none, the first file or list that holds something to play opens. A note
+names what was left out.
 
 **Explorer's "Open with"** (or Enter) on several selected files starts the
 program once for each. The window that opens first takes the others' files and

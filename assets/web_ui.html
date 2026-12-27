@@ -462,10 +462,10 @@
   });
 
   // Something worked: an error left by an earlier failure (to open, restart
-  // or remove a slideshow) goes.  A message about a delete stays, for its
-  // Undo.
+  // or remove a slideshow) goes, and what was said of a slideshow opened
+  // before.  A message about a delete stays, for its Undo.
   function clearError() {
-    if (els.banner.hidden || els.banner.classList.contains('info')) return;
+    if (els.banner.hidden || bannerRun) return;
     clearTimeout(bannerTimer);
     els.banner.hidden = true;
   }
@@ -511,10 +511,10 @@
       // names a slide by index can see it, so it is handled here, once.
       if (res.status === 409 && viewerOpen) reloadPlaylist();
       // 410: the slideshow left the recent list on the PC (removed there, or
-      // pushed out by newer ones).  Nothing in it can be shown any more.
+      // pushed out by newer ones, or its folders were changed).  Nothing in it can be shown any more.
       if (res.status === 410 && viewerOpen) {
         closeViewer();
-        showBanner('This slideshow was removed from the recent list on the PC.', { sticky: true });
+        showBanner('This slideshow is no longer in the recent list on the PC.', { sticky: true });
       }
       // 403: the PC has a new link.  The list says so.
       if (res.status === 403 && viewerOpen) closeViewer();
@@ -571,8 +571,8 @@
 
   // Touch screens ask before the row icons act: they sit side by side, and
   // a mis-tap loses a slideshow's place.  The question names the slideshow
-  // by its path and order, which no other has both of.
-  const ask = (question, item) => !touchOnly || confirm(question + '\n\n' + item.details[0] + ' (' + item.order + ')');
+  // by its folders and order, which no other has both of.
+  const ask = (question, item) => !touchOnly || confirm(question + '\n\n' + item.paths.join('\n') + ' (' + item.order + ')');
 
   // The folder a recent list is in, as far as it tells it apart from the
   // others of the same name (in other folders), for touch screens that
@@ -596,10 +596,12 @@
     const folders = new Map();      // name -> the folders lists of that name are in
     for (const item of items) {
       if (!folders.has(item.name)) folders.set(item.name, new Set());
-      folders.get(item.name).add(parentOf(item.details[0]));
+      folders.get(item.name).add(parentOf(item.paths[0]));
     }
     return items.map((item) => {
-      const mine = parentOf(item.details[0]);
+      // "Travel + 2 more" does not say which.
+      if (item.paths.length > 2) return item.paths.map((p) => p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p).join(', ');
+      const mine = parentOf(item.paths[0]);
       const others = [...folders.get(item.name)].filter((f) => f !== mine);
       if (!others.length) return '';
       const ends = (folder, tail) => folder === tail || (folder.endsWith(tail) && '/\\'.includes(folder[folder.length - tail.length - 1]));
@@ -920,6 +922,7 @@
       history.pushState({ viewer: true }, '');
       renderDuration();
       applyPlaylist(data, true);
+      if (data.note) showBanner(data.note, { info: true });
       state.lastTick = performance.now();
       raf = requestAnimationFrame(tick);
     } catch (e) {
