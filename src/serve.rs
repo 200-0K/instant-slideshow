@@ -885,11 +885,15 @@ impl Playlist {
         }
     }
 
-    /// Where the session resumes: its saved file if still there, else its
-    /// saved position.
+    /// Where the session resumes: its saved file if still there, else what
+    /// follows it, or in an order that does not tell, its saved position.
     fn resume(&self, s: &Session) -> usize {
         let hint = s.last_index.unwrap_or(0).min(self.total().saturating_sub(1));
-        let Some(want) = s.last_path.as_ref().filter(|p| p.is_file()) else { return hint };
+        let Some(want) = &s.last_path else { return hint };
+        let after = || self.coll.at_or_after(want, self.mask).and_then(|id| self.coll.rank(id, self.mask)).unwrap_or(hint);
+        if !want.is_file() {
+            return after();
+        }
         let is_want = self.is(want);
         // Usually the saved position still holds the file, or the file is
         // the one registered when the playlist was built; searching every
@@ -900,7 +904,7 @@ impl Playlist {
         if let Some(k) = self.start.filter(|&id| is_want(id)).and_then(|id| self.coll.rank(id, self.mask)) {
             return k;
         }
-        self.search(is_want).map_or(hint, |(k, _)| k)
+        self.search(is_want).map_or_else(after, |(k, _)| k)
     }
 
     /// Whether a file is `want`, as this system compares paths.  The name
@@ -2506,11 +2510,12 @@ mod tests {
         let session =
             |st: &store::State| st.find(&photos.as_path().into(), Sort::Name).map(|s| (s.last_path.clone(), s.last_index, s.total));
         assert_eq!(session(&shared.store.load()), Some((Some(photos.join("c.jpg")), Some(1), Some(3))));
-        // A file no longer listed, or none named: the position stands in.
-        for at in [Some(photos.join("b.jpg")), None] {
+        // For a file no longer listed, the one after it stands in; with none
+        // named, the position does.
+        for (at, stands_in, i) in [(Some(photos.join("b.jpg")), "c.jpg", 1), (None, "d.jpg", 2)] {
             let (_, saved) = call(save, &shared, args(json!({ "i": 2, "at": at })));
-            assert_eq!(saved["index"], json!(2));
-            assert_eq!(session(&shared.store.load()), Some((Some(photos.join("d.jpg")), Some(2), Some(3))));
+            assert_eq!(saved["index"], json!(i));
+            assert_eq!(session(&shared.store.load()), Some((Some(photos.join(stands_in)), Some(i), Some(3))));
         }
     }
 
@@ -2550,11 +2555,11 @@ mod tests {
         call(save, &shared, with(json!({ "i": 1, "at": photos.join("b.jpg") })));
         let (_, now) = call(info, &shared, with(json!({ "v": settled_version(&shared, &id) })));
         assert_eq!(now["total"], json!(5));
-        // A page that showed d.jpg from its cache saves the file now at its
-        // position, never the one in the trash.
+        // A page that showed d.jpg from its cache saves the one after it,
+        // never the one in the trash.
         call(save, &shared, with(json!({ "i": 3, "at": photos.join("d.jpg") })));
         let last = shared.store.load().find(&photos.as_path().into(), Sort::Name).and_then(|s| s.last_path.clone());
-        assert_eq!(last, Some(photos.join("f.jpg")));
+        assert_eq!(last, Some(photos.join("e.jpg")));
         // One the page asks for makes it reload.
         std::fs::remove_file(photos.join("e.jpg")).unwrap();
         let v = settled_version(&shared, &id);

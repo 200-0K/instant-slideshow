@@ -715,6 +715,8 @@ pub fn paint_icon(p: &egui::Painter, icon: Icon, m: Pos2, c: Color32) {
     let st = Stroke::new(1.4, c);
     match icon {
         Icon::Close | Icon::Remove => {
+            // Smaller, for it is not to be taken for the panel's own.
+            let s = if matches!(icon, Icon::Remove) { 4.0 } else { s };
             p.line_segment([m + vec2(-s, -s), m + vec2(s, s)], st);
             p.line_segment([m + vec2(s, -s), m + vec2(-s, s)], st);
         }

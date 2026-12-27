@@ -31,7 +31,8 @@ pub enum Ask {
 
 /// The panel, while it is open.
 pub struct Panel {
-    since: Instant,
+    /// When it opened.
+    pub since: Instant,
     /// Opening it paused the slideshow.
     pub paused: bool,
     /// What came of the last thing asked for.

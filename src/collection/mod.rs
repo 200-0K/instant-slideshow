@@ -830,6 +830,26 @@ impl Collection {
         found.and_then(|p| ix.get(p))
     }
 
+    /// The file `path`, or while it is not there (its drive is not
+    /// connected, say) the one after it in the order, wrapping around at the
+    /// end.  None in an order that `path` alone has no place in.
+    pub fn at_or_after(&self, path: &Path, mask: Mask) -> Option<u32> {
+        let (dir, name) = (path.parent()?.to_str()?, path.file_name()?.to_str()?);
+        let (st, ix) = (&self.st, &self.index);
+        let at = match st.sort {
+            Sort::Random => {
+                let hash = path_hash(self.seed, dir, name);
+                ix.partition(|x| st.items[x as usize].hash < hash)
+            }
+            Sort::Name => {
+                let by_dir = |x| natural::compare(&st.dir(x).path, dir);
+                ix.partition(|x| by_dir(x).then_with(|| natural::compare(st.name(x), name)) == Ordering::Less)
+            }
+            Sort::Date | Sort::Native => return None,
+        };
+        ix.next_match(at, mask).or_else(|| ix.next_match(0, mask)).and_then(|p| ix.get(p))
+    }
+
     /// Take an item out of the order (its file was deleted).  Returns false
     /// if it was already gone.
     pub fn remove(&mut self, id: u32) -> bool {
@@ -1112,6 +1132,30 @@ mod tests {
         assert_eq!(c.count(0xff), 3);
         assert_eq!(c.rank(id, 0xff), Some(1));
         assert_eq!(c.path(id), PathBuf::from("/r/b.jpg"));
+    }
+
+    /// A file that is not there has the place it had: before what followed.
+    #[test]
+    fn what_follows_a_file_is_known_without_it() {
+        let all = ["b.jpg", "a10.jpg", "a9.jpg", "c.jpg", "d.jpg"];
+        let of = |sort, files: &[&str]| {
+            let mut c = Collection::for_folders(&["/r".into()], sort, 1);
+            c.apply(batch(0, "/r", &[0], files, vec![]));
+            c
+        };
+        for sort in [Sort::Name, Sort::Random] {
+            let whole = names(&of(sort, &all));
+            for (i, gone) in whole.iter().enumerate() {
+                let at = |c: &Collection| c.at_or_after(&Path::new("/r").join(gone), 0xff).map(|id| c.name(id).to_owned());
+                assert_eq!(at(&of(sort, &all)).as_ref(), Some(gone), "{sort:?}");
+                let rest: Vec<&str> = all.into_iter().filter(|n| n != gone).collect();
+                assert_eq!(at(&of(sort, &rest)).as_ref(), Some(&whole[(i + 1) % all.len()]), "{sort:?}");
+            }
+        }
+        for sort in [Sort::Date, Sort::Native] {
+            assert_eq!(of(sort, &all).at_or_after(Path::new("/r/b.jpg"), 0xff), None, "{sort:?}");
+        }
+        assert_eq!(of(Sort::Name, &[]).at_or_after(Path::new("/r/b.jpg"), 0xff), None);
     }
 
     #[test]

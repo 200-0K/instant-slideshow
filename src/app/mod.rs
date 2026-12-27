@@ -670,10 +670,8 @@ impl App {
     /// from now on (see `State::change_folders`), from the picture on screen
     /// if it is still in.
     fn change_folders(&mut self, playing: &Roots, folders: Roots) {
-        if let Some(p) = &mut self.folders {
-            p.note = None;
-        }
         if folders.same(playing) {
+            self.folders.iter_mut().for_each(|p| p.note = None);
             return self.redraw();
         }
         self.reload_recents();
@@ -695,7 +693,7 @@ impl App {
         let carry = self.viewer().map(Viewer::carry);
         let panel = self.folders.take();
         self.show(s, start);
-        self.folders = panel;
+        self.folders = panel.map(|p| folders::Panel { note: None, ..p });
         if let (Some(c), Screen::Viewer(v)) = (carry, &mut self.screen) {
             v.adopt(c);
         }

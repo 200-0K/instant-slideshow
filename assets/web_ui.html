@@ -462,10 +462,10 @@
   });
 
   // Something worked: an error left by an earlier failure (to open, restart
-  // or remove a slideshow) goes.  A message about a delete stays, for its
-  // Undo.
+  // or remove a slideshow) goes, and what was said of a slideshow opened
+  // before.  A message about a delete stays, for its Undo.
   function clearError() {
-    if (els.banner.hidden || els.banner.classList.contains('info')) return;
+    if (els.banner.hidden || bannerRun) return;
     clearTimeout(bannerTimer);
     els.banner.hidden = true;
   }

@@ -118,19 +118,6 @@ struct Held {
     player: Option<AnimPlayer>,
 }
 
-/// Where a slideshow goes on whose saved file is not there.
-enum Resume {
-    /// At what follows that file, known by this number, in the order.
-    Beside(u32),
-    /// At this position.
-    At(usize),
-}
-
-/// Whether a file's place in the order follows from its path alone.
-fn by_path(sort: Sort) -> bool {
-    matches!(sort, Sort::Random | Sort::Name)
-}
-
 /// How far `Viewer::refit` looks for a slide that stays.
 const REFIT_STEPS: usize = 10_000;
 
@@ -168,8 +155,8 @@ pub struct Viewer {
     page: u32,
     /// How many pages the documents seen so far have.
     pages: HashMap<u32, u32>,
-    /// The resume file is not there: go on from its place instead.
-    resume: Option<Resume>,
+    /// The saved file is not there: go on from its place instead.
+    resuming: bool,
     loader: Loader,
     ops: Ops,
     /// Decode size: the screen, so going fullscreen needs no new decode.
@@ -240,13 +227,8 @@ impl Viewer {
     /// Play `session`, showing `start` (its file, known to be there) at
     /// once.
     pub fn new(mut session: Session, start: Option<source::StartFile>, settings: &Settings, wake: Wake, bound: (u32, u32)) -> Viewer {
-        let mut src = source::open(&session, start, settings, wake.clone());
-        let resume = session.last_path.as_ref().filter(|_| src.start.is_none()).and_then(|path| {
-            // Of several folders, one that is not there takes its files'
-            // numbers with it, but the others keep their order.
-            let file = if by_path(session.sort) { src.coll.preregister(path, 0) } else { None };
-            file.map(Resume::Beside).or(session.last_index.map(Resume::At))
-        });
+        let src = source::open(&session, start, settings, wake.clone());
+        let resuming = src.start.is_none() && session.last_path.is_some();
         let mask = session.mask();
         session.filter = mask;
         let now = Instant::now();
@@ -254,7 +236,7 @@ impl Viewer {
             nav: Navigator::new(mask),
             page: 0,
             pages: HashMap::new(),
-            resume,
+            resuming,
             loader: Loader::new(Loader::default_workers(), settings.animation_budget_mb as usize * (1 << 20), wake.clone()),
             ops: Ops::new(wake.clone()),
             bound,
@@ -337,7 +319,7 @@ impl Viewer {
         let stays = from_here.find(|(_, path)| s.holds(path));
         s.last_page = if stays.as_ref().is_some_and(|(id, _)| self.nav.current == Some(*id)) { self.page } else { 0 };
         // A whole library leaves: the new slideshow finds what follows.
-        s.last_path = stays.map(|(_, path)| path).or(shown.filter(|_| by_path(s.sort)));
+        s.last_path = stays.map(|(_, path)| path).or(shown);
         s
     }
 
@@ -650,21 +632,22 @@ impl Viewer {
             self.went_to(Instant::now());
             self.page = self.session.last_page;
             return;
-        } else if let Some(resume) = &self.resume {
-            let (there, id) = match *resume {
-                // Its file is there after all: the drive took its time.
-                Resume::Beside(file) if coll.is_indexed(file) && coll.matches(file, mask) => (true, Some(file)),
-                Resume::Beside(file) => (false, coll.neighbour(file, mask, true, None, true)),
-                Resume::At(rank) => {
-                    (false, coll.at_rank(if coll.done { rank.min(coll.count(mask).saturating_sub(1)) } else { rank }, mask))
-                }
-            };
+        } else if self.resuming {
+            let saved = self.session.last_path.as_deref().unwrap_or(Path::new(""));
+            // By its position only where its path says nothing: a folder
+            // that is not there takes its files' numbers with it, but leaves
+            // the others in their order.
+            let id = coll.at_or_after(saved, mask).or_else(|| {
+                let at = self.session.last_index.unwrap_or(0);
+                coll.at_rank(if coll.done { at.min(coll.count(mask).saturating_sub(1)) } else { at }, mask)
+            });
+            // It is there after all: its drive took its time.
+            back = id.is_some_and(|id| coll.path(id) == saved);
             let settled_order = matches!(coll.sort(), Sort::Name | Sort::Native);
-            if !(there || coll.done || settled_order && id.is_some_and(|id| coll.is_settled(id))) {
+            if !(back || coll.done || settled_order && id.is_some_and(|id| coll.is_settled(id))) {
                 return;
             }
-            self.resume = None;
-            back = there;
+            self.resuming = false;
             id
         } else {
             coll.start_item(mask).or_else(|| if coll.done { coll.at_rank(0, mask) } else { None })
