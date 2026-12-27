@@ -126,9 +126,9 @@ A new order, other folders or the subfolder setting builds the slideshow
 again, starting at the current file as at a saved position. The slide on
 screen is carried across (`Viewer::carry`, `Viewer::adopt`): its picture,
 animation or playing video (or why it cannot be shown), the pause, the slide
-timer and the zoom, so nothing blinks or starts over. While a video still opens, the picture held
-before it is carried too. Files that failed are carried by path and count
-again as the scan finds them.
+timer and the zoom, so nothing blinks or starts over. While a video still
+opens, the picture held before it is carried too. Files that failed are
+carried by path and count again as the scan finds them.
 
 **The event loop sleeps.** `App::about_to_wait` gathers the next moment
 anything changes on its own and sleeps until then, or until input or a

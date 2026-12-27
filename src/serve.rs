@@ -391,7 +391,10 @@ impl Window {
 
     /// The slideshow of the folders `before` has the folders `now` instead.
     fn changed(&mut self, before: &Roots, now: &Roots) {
-        self.changed.push((before.key(), now.clone()));
+        let key = before.key();
+        // Opened again since, and changed again: this is what it is now.
+        self.changed.retain(|(changed, _)| *changed != key);
+        self.changed.push((key, now.clone()));
         if let Some((play, _)) = self.play.as_mut().filter(|(play, _)| play.same(before)) {
             *play = now.clone();
         }
@@ -2779,6 +2782,12 @@ mod tests {
         lock(&shared.window).changed(&phone, &both);
         shared.store.edit(|st| st.change_folders(&phone, Session::new(both.clone(), SourceKind::Folder, Sort::Name, 5.0, false)));
         assert_eq!(call(info, &shared, args(0)).1["id"], json!(encode_id(&both)));
+        // Opened again and changed to others than the first time.
+        let mut w = Window::default();
+        let other = Roots::from(camera.clone());
+        w.changed(&both, &phone);
+        w.changed(&both, &other);
+        assert_eq!((w.now(both.key()), w.now(phone.key())), (other.key(), phone.key()));
         // Without any, it does not open, and its row says so.
         for folder in [&camera, &photos] {
             std::fs::rename(folder, folder.with_extension("away")).unwrap();

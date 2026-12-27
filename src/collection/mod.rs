@@ -313,14 +313,16 @@ impl Store {
 /// Folder key in the order a scan is walked, for the "settled" frontier.
 #[derive(PartialEq, Eq)]
 enum PendingKey {
-    Name(Box<str>),
+    /// With the folder's id: one given by its own path may be listed again
+    /// by the walk of another, and is read once.
+    Name(Box<str>, u32),
     Seq(Box<[u32]>),
 }
 
 impl Ord for PendingKey {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
-            (PendingKey::Name(a), PendingKey::Name(b)) => natural::compare(a, b),
+            (PendingKey::Name(a, i), PendingKey::Name(b, j)) => natural::compare(a, b).then(i.cmp(j)),
             (PendingKey::Seq(a), PendingKey::Seq(b)) => a.cmp(b),
             _ => unreachable!("one collection uses one kind of key"),
         }
@@ -331,6 +333,16 @@ impl PartialOrd for PendingKey {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// The folder and the name of the file that a line of a list names.
+fn split_line(path: &str) -> Option<(&str, &str)> {
+    let i = path.rfind(['/', '\\'])?;
+    // A drive's root keeps its separator: "C:" alone means that drive's
+    // current folder.
+    let dir = if path[..i].ends_with(':') { &path[..i + 1] } else { &path[..i] };
+    let name = &path[i + 1..];
+    (!name.is_empty()).then_some((if dir.is_empty() { "/" } else { dir }, name))
 }
 
 /// Key used to match paths: case-insensitive where the file system is.
@@ -417,7 +429,7 @@ impl Collection {
         let mut c = Collection::new(sort, seed, false);
         for root in roots {
             let id = c.alloc_dir();
-            c.track_pending(&root.to_string_lossy(), &[id]);
+            c.track_pending(id, &root.to_string_lossy(), &[id]);
         }
         c
     }
@@ -451,16 +463,16 @@ impl Collection {
         self.st.dirs[i] = Some(Dir { path, seqpath });
     }
 
-    fn pending_key(&self, path: &str, seqpath: &[u32]) -> Option<PendingKey> {
+    fn pending_key(&self, id: u32, path: &str, seqpath: &[u32]) -> Option<PendingKey> {
         match self.st.sort {
-            Sort::Name => Some(PendingKey::Name(path.into())),
+            Sort::Name => Some(PendingKey::Name(path.into(), id)),
             Sort::Native => Some(PendingKey::Seq(seqpath.into())),
             Sort::Random | Sort::Date => None,
         }
     }
 
-    fn track_pending(&mut self, path: &str, seqpath: &[u32]) {
-        if let Some(k) = self.pending_key(path, seqpath) {
+    fn track_pending(&mut self, id: u32, path: &str, seqpath: &[u32]) {
+        if let Some(k) = self.pending_key(id, path, seqpath) {
             self.pending.insert(k);
         }
     }
@@ -491,14 +503,22 @@ impl Collection {
     /// does not matter, or is not known).  Nothing here asks the drive: the
     /// window's thread calls this.
     pub fn preregister(&mut self, path: &Path, mtime: i64) -> Option<u32> {
-        let name = path.file_name()?.to_str()?;
-        let dir_path = path.parent()?.to_str()?;
+        let (dir_path, name) = self.split(path)?;
         let format = Format::from_name(name)?;
         let dir = self.alloc_dir();
         self.set_dir(dir, dir_path.into(), Box::new([]));
         let id = self.push_item(dir, dir_path, name, format, UNSEEN, mtime)?;
         self.prereg.entry(path_key(dir_path)).or_default().push((path_key(name), id));
         Some(id)
+    }
+
+    /// The folder and the name of the file `path`, as the source tells them
+    /// apart: a list's lines by their text ("./a.jpg" is in "/list/.").
+    fn split<'a>(&self, path: &'a Path) -> Option<(&'a str, &'a str)> {
+        if self.st.list_mode {
+            return split_line(path.to_str()?);
+        }
+        Some((path.parent()?.to_str()?, path.file_name()?.to_str()?))
     }
 
     fn take_prereg(&mut self, dir_path: &str, name: &str) -> Option<u32> {
@@ -542,11 +562,11 @@ impl Collection {
     fn apply_dir(&mut self, b: DirBatch) {
         self.set_dir(b.id, b.path.clone(), b.seqpath.clone());
         if b.last {
-            if let Some(k) = self.pending_key(&b.path, &b.seqpath) {
+            if let Some(k) = self.pending_key(b.id, &b.path, &b.seqpath) {
                 self.pending.remove(&k);
             }
             for sub in &b.subdirs {
-                self.track_pending(&sub.path, &sub.seqpath);
+                self.track_pending(sub.id, &sub.path, &sub.seqpath);
             }
         }
         let mut ids = Vec::with_capacity(b.files.len());
@@ -593,13 +613,7 @@ impl Collection {
     fn apply_paths(&mut self, first_seq: u32, paths: Vec<(String, i64)>) {
         for (k, (path, mtime)) in paths.into_iter().enumerate() {
             let seq = first_seq + k as u32;
-            let split = path.rfind(['/', '\\']).map(|i| {
-                // A drive's root keeps its separator: "C:" alone means that
-                // drive's current folder.
-                let dir_end = if path[..i].ends_with(':') { i + 1 } else { i };
-                (&path[..dir_end], &path[i + 1..])
-            });
-            let Some((dir_path, name)) = split.filter(|(_, n)| !n.is_empty()) else {
+            let Some((dir_path, name)) = split_line(&path) else {
                 self.stats.non_media_lines += 1;
                 continue;
             };
@@ -607,7 +621,6 @@ impl Collection {
                 self.stats.non_media_lines += 1;
                 continue;
             };
-            let dir_path = if dir_path.is_empty() { "/" } else { dir_path };
             // Lists are usually grouped by folder: try the last one first.
             let dir = match self.last_list_dir {
                 Some(d) if *self.st.dirs[d as usize].as_ref().expect("list folder").path == *dir_path => d,
@@ -793,7 +806,7 @@ impl Collection {
             Sort::Name if self.st.list_mode => false,
             Sort::Name | Sort::Native => match self.pending.first() {
                 None => true,
-                Some(PendingKey::Name(p)) => natural::compare(&self.st.dir(id).path, p) == Ordering::Less,
+                Some(PendingKey::Name(p, _)) => natural::compare(&self.st.dir(id).path, p) == Ordering::Less,
                 Some(PendingKey::Seq(s)) => *self.st.dir(id).seqpath < **s,
             },
         }
@@ -853,7 +866,7 @@ impl Collection {
     /// (its drive is not connected, say): what `from` goes by.  None in an
     /// order that a path alone has no place in.
     pub fn place(&self, path: &Path) -> Option<usize> {
-        let (dir, name) = (path.parent()?.to_str()?, path.file_name()?.to_str()?);
+        let (dir, name) = self.split(path)?;
         let (st, ix) = (&self.st, &self.index);
         match st.sort {
             Sort::Random => {
@@ -1118,6 +1131,37 @@ mod tests {
         assert!(c.is_settled(z));
         assert_eq!(names(&c), ["a2.jpg", "a10.jpg", "b.jpg", "x.jpg", "z.jpg"]);
         assert_eq!(c.pending_count(), 0);
+    }
+
+    /// A folder given, which joined the scan late and is left to the walk of
+    /// the one it is in: that has yet to read it.
+    #[test]
+    fn a_folder_left_to_another_is_waited_for() {
+        let mut c = Collection::for_folders(&["/r".into(), "/r/2020".into()], Sort::Name, 1);
+        c.apply(batch(0, "/r", &[0], &[], vec![sub(2, "/r/2020", &[0, 0]), sub(3, "/r/2021", &[0, 1])]));
+        c.apply(batch(1, "/r/2020", &[1], &[], vec![]));
+        c.apply(batch(3, "/r/2021", &[0, 1], &["b.jpg"], vec![]));
+        assert_eq!(c.start_item(0xff), None);
+        c.apply(batch(2, "/r/2020", &[0, 0], &["a.jpg"], vec![]));
+        assert_eq!(c.start_item(0xff).map(|id| c.name(id)), Some("a.jpg"));
+    }
+
+    /// The lines of a list are as `find .` writes them.
+    #[test]
+    fn a_list_s_file_is_found_by_its_line() {
+        for sort in [Sort::Name, Sort::Random] {
+            let mut c = Collection::for_list(sort, 1);
+            let early = c.preregister(Path::new("/l/./c.jpg"), 0);
+            c.apply(lines(&["/l/./b.jpg", "/l/./a.jpg", "/l/./c.jpg", "/l/./sub/d.jpg"]));
+            c.apply(Msg::Done);
+            assert_eq!(c.count(0xff), 4);
+            for name in ["a.jpg", "b.jpg", "c.jpg", "sub/d.jpg"] {
+                let path = Path::new("/l/.").join(name);
+                let found = c.from(c.place(&path).unwrap(), 0xff).unwrap();
+                assert_eq!(c.path(found), path);
+                assert!(name != "c.jpg" || early == Some(found));
+            }
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::source::{self, Target};
+use crate::drives::{ANSWER, Answers, ask};
 use crate::roots::{Roots, in_short, name_of};
 use crate::store::SourceKind;
 
@@ -19,10 +20,11 @@ struct Choice {
 
 /// What `paths` could play, the best first: all the folders among them
 /// together, from a picture given that lies in one, then each other file or
-/// list.  And those that cannot play, with why.
+/// list.  And those that cannot play, with why.  What they are is known in
+/// time to look inside them by `deadline` (see `playing`).
 fn choices(paths: &[PathBuf], deadline: Instant) -> (Vec<Choice>, Vec<(PathBuf, String)>) {
     let (mut folders, mut others, mut cannot) = (Vec::new(), Vec::new(), Vec::new());
-    for (path, what) in paths.iter().zip(source::classify_all(paths, deadline)) {
+    for (path, what) in paths.iter().zip(source::classify_all(paths, deadline - ANSWER)) {
         match what {
             Ok(target) => {
                 let list = if target.is_folder() { &mut folders } else { &mut others };
@@ -40,6 +42,29 @@ fn choices(paths: &[PathBuf], deadline: Instant) -> (Vec<Choice>, Vec<(PathBuf, 
         others.insert(0, Choice { target: Target { source: all, kind: SourceKind::Folder, start_file }, paths });
     }
     (others, cannot)
+}
+
+/// Whether each of `choices` is known by `deadline` to play (see
+/// `source::plays`): looked into at once, so that one whose drive does not
+/// answer holds up no other.
+fn playing(choices: &[Choice], deadline: Instant) -> Answers<bool> {
+    ask(choices.iter().map(|c| {
+        let target = c.target.clone();
+        move || source::plays(&target, deadline)
+    }))
+}
+
+/// The first of `choices` known by `deadline` to play.
+fn first_playing(choices: &[Choice], deadline: Instant) -> Option<usize> {
+    let mut known = vec![None; choices.len()];
+    for (i, plays) in playing(choices, deadline).by(deadline) {
+        known[i] = Some(plays);
+        // Those before it do not, for sure: no need to know the others.
+        if let Some(at) = known.iter().position(|k| *k != Some(false)).filter(|&at| known[at].is_some()) {
+            return Some(at);
+        }
+    }
+    known.iter().position(|k| *k == Some(true))
 }
 
 /// The folders among `paths`, and the names of the rest.
@@ -90,7 +115,7 @@ pub fn first_playable(paths: &[PathBuf]) -> Result<(Target, Option<String>), Str
     // this in all.
     let deadline = Instant::now() + source::AVAILABLE_WAIT;
     let (mut choices, cannot) = choices(paths, deadline);
-    let plays = if choices.len() == 1 { Some(0) } else { choices.iter().position(|c| source::plays(&c.target, deadline)) };
+    let plays = if choices.len() == 1 { Some(0) } else { first_playing(&choices, deadline) };
     if choices.is_empty() {
         return Err(cannot.into_iter().next().map_or_else(|| "Nothing to open".into(), |(_, why)| why));
     }
@@ -167,8 +192,9 @@ impl Burst {
         // Looking at them, and inside lists and folders, takes no longer than
         // this in all.
         let deadline = Instant::now() + source::AVAILABLE_WAIT;
-        let own = || source::classify_all(&self.paths, deadline).into_iter().flatten().any(|t| source::plays(&t, deadline));
-        let mut plays = self.plays.unwrap_or_else(own);
+        let own = self.paths.clone();
+        let own = move || playing(&choices(&own, deadline).0, deadline).by(deadline).any(|(_, plays)| plays);
+        let own = ask(self.plays.is_none().then_some(own));
         let mut screen = on_screen.map(|s| self.keys(s));
         let (mut open, noted) = (None, self.left.len());
         let (before, mut seen) = (self.paths.len(), self.keys(&self.paths));
@@ -180,9 +206,12 @@ impl Burst {
         }
         let (choices, cannot) = choices(&self.paths[before..], deadline);
         self.left.cannot.extend(cannot.iter().map(|(path, _)| name_of(path)));
-        for Choice { target, paths } in choices {
+        let mut known = vec![false; choices.len()];
+        playing(&choices, deadline).by(deadline).for_each(|(i, plays)| known[i] = plays);
+        let mut plays = self.plays.unwrap_or_else(|| own.by(deadline).any(|(_, plays)| plays));
+        for (Choice { target, paths }, known) in choices.into_iter().zip(known) {
             let names = paths.iter().map(|p| name_of(p));
-            if !source::plays(&target, deadline) {
+            if !known {
                 self.left.cannot.extend(names);
                 continue;
             }
@@ -255,6 +284,20 @@ mod tests {
             let a = b.arrive(self.start + Duration::from_millis(ms), paths, on_screen.as_ref());
             (a.open.map(|t| t.source), a.note)
         }
+    }
+
+    /// Nothing says what is in it: a list that cannot be read to its end.
+    #[cfg(unix)]
+    #[test]
+    fn one_that_does_not_answer_holds_up_no_other() {
+        let h = Handing::new();
+        assert!(std::process::Command::new("mkfifo").arg(h.at("silent.txt")).status().unwrap().success());
+        let paths = ["silent.txt", "photos.txt"].map(|n| h.at(n));
+        let (t, note) = first_playable(&paths).unwrap();
+        assert_eq!((&t.source[0], note), (&h.at("photos.txt"), Some("Can't play silent.txt".into())));
+        // Nor handed over, or as the window's own.
+        let mut b = h.burst(&["silent.txt"]);
+        assert_eq!(h.arrive(&mut b, 100, &["silent.txt", "photos.txt"], None).0, Some(h.at("photos.txt")));
     }
 
     fn not_opened(names: &str) -> Option<String> {

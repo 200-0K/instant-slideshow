@@ -20,6 +20,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -280,7 +281,7 @@ fn queue_roots(sh: &Shared) {
     let asked = ask(sh.roots.iter().cloned().map(|root| move || real_path(&root)));
     let mut soon: Vec<_> = asked.by(Instant::now() + ANSWER).map(|(i, real)| (real, i)).collect();
     // A folder comes before those in it, which are left to it.
-    soon.sort();
+    soon.sort_by(|(a, i), (b, j)| a.as_ref().ok().cmp(&b.as_ref().ok()).then(i.cmp(j)));
     queue(sh, root_jobs(sh, soon));
     for (i, real) in asked.rest() {
         if sh.cancel.load(Ordering::Acquire) {
@@ -298,26 +299,44 @@ fn root_job(sh: &Shared, i: usize) -> Job {
 
 /// The jobs for `roots`, by their real paths, but for those that the walk of
 /// another reaches: every file is listed once.
-fn root_jobs(sh: &Shared, roots: impl IntoIterator<Item = (Option<PathBuf>, usize)>) -> Vec<Job> {
+fn root_jobs(sh: &Shared, roots: impl IntoIterator<Item = (io::Result<PathBuf>, usize)>) -> Vec<Job> {
     let mut links = sh.links.lock().expect("scan links poisoned");
     let mut jobs = Vec::new();
     for (real, i) in roots {
         let job = root_job(sh, i);
-        // One that is not there is read all the same, to say so.
-        if real.as_ref().is_none_or(|real| sh.claim(&mut links, &sh.roots[i], real)) {
-            links.roots[i] = real;
-            jobs.push(job);
-        } else {
-            send_batch(sh, &job, 0, Vec::new(), Vec::new(), true);
+        match real {
+            Ok(real) if sh.claim(&mut links, &sh.roots[i], &real) => {
+                links.roots[i] = Some(real);
+                jobs.push(job);
+            }
+            Ok(_) => send_batch(sh, &job, 0, Vec::new(), Vec::new(), true),
+            Err(e) => unreadable(sh, &job, &e),
         }
     }
     jobs
 }
 
-/// The real path of a folder, or its path as it is where the drive knows no
-/// other (some virtual ones); None if it is not there.
-fn real_path(folder: &Path) -> Option<PathBuf> {
-    fs::canonicalize(folder).ok().or_else(|| fs::read_dir(folder).is_ok().then(|| folder.to_path_buf()))
+/// The real path of a folder, or its path as it is where the drive tells no
+/// other (some virtual ones); an error if it is not there.
+fn real_path(folder: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(folder) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Ok(folder.to_path_buf()),
+        real => real,
+    }
+}
+
+/// The folder of `job` cannot be read: `e` is why.
+fn unreadable(sh: &Shared, job: &Job, e: &io::Error) {
+    let path = PathBuf::from(&*job.path);
+    if job.seqpath.len() == 1 {
+        sh.feed.send(Msg::Missing(Missing { path, found: e.kind() != io::ErrorKind::NotFound }));
+        sh.missing.lock().expect("scan failures poisoned").push(format!("Cannot read {}: {e}", job.path));
+    } else {
+        sh.feed.send(Msg::Unreadable(path));
+    }
+    // Its (empty) last batch marks it read: until then, nothing that sorts
+    // after it would count as settled.
+    send_batch(sh, job, 0, Vec::new(), Vec::new(), true);
 }
 
 fn worker(sh: &Shared) {
@@ -385,7 +404,7 @@ enum Skip {
 /// `meta` gives the entry's own metadata, not its link target's; it is only
 /// asked for where attributes exist.
 #[cfg(windows)]
-fn skip_by_attributes(meta: impl FnOnce() -> std::io::Result<fs::Metadata>, opts: &ScanOptions) -> Option<Skip> {
+fn skip_by_attributes(meta: impl FnOnce() -> io::Result<fs::Metadata>, opts: &ScanOptions) -> Option<Skip> {
     use std::os::windows::fs::MetadataExt;
     const HIDDEN: u32 = 0x2;
     const SYSTEM: u32 = 0x4;
@@ -398,7 +417,7 @@ fn skip_by_attributes(meta: impl FnOnce() -> std::io::Result<fs::Metadata>, opts
 }
 
 #[cfg(not(windows))]
-fn skip_by_attributes(_: impl FnOnce() -> std::io::Result<fs::Metadata>, _: &ScanOptions) -> Option<Skip> {
+fn skip_by_attributes(_: impl FnOnce() -> io::Result<fs::Metadata>, _: &ScanOptions) -> Option<Skip> {
     None
 }
 
@@ -470,16 +489,7 @@ fn read_folder(sh: &Shared, job: &Job) -> Vec<Job> {
     let rd = match fs::read_dir(&*job.path) {
         Ok(rd) => rd,
         Err(e) => {
-            if job.seqpath.len() == 1 {
-                let path = PathBuf::from(&*job.path);
-                sh.feed.send(Msg::Missing(Missing { path, found: e.kind() != std::io::ErrorKind::NotFound }));
-                sh.missing.lock().expect("scan failures poisoned").push(format!("Cannot read {}: {e}", job.path));
-            } else {
-                sh.feed.send(Msg::Unreadable(PathBuf::from(&*job.path)));
-            }
-            // Its (empty) last batch marks it read: until then, nothing that
-            // sorts after it would count as settled.
-            send_batch(sh, job, 0, Vec::new(), Vec::new(), true);
+            unreadable(sh, job, &e);
             return Vec::new();
         }
     };

@@ -2,6 +2,7 @@
 //! (whose folder becomes the slideshow, starting at that file).
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::collection::listfile::{self, ListRead};
@@ -19,6 +20,7 @@ use crate::store::{Session, Settings, SourceKind, State};
 pub(crate) const AVAILABLE_WAIT: Duration = Duration::from_millis(1500);
 
 /// Folders or a list to play, and the file to start at, if any.
+#[derive(Clone)]
 pub struct Target {
     pub source: Roots,
     pub kind: SourceKind,
@@ -32,24 +34,50 @@ impl Target {
     }
 }
 
-/// Work out what `path` is: for a Windows shortcut, what it points to.
-pub fn classify(path: &Path) -> Result<Target, String> {
+/// The path to open for `path`: for a Windows shortcut, what it points to.
+fn leads_to(path: &Path) -> PathBuf {
     #[cfg(windows)]
-    let path = &shortcut_target(path).unwrap_or_else(|| path.to_path_buf());
-    let path = lexical(path);
+    if let Some(target) = shortcut_target(path) {
+        return lexical(&target);
+    }
+    lexical(path)
+}
+
+fn is_shortcut(path: &Path) -> bool {
+    cfg!(windows) && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+}
+
+/// What `path` is, as its drive says.
+fn look_at(path: PathBuf) -> Result<Target, String> {
     let meta = std::fs::metadata(&path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     if meta.is_dir() { Ok(folder(path)) } else { file(path) }
 }
 
-/// What each of `paths` is, as `classify` says.  One whose drive has not
-/// said by `deadline` is what its name says: the scan tells what is there.
+/// What each of `paths` is.  One whose drive has not said by `deadline` is
+/// what its name says: the scan tells what is there.
 pub fn classify_all(paths: &[PathBuf], deadline: Instant) -> Vec<Result<Target, String>> {
+    classify_by(paths, deadline, look_at)
+}
+
+fn classify_by(paths: &[PathBuf], deadline: Instant, look_at: fn(PathBuf) -> Result<Target, String>) -> Vec<Result<Target, String>> {
+    // Known first: a shortcut and what it points to are often on two drives.
+    let leads: Arc<[OnceLock<PathBuf>]> = paths.iter().map(|_| OnceLock::new()).collect();
+    let asks = paths.iter().cloned().enumerate().map(|(i, path)| {
+        let leads = leads.clone();
+        move || look_at(leads[i].get_or_init(|| leads_to(&path)).clone())
+    });
     let mut all: Vec<_> = paths.iter().map(|_| None).collect();
-    for (i, what) in ask(paths.iter().cloned().map(|path| move || classify(&path))).by(deadline) {
+    for (i, what) in ask(asks).by(deadline) {
         all[i] = Some(what);
     }
-    let by_name = |path: &PathBuf| Ok(file(lexical(path)).unwrap_or_else(|_| folder(lexical(path))));
-    all.into_iter().zip(paths).map(|(what, path)| what.unwrap_or_else(|| by_name(path))).collect()
+    let by_name = |i: usize| match leads[i].get() {
+        None if is_shortcut(&paths[i]) => Err(format!("Cannot open {}: its drive does not answer", paths[i].display())),
+        to => {
+            let path = to.cloned().unwrap_or_else(|| lexical(&paths[i]));
+            Ok(file(path.clone()).unwrap_or_else(|_| folder(path)))
+        }
+    };
+    all.into_iter().enumerate().map(|(i, what)| what.unwrap_or_else(|| by_name(i))).collect()
 }
 
 fn folder(path: PathBuf) -> Target {
@@ -143,7 +171,7 @@ fn shortcut_target(path: &Path) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows::core::{Interface, PCWSTR};
 
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+    if !is_shortcut(path) {
         return None;
     }
     let link: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -344,11 +372,36 @@ pub fn open(session: &Session, start: Option<StartFile>, settings: &Settings, wa
 mod tests {
     use super::*;
 
+    fn classify(path: &Path) -> Result<Target, String> {
+        look_at(leads_to(path))
+    }
+
     #[test]
     fn dots_in_paths_are_worked_out() {
-        assert_eq!(lexical(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
-        assert_eq!(lexical(Path::new("/a/..")), PathBuf::from("/"));
-        assert_eq!(lexical(Path::new("/..")), PathBuf::from("/"));
+        // On Windows, on the drive in use.
+        let whole = |path: &str| std::path::absolute(path).unwrap();
+        assert_eq!(lexical(Path::new("/a/b/../c/./d")), whole("/a/c/d"));
+        assert_eq!(lexical(Path::new("/a/..")), whole("/"));
+        assert_eq!(lexical(Path::new("/..")), whole("/"));
+        assert_eq!(lexical(Path::new("d/../e")), whole("e"));
+    }
+
+    /// What `paths` are if their drives say nothing.
+    fn unanswered(paths: &[PathBuf]) -> Vec<Result<Target, String>> {
+        classify_by(paths, Instant::now() + Duration::from_secs(2), |_| {
+            std::thread::sleep(Duration::from_secs(60));
+            Err("too late".into())
+        })
+    }
+
+    #[test]
+    fn what_does_not_answer_is_what_its_name_says() {
+        let paths = ["/nas/Trip", "/nas/Trip/a.jpg", "/nas/best.m3u"].map(|p| std::path::absolute(p).unwrap());
+        let all: Vec<_> =
+            unanswered(&paths).into_iter().map(|what| what.unwrap()).map(|t| (t.kind, t.source[0].clone(), t.start_file)).collect();
+        let [trip, a, best] = paths;
+        let wanted = [(SourceKind::Folder, trip.clone(), None), (SourceKind::Folder, trip, Some(a)), (SourceKind::List, best, None)];
+        assert_eq!(all, wanted);
     }
 
     #[cfg(windows)]
@@ -375,6 +428,9 @@ mod tests {
         // The temporary folder may be spelled in 8.3 names, the target not.
         assert_eq!(t.source[0].canonicalize().unwrap(), photos.canonicalize().unwrap());
         assert_eq!(t.kind, SourceKind::Folder);
+        // Its target's drive does not answer: still the target, not the link.
+        let t = unanswered(std::slice::from_ref(&lnk)).remove(0).unwrap();
+        assert!(t.is_folder() && t.source[0].ends_with("Photos"));
         // Not a shortcut: left as it is.
         assert_eq!(shortcut_target(&dir.path().join("Photos")), None);
     }
