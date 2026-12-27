@@ -317,12 +317,10 @@ fn root_jobs(sh: &Shared, roots: impl IntoIterator<Item = (io::Result<PathBuf>, 
 }
 
 /// The real path of a folder, or its path as it is where the drive tells no
-/// other (some virtual ones); an error if it is not there.
+/// other: some virtual ones do not, and Windows then says "not found" of a
+/// folder that is there.  An error if it is not.
 fn real_path(folder: &Path) -> io::Result<PathBuf> {
-    match fs::canonicalize(folder) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Ok(folder.to_path_buf()),
-        real => real,
-    }
+    fs::canonicalize(folder).or_else(|_| fs::metadata(folder).map(|_| folder.to_path_buf()))
 }
 
 /// The folder of `job` cannot be read: `e` is why.
@@ -921,6 +919,29 @@ mod tests {
     }
 
     /// The others play without a folder that is not there.
+    /// As on a Windows drive without a letter of its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_whose_real_path_cannot_be_told_is_there_all_the_same() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        // Linux leads to a deleted folder that is still open, by a path that
+        // names none.
+        let gone = dir.path().join("gone");
+        fs::create_dir(&gone).unwrap();
+        let open = fs::File::open(&gone).unwrap();
+        fs::remove_dir(&gone).unwrap();
+        let folder = PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), open.as_raw_fd()));
+        assert_eq!(fs::canonicalize(&folder).unwrap_err().kind(), io::ErrorKind::NotFound);
+
+        assert_eq!(real_path(&folder).unwrap(), folder);
+        assert_eq!(real_path(&gone).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let roots = [folder, dir.path().to_path_buf()];
+        let c = run_all(&roots, ScanOptions::new(Sort::Name, true));
+        assert_eq!((&c.stats.missing[..], c.is_empty()), (&[][..], false));
+    }
+
     #[test]
     fn a_missing_folder_leaves_the_others_playing() {
         let dir = tempfile::tempdir().unwrap();
