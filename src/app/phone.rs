@@ -125,6 +125,13 @@ impl Phone {
         self.panel.take().is_some_and(|p| p.paused) && go_on
     }
 
+    /// See `PhoneView::folders_changed`.
+    pub fn folders_changed(&self, before: &Roots, now: &Roots) {
+        if let Some(v) = &self.view {
+            v.folders_changed(before, now);
+        }
+    }
+
     pub fn turn_off(&self) {
         if let Some(v) = &self.view {
             v.turn_off();

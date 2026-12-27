@@ -3,7 +3,7 @@
 //! One slideshow, of all the folders among them, and a note about what it
 //! leaves out.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::source::{self, Target};
@@ -20,10 +20,10 @@ struct Choice {
 /// What `paths` could play, the best first: all the folders among them
 /// together, from a picture given that lies in one, then each other file or
 /// list.  And those that cannot play, with why.
-fn choices(paths: &[PathBuf]) -> (Vec<Choice>, Vec<(PathBuf, String)>) {
+fn choices(paths: &[PathBuf], deadline: Instant) -> (Vec<Choice>, Vec<(PathBuf, String)>) {
     let (mut folders, mut others, mut cannot) = (Vec::new(), Vec::new(), Vec::new());
-    for path in paths {
-        match source::classify(path) {
+    for (path, what) in paths.iter().zip(source::classify_all(paths, deadline)) {
+        match what {
             Ok(target) => {
                 let list = if target.is_folder() { &mut folders } else { &mut others };
                 list.push(Choice { target, paths: vec![path.clone()] });
@@ -45,8 +45,8 @@ fn choices(paths: &[PathBuf]) -> (Vec<Choice>, Vec<(PathBuf, String)>) {
 /// The folders among `paths`, and the names of the rest.
 pub(super) fn folders(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
     let (mut folders, mut others) = (Vec::new(), Vec::new());
-    for path in paths {
-        match source::classify(path) {
+    for (path, what) in paths.iter().zip(source::classify_all(paths, Instant::now() + source::AVAILABLE_WAIT)) {
+        match what {
             Ok(t) if t.is_folder() => folders.extend_from_slice(&t.source),
             _ => others.push(name_of(path)),
         }
@@ -86,9 +86,10 @@ impl Left {
 /// at all, with a note about those left out.  Failing that, why the first
 /// cannot.
 pub fn first_playable(paths: &[PathBuf]) -> Result<(Target, Option<String>), String> {
-    let (mut choices, cannot) = choices(paths);
-    // Looking inside lists and folders takes no longer than this in all.
+    // Looking at them, and inside lists and folders, takes no longer than
+    // this in all.
     let deadline = Instant::now() + source::AVAILABLE_WAIT;
+    let (mut choices, cannot) = choices(paths, deadline);
     let plays = if choices.len() == 1 { Some(0) } else { choices.iter().position(|c| source::plays(&c.target, deadline)) };
     if choices.is_empty() {
         return Err(cannot.into_iter().next().map_or_else(|| "Nothing to open".into(), |(_, why)| why));
@@ -163,10 +164,11 @@ impl Burst {
             *self = Burst { last: at, paths: Vec::new(), plays: Some(false), left: Left::default(), key: self.key };
         }
         self.last = self.last.max(at);
-        // Looking inside lists and folders takes no longer than this in all.
+        // Looking at them, and inside lists and folders, takes no longer than
+        // this in all.
         let deadline = Instant::now() + source::AVAILABLE_WAIT;
-        let playable = |path: &Path| source::classify(path).is_ok_and(|t| source::plays(&t, deadline));
-        let mut plays = self.plays.unwrap_or_else(|| self.paths.iter().any(|p| playable(p)));
+        let own = || source::classify_all(&self.paths, deadline).into_iter().flatten().any(|t| source::plays(&t, deadline));
+        let mut plays = self.plays.unwrap_or_else(own);
         let mut screen = on_screen.map(|s| self.keys(s));
         let (mut open, noted) = (None, self.left.len());
         let (before, mut seen) = (self.paths.len(), self.keys(&self.paths));
@@ -176,7 +178,7 @@ impl Burst {
                 self.paths.push(path);
             }
         }
-        let (choices, cannot) = choices(&self.paths[before..]);
+        let (choices, cannot) = choices(&self.paths[before..], deadline);
         self.left.cannot.extend(cannot.iter().map(|(path, _)| name_of(path)));
         for Choice { target, paths } in choices {
             let names = paths.iter().map(|p| name_of(p));
@@ -185,7 +187,10 @@ impl Burst {
                 continue;
             }
             let source = self.keys(&target.source);
-            if screen.as_ref() == Some(&source) {
+            // A picture on its own is of the slideshow on screen if its
+            // folder is one of those playing.
+            let one = target.start_file.is_some() && names.len() == 1;
+            if screen.as_ref().is_some_and(|on| *on == source || one && source.iter().all(|folder| on.contains(folder))) {
                 plays = true;
             } else if !plays {
                 plays = true;
@@ -368,5 +373,9 @@ mod tests {
         assert_eq!(h.arrive_on(&mut b, 100, &["y", "x"], set(&["x", "y"])), (None, None));
         assert_eq!(h.arrive_on(&mut b, 1000, &["y", "x"], set(&["x", "y"])), (None, None));
         assert_eq!(h.arrive_on(&mut b, 2000, &["y", "x"], set(&["x"])), (set(&["x", "y"]), None));
+        // So is a picture in one of them; not one of them by itself.
+        assert_eq!(h.arrive_on(&mut b, 2100, &["x/c.png"], set(&["x", "y"])), (None, None));
+        assert_eq!(h.arrive_on(&mut b, 3000, &["y/d.png"], set(&["x", "y"])), (None, None));
+        assert_eq!(h.arrive_on(&mut b, 4000, &["y"], set(&["x", "y"])), (set(&["y"]), None));
     }
 }

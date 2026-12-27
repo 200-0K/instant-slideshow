@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::collection::listfile::{self, ListRead};
 use crate::collection::scan::{self, Inbox, Scan, ScanOptions};
 use crate::collection::{Collection, Sort, modified_ns};
-use crate::drives::{answers, within};
+use crate::drives::{ask, within};
 use crate::media::format::{ALL_CATEGORIES, Format};
 use crate::media::loader::Wake;
 use crate::roots::Roots;
@@ -36,11 +36,28 @@ impl Target {
 pub fn classify(path: &Path) -> Result<Target, String> {
     #[cfg(windows)]
     let path = &shortcut_target(path).unwrap_or_else(|| path.to_path_buf());
-    let path = lexical(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+    let path = lexical(path);
     let meta = std::fs::metadata(&path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-    if meta.is_dir() {
-        return Ok(Target { source: path.into(), kind: SourceKind::Folder, start_file: None });
+    if meta.is_dir() { Ok(folder(path)) } else { file(path) }
+}
+
+/// What each of `paths` is, as `classify` says.  One whose drive has not
+/// said by `deadline` is what its name says: the scan tells what is there.
+pub fn classify_all(paths: &[PathBuf], deadline: Instant) -> Vec<Result<Target, String>> {
+    let mut all: Vec<_> = paths.iter().map(|_| None).collect();
+    for (i, what) in ask(paths.iter().cloned().map(|path| move || classify(&path))).by(deadline) {
+        all[i] = Some(what);
     }
+    let by_name = |path: &PathBuf| Ok(file(lexical(path)).unwrap_or_else(|_| folder(lexical(path))));
+    all.into_iter().zip(paths).map(|(what, path)| what.unwrap_or_else(|| by_name(path))).collect()
+}
+
+fn folder(path: PathBuf) -> Target {
+    Target { source: path.into(), kind: SourceKind::Folder, start_file: None }
+}
+
+/// What a file plays, by its name.
+fn file(path: PathBuf) -> Result<Target, String> {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     if name.ends_with(".txt") || name.ends_with(".m3u") || name.ends_with(".m3u8") {
         return Ok(Target { source: path.into(), kind: SourceKind::List, start_file: None });
@@ -69,7 +86,7 @@ pub fn plays(t: &Target, deadline: Instant) -> bool {
         SourceKind::List => list_plays,
         SourceKind::Folder => folder_plays,
     };
-    answers(t.source.iter().cloned().map(|path| move || look(&path, deadline)), deadline).any(|(_, plays)| plays)
+    ask(t.source.iter().cloned().map(|path| move || look(&path, deadline))).by(deadline).any(|(_, plays)| plays)
 }
 
 fn list_plays(list: &Path, deadline: Instant) -> bool {
@@ -148,13 +165,13 @@ fn shortcut_target(path: &Path) -> Option<PathBuf> {
     (len > 0).then(|| PathBuf::from(OsString::from_wide(&target[..len])))
 }
 
-/// `path` with "." and ".." worked out from the text, as `absolute` does
-/// on Windows but not elsewhere: "Trip/.." is the session of the folder
-/// above Trip.  Symbolic links stay, so a folder opened through one keeps
-/// its sessions.
+/// `path` made absolute, with "." and ".." worked out from the text, as
+/// `absolute` does on Windows but not elsewhere: "Trip/.." is the session of
+/// the folder above Trip.  Symbolic links stay, so a folder opened through
+/// one keeps its sessions.
 fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for c in path.components() {
+    for c in std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).components() {
         match c {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -176,7 +193,7 @@ pub fn check(session: &Session) -> Result<Option<StartFile>, String> {
     let deadline = Instant::now() + AVAILABLE_WAIT;
     let asks = session.source.iter().cloned().map(|path| move || std::fs::metadata(path).map(|_| ()));
     let mut cannot = Vec::new();
-    for (i, there) in answers(asks, deadline) {
+    for (i, there) in ask(asks).by(deadline) {
         let path = session.source[i].display();
         cannot.push(match there {
             Ok(()) => return Ok(start_by(session, deadline)),
@@ -207,7 +224,7 @@ pub fn start_file(session: &Session) -> Option<StartFile> {
 /// The file `session` starts at, unless its folders no longer hold it: one
 /// that left with a folder only marks the place.
 fn in_it(session: &Session) -> Option<PathBuf> {
-    session.last_path.clone().filter(|path| session.kind == SourceKind::List || session.holds(path))
+    session.last_path.clone().filter(|path| session.holds(path))
 }
 
 fn start_at(path: PathBuf) -> Option<StartFile> {
@@ -216,8 +233,8 @@ fn start_at(path: PathBuf) -> Option<StartFile> {
 }
 
 /// `start_file`, if the drive says within AVAILABLE_WAIT.  Without it the
-/// slideshow starts at the saved position's number once the scan has
-/// counted that far.
+/// slideshow starts at its place in the order once the scan has got that far
+/// (see `Viewer::try_start`).
 pub fn start(session: &Session) -> Option<StartFile> {
     start_by(session, Instant::now() + AVAILABLE_WAIT)
 }

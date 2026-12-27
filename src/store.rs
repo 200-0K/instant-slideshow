@@ -166,7 +166,7 @@ impl Session {
 
     /// Whether the slideshow's folders hold the file `path`.
     pub fn holds(&self, path: &Path) -> bool {
-        self.source.holding(path, self.recursive).next().is_some()
+        self.kind == SourceKind::List || self.source.holding(path, self.recursive).next().is_some()
     }
 
     pub fn name(&self) -> String {
@@ -370,14 +370,6 @@ impl State {
 
     pub fn find_mut(&mut self, source: &Roots, sort: Sort) -> Option<&mut Session> {
         self.recents.iter_mut().find(|s| s.same_as(source, sort))
-    }
-
-    /// The session for `source` in `sort`, or without one, its most recent.
-    pub fn find_any(&self, source: &Roots, sort: Option<Sort>) -> Option<&Session> {
-        match sort {
-            Some(sort) => self.find(source, sort),
-            None => self.recents.iter().find(|s| s.source.same(source)),
-        }
     }
 
     /// Save a slideshow's progress into the listed session, as the most

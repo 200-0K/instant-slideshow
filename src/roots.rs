@@ -1,5 +1,6 @@
 //! What a slideshow plays: one folder, several folders, or one list file.
 
+use std::collections::HashSet;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
@@ -20,13 +21,9 @@ const BETWEEN: char = '\0';
 impl Roots {
     /// The folders `paths`; None without any.
     pub fn of(paths: impl IntoIterator<Item = PathBuf>) -> Option<Roots> {
-        let mut keyed: Vec<(String, PathBuf)> = Vec::new();
-        for path in paths {
-            let key = key_of(&path);
-            if keyed.iter().all(|(k, _)| *k != key) {
-                keyed.push((key, path));
-            }
-        }
+        let mut seen = HashSet::new();
+        let keyed = paths.into_iter().map(|path| (key_of(&path), path));
+        let mut keyed: Vec<(String, PathBuf)> = keyed.filter(|(key, _)| seen.insert(key.clone())).collect();
         // By what they are matched by, so that no spelling of a folder
         // moves it.
         keyed.sort_by(|(a, _), (b, _)| natural::compare(a, b));
@@ -47,7 +44,13 @@ impl Roots {
     /// What tells them from others: the same for the same folders, however
     /// each is spelled (see `path_key`).
     pub fn key(&self) -> String {
-        let keys: Vec<String> = self.0.iter().map(|r| key_of(r)).collect();
+        Roots::key_of_text(&self.to_text())
+    }
+
+    /// The `key` of the folders whose text this is (see `to_text`), without
+    /// making anything of a text that may be of none.
+    pub fn key_of_text(text: &str) -> String {
+        let keys: Vec<String> = text.split(BETWEEN).map(path_key).collect();
         keys.join(&BETWEEN.to_string())
     }
 
@@ -202,6 +205,9 @@ mod tests {
         }
         assert_eq!(Roots::from_text(""), "".into());
         assert_eq!(Roots::from_text("\0/a\0\0"), "/a".into());
+        for r in [Roots::from("/a"), Roots::of(["/b/".into(), "/".into()]).unwrap()] {
+            assert_eq!(Roots::key_of_text(&r.to_text()), r.key());
+        }
     }
 
     #[test]

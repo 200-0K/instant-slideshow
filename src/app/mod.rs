@@ -41,7 +41,7 @@ use winit::window::{CursorIcon, Fullscreen, Icon, ResizeDirection, WindowAttribu
 
 use crate::collection::Sort;
 use crate::media::loader::Wake;
-use crate::roots::{Roots, in_short};
+use crate::roots::{Roots, in_short, name_of};
 use crate::store::{Session, Settings, SourceKind, State, Store, WindowPlace};
 
 use awake::Need;
@@ -593,12 +593,10 @@ impl App {
 
     /// Show a message over what is on screen.
     fn say(&mut self, note: String) {
-        match &mut self.screen {
-            Screen::Viewer(_) if self.folders.is_some() => {
-                self.folders.as_mut().expect("just seen").note = Some(note);
-            }
-            Screen::Viewer(v) => v.toast(note),
-            Screen::Picker => self.picker.error = Some(note),
+        match (&mut self.screen, &mut self.folders) {
+            (_, Some(panel)) => panel.note = Some(note),
+            (Screen::Viewer(v), None) => v.toast(note),
+            (Screen::Picker, None) => self.picker.error = Some(note),
         }
         self.redraw();
     }
@@ -645,9 +643,12 @@ impl App {
                 let dialog = rfd::FileDialog::new().set_title("Add folders to this slideshow");
                 self.pick(dialog, rfd::FileDialog::pick_folders, |folders| Cmd::Folders(Ask::Add { to: playing, folders }));
             }
-            // Another slideshow may have come on screen meanwhile.
-            Ask::Add { to, folders } if to.same(&playing) => self.change_folders(&playing, playing.with(folders)),
-            Ask::Add { .. } => {}
+            // The panel may have changed the folders meanwhile, and like those
+            // dropped on it, they are for what it shows.
+            Ask::Add { to, folders } if self.folders.is_some() || to.same(&playing) => {
+                self.change_folders(&playing, playing.with(folders));
+            }
+            Ask::Add { to, .. } => self.say(format!("Nothing was added: {} is not playing any more", to.name())),
             Ask::Remove(folder) => {
                 if let Some(rest) = playing.without(&folder) {
                     self.change_folders(&playing, rest);
@@ -677,6 +678,9 @@ impl App {
         self.reload_recents();
         let Screen::Viewer(v) = &self.screen else { return };
         let s = v.refit(|s| s.set_folders(folders));
+        if playing.len() > 1 {
+            self.phone.folders_changed(playing, &s.source);
+        }
         self.state.change_folders(playing, s.clone());
         let (before, now) = (playing.clone(), s.clone());
         self.saver.save(move |st| st.change_folders(&before, now));
@@ -747,7 +751,7 @@ impl App {
             .set_title("Delete permanently?")
             .set_description(format!(
                 "{} cannot go to the Recycle Bin: {}.\n\nDelete it permanently? This cannot be undone.",
-                viewer::file_name(&path),
+                name_of(&path),
                 why
             ))
             .set_buttons(rfd::MessageButtons::YesNo);

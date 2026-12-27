@@ -112,20 +112,21 @@ again from what it understood: it keeps such a text as it is (a folder it does
 not find), while a list in its place would make it start the file afresh, and
 it would drop a field of its own. One folder is saved as it always was. One
 scan reads them all into one collection. It first asks for their real paths,
-together and for 0.5 s at most, and leaves a folder that another one's walk
-reaches, or that is another one by a different path, to that one, so every
-file is listed once. A folder that cannot be read is told of
-(`Msg::Missing`) and leaves the others playing; only when none can is the
-source gone. The place of a file that is not there still follows from its
-path by name and at random (`Collection::at_or_after`), so a slideshow
-continues beside it: its position alone would be off by the files its folder
-took along.
+all at once, and leaves a folder that another one's walk reaches, or that is
+another one by a different path, to that one, so every file is listed once.
+One whose drive takes more than 0.5 s to say joins when it does, and holds up
+no other. A folder that cannot be read is told of (`Msg::Missing`) and leaves
+the others playing; only when none can is the source gone. The place of a
+file that is not there still follows from its path by name and at random
+(`Collection::place`), so a slideshow continues beside it, once the scan has
+got that far: its position alone would be off by the files its folder took
+along.
 
-A new order, other folders or the subfolder setting builds the slideshow again, starting at the
-current file as at a saved position. The slide on screen is carried across
-(`Viewer::carry`, `Viewer::adopt`): its picture, animation or playing video
-(or why it cannot be shown), the pause, the slide timer and the zoom, so
-nothing blinks or starts over. While a video still opens, the picture held
+A new order, other folders or the subfolder setting builds the slideshow
+again, starting at the current file as at a saved position. The slide on
+screen is carried across (`Viewer::carry`, `Viewer::adopt`): its picture,
+animation or playing video (or why it cannot be shown), the pause, the slide
+timer and the zoom, so nothing blinks or starts over. While a video still opens, the picture held
 before it is carried too. Files that failed are carried by path and count
 again as the scan finds them.
 
@@ -366,7 +367,10 @@ window ends the old one in every other, and in `--serve` without a `--token`.
 
 - **Addressing.** Slides are addressed as session + position, and their
   pictures and videos as session + build + file id, never by path, so a URL
-  cannot name an arbitrary file.
+  cannot name an arbitrary file. A session's id holds its folders' paths, and
+  is only compared with those of the saved sessions. When the window changes a
+  slideshow's folders, the old id leads to the new ones for as long as the app
+  runs, so a phone that plays it goes on.
 - **Version check.** Each playlist has a `version` that changes whenever the
   position-to-file mapping changes, for example after a delete. A delete that
   carries a stale version gets 409, rather than trashing whatever now sits

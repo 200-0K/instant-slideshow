@@ -28,7 +28,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{DirBatch, FileEntry, Missing, Msg, NewDir, Sort, modified_ns, natural};
-use crate::drives::{ANSWER, answers};
+use crate::drives::{ANSWER, ask};
 use crate::media::format::Format;
 
 /// Files per message: big enough to amortise channel traffic, small enough
@@ -184,20 +184,21 @@ struct Shared {
     /// Why each folder of `roots` that cannot be read cannot.
     missing: Mutex<Vec<String>>,
     links: Mutex<Links>,
-    /// Whether `Links::skip` has anything in it, so that a tree without
-    /// links never takes the lock.
+    /// Whether `Links::skip` has anything in it, so that otherwise nothing
+    /// takes the lock.
     skipping: AtomicBool,
 }
 
 /// The linked folders a scan reads besides its roots (see `Shared::follow`).
 #[derive(Default)]
 struct Links {
-    /// The roots' real paths, as far as they are known.
+    /// The real paths of the roots being read, as far as they are known.
     roots: Vec<Option<PathBuf>>,
     /// Real paths of the linked folders followed.
     trees: Vec<PathBuf>,
-    /// Where a linked folder's walk would reach one of `trees` a second
-    /// time (as walked), to be left out there.
+    /// Where the walk of a linked folder, or of a root that joined late,
+    /// would reach one of `roots` or `trees` a second time (as walked), to
+    /// be left out there.
     skip: HashSet<PathBuf>,
 }
 
@@ -217,6 +218,11 @@ impl Drop for Scan {
 /// Read the folders `roots` into the collection made for them (see
 /// `Collection::for_folders`).
 pub fn scan_folders(roots: &[PathBuf], dir_ids: Arc<AtomicU32>, opts: ScanOptions, feed: Feed) -> Scan {
+    start(roots, dir_ids, opts, feed, queue_roots)
+}
+
+/// Start the workers, the first with `queue_roots`.
+fn start(roots: &[PathBuf], dir_ids: Arc<AtomicU32>, opts: ScanOptions, feed: Feed, queue_roots: fn(&Shared)) -> Scan {
     let threads = match roots.len() {
         1 => opts.threads.max(1),
         n => opts.threads.max((n + 1).min(MAX_THREADS)),
@@ -239,8 +245,8 @@ pub fn scan_folders(roots: &[PathBuf], dir_ids: Arc<AtomicU32>, opts: ScanOption
         let shared = shared.clone();
         let run = move || {
             if i == 0 {
-                let roots = queue_roots(&shared);
-                queue(&shared, roots);
+                queue_roots(&shared);
+                done_queueing(&shared);
             }
             worker(&shared);
         };
@@ -260,48 +266,65 @@ fn walk_key(sort: Sort, path: &str, seqpath: &[u32]) -> WalkKey {
     }
 }
 
-/// The jobs for the roots.  Several may lie in each other, or be the same
-/// one by different paths (a link, a drive letter for a network share): one
-/// that the walk of another reaches is left to that, so every file is
-/// listed once, and by the same path each time.
-fn queue_roots(sh: &Shared) -> Vec<Job> {
-    let n = sh.roots.len();
-    // On its own, only a link needs to know (see `Shared::follow`).
-    let real = if n > 1 { real_paths(&sh.roots) } else { vec![None] };
-    let read_by = |j: usize, i: usize| {
-        let (Some(other), Some(this)) = (&real[j], &real[i]) else { return false };
-        if other == this { j < i } else { sh.opts.recursive && sh.walk_reaches(other, this) }
-    };
+/// Queue the roots.  Several may lie in each other, or be the same one by
+/// different paths (a link, a drive letter for a network share), which only
+/// their drives can tell.  Those that say soon are looked at together, so
+/// that each file is listed by the same path every time; one whose drive
+/// takes longer (a hard disk that was asleep) joins when it says, and holds
+/// up no other.
+fn queue_roots(sh: &Shared) {
+    if sh.roots.len() == 1 {
+        // On its own, only a link needs to know (see `Shared::follow`).
+        return queue(sh, vec![root_job(sh, 0)]);
+    }
+    let asked = ask(sh.roots.iter().cloned().map(|root| move || real_path(&root)));
+    let mut soon: Vec<_> = asked.by(Instant::now() + ANSWER).map(|(i, real)| (real, i)).collect();
+    // A folder comes before those in it, which are left to it.
+    soon.sort();
+    queue(sh, root_jobs(sh, soon));
+    for (i, real) in asked.rest() {
+        if sh.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        queue(sh, root_jobs(sh, [(real, i)]));
+    }
+}
+
+fn root_job(sh: &Shared, i: usize) -> Job {
+    let path: Box<str> = sh.roots[i].to_string_lossy().into();
+    let seqpath: Box<[u32]> = Box::new([i as u32]);
+    Job { key: walk_key(sh.opts.sort, &path, &seqpath), id: i as u32, path, seqpath }
+}
+
+/// The jobs for `roots`, by their real paths, but for those that the walk of
+/// another reaches: every file is listed once.
+fn root_jobs(sh: &Shared, roots: impl IntoIterator<Item = (Option<PathBuf>, usize)>) -> Vec<Job> {
+    let mut links = sh.links.lock().expect("scan links poisoned");
     let mut jobs = Vec::new();
-    for (i, root) in sh.roots.iter().enumerate() {
-        let path: Box<str> = root.to_string_lossy().into();
-        let seqpath: Box<[u32]> = Box::new([i as u32]);
-        let job = Job { key: walk_key(sh.opts.sort, &path, &seqpath), id: i as u32, path, seqpath };
-        if (0..n).any(|j| j != i && read_by(j, i)) {
-            send_batch(sh, &job, 0, Vec::new(), Vec::new(), true);
-        } else {
+    for (real, i) in roots {
+        let job = root_job(sh, i);
+        // One that is not there is read all the same, to say so.
+        if real.as_ref().is_none_or(|real| sh.claim(&mut links, &sh.roots[i], real)) {
+            links.roots[i] = real;
             jobs.push(job);
+        } else {
+            send_batch(sh, &job, 0, Vec::new(), Vec::new(), true);
         }
     }
-    sh.links.lock().expect("scan links poisoned").roots = real;
     jobs
 }
 
-/// The real path of each of `roots`: none for one that is not there, or
-/// whose drive does not say in time.
-fn real_paths(roots: &[PathBuf]) -> Vec<Option<PathBuf>> {
-    let mut real = vec![None; roots.len()];
-    let asks = roots.iter().cloned().map(|root| move || fs::canonicalize(root).ok());
-    for (i, path) in answers(asks, Instant::now() + ANSWER) {
-        real[i] = path;
-    }
-    real
+/// The real path of a folder, or its path as it is where the drive knows no
+/// other (some virtual ones); None if it is not there.
+fn real_path(folder: &Path) -> Option<PathBuf> {
+    fs::canonicalize(folder).ok().or_else(|| fs::read_dir(folder).is_ok().then(|| folder.to_path_buf()))
 }
 
 fn worker(sh: &Shared) {
     while let Some(job) = next_job(sh) {
         let children = read_folder(sh, &job);
         queue(sh, children);
+        done_queueing(sh);
     }
     if sh.live_workers.fetch_sub(1, Ordering::AcqRel) == 1 && !sh.cancel.load(Ordering::Acquire) {
         let missing = std::mem::take(&mut *sh.missing.lock().expect("scan failures poisoned"));
@@ -311,10 +334,13 @@ fn worker(sh: &Shared) {
 
 /// Add what a busy worker found to the folders to read.
 fn queue(sh: &Shared, jobs: Vec<Job>) {
-    let mut q = sh.queue.lock().expect("scan queue poisoned");
-    q.heap.extend(jobs.into_iter().map(Reverse));
-    q.busy -= 1;
-    drop(q);
+    sh.queue.lock().expect("scan queue poisoned").heap.extend(jobs.into_iter().map(Reverse));
+    sh.ready.notify_all();
+}
+
+/// A busy worker has no more to add, for now.
+fn done_queueing(sh: &Shared) {
+    sh.queue.lock().expect("scan queue poisoned").busy -= 1;
     sh.ready.notify_all();
 }
 
@@ -378,29 +404,35 @@ fn skip_by_attributes(_: impl FnOnce() -> std::io::Result<fs::Metadata>, _: &Sca
 
 impl Shared {
     /// Whether to read the folder a link (or junction) in the walk of root
-    /// `home` leads to: not when the walk of a root or of a tree already
-    /// being read reaches it, or when it holds `home` (a loop).  A folder
-    /// that holds another root, or a tree followed earlier, is read, all but
-    /// that: every file is listed once, whichever link the scan reaches
-    /// first.
+    /// `home` leads to: not when it holds `home` (a loop), or is being read
+    /// already (see `claim`).
     fn follow(&self, link: &Path, home: usize) -> bool {
         let Ok(target) = fs::canonicalize(link) else { return false };
         let mut links = self.links.lock().expect("scan links poisoned");
-        let Links { roots, trees, skip } = &mut *links;
         let root = &self.roots[home];
-        if roots[home].get_or_insert_with(|| fs::canonicalize(root).unwrap_or_else(|_| root.clone())).starts_with(&target) {
+        if links.roots[home].get_or_insert_with(|| fs::canonicalize(root).unwrap_or_else(|_| root.clone())).starts_with(&target) {
             return false;
         }
-        let read = || roots.iter().flatten().chain(trees.iter());
-        if read().any(|t| self.walk_reaches(t, &target)) {
+        let claimed = self.claim(&mut links, link, &target);
+        if claimed {
+            links.trees.push(target);
+        }
+        claimed
+    }
+
+    /// Whether the walk may read the folder `path`, whose real path is
+    /// `real`: not if a walk already under way reaches it.  Folders inside it
+    /// that are being read already are left out of its walk.
+    fn claim(&self, links: &mut Links, path: &Path, real: &Path) -> bool {
+        let read = || links.roots.iter().flatten().chain(&links.trees);
+        if read().any(|t| t == real || self.opts.recursive && self.walk_reaches(t, real)) {
             return false;
         }
-        let inner: Vec<PathBuf> = read().filter_map(|t| t.strip_prefix(&target).ok()).map(|rel| link.join(rel)).collect();
+        let inner: Vec<PathBuf> = read().filter_map(|t| t.strip_prefix(real).ok()).map(|rel| path.join(rel)).collect();
         if !inner.is_empty() {
-            skip.extend(inner);
+            links.skip.extend(inner);
             self.skipping.store(true, Ordering::Release);
         }
-        trees.push(target);
         true
     }
 
@@ -424,8 +456,8 @@ impl Shared {
         })
     }
 
-    /// Whether the walk must leave out subfolder `name` of `parent`: a link
-    /// leads to it, and the scan reads it there.
+    /// Whether the walk must leave out subfolder `name` of `parent`: the scan
+    /// reads it by another path.
     fn skipped(&self, parent: &str, name: &str) -> bool {
         self.skipping.load(Ordering::Acquire)
             && self.links.lock().expect("scan links poisoned").skip.contains(&Path::new(parent).join(name))
@@ -635,6 +667,37 @@ mod tests {
         let mut all = rel(&run(dir.path(), Sort::Random, true), dir.path());
         all.sort();
         assert_eq!(all.len(), 6);
+    }
+
+    /// A folder joins the scan after one in it that is being read, or before:
+    /// the drive that holds them was slow to say where one is.
+    #[test]
+    fn a_folder_that_joins_late_lists_nothing_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        let real = fs::canonicalize(dir.path()).unwrap();
+        fn join(sh: &Shared, order: [usize; 2]) {
+            for i in order {
+                queue(sh, root_jobs(sh, [(real_path(&sh.roots[i]), i)]));
+                // Read to the end before the next one joins.
+                while !sh.queue.lock().unwrap().heap.is_empty() || sh.queue.lock().unwrap().busy > 1 {
+                    thread::yield_now();
+                }
+            }
+        }
+        for (first, queue_roots) in [("outer", (|sh| join(sh, [0, 1])) as fn(&Shared)), ("inner", |sh| join(sh, [1, 0]))] {
+            for sort in [Sort::Name, Sort::Random] {
+                let roots = [real.clone(), real.join("sub2")];
+                let mut c = Collection::for_folders(&roots, sort, 7);
+                let (feed, inbox) = channel(Arc::new(|| {}));
+                let _scan = start(&roots, c.dir_ids(), ScanOptions::new(sort, true), feed, queue_roots);
+                inbox.drain_to_end(|m| c.apply(m));
+                let mut found = rel(&c, &real);
+                found.sort();
+                let all = ["a.png", "b.jpg", "sub10/x.jpg", "sub2/deep/w.webp", "sub2/y.gif", "sub2/z.mp4"];
+                assert_eq!(found, all, "{first} first, {sort:?}");
+            }
+        }
     }
 
     #[test]

@@ -511,10 +511,10 @@
       // names a slide by index can see it, so it is handled here, once.
       if (res.status === 409 && viewerOpen) reloadPlaylist();
       // 410: the slideshow left the recent list on the PC (removed there, or
-      // pushed out by newer ones).  Nothing in it can be shown any more.
+      // pushed out by newer ones, or its folders were changed).  Nothing in it can be shown any more.
       if (res.status === 410 && viewerOpen) {
         closeViewer();
-        showBanner('This slideshow was removed from the recent list on the PC.', { sticky: true });
+        showBanner('This slideshow is no longer in the recent list on the PC.', { sticky: true });
       }
       // 403: the PC has a new link.  The list says so.
       if (res.status === 403 && viewerOpen) closeViewer();

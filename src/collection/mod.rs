@@ -298,9 +298,15 @@ impl Store {
     /// By folder, in the order `dirs` puts their paths, then by name in
     /// natural order.
     fn by_path(&self, a: u32, b: u32, dirs: fn(&str, &str) -> Ordering) -> Ordering {
-        let same_dir = self.items[a as usize].dir == self.items[b as usize].dir;
-        let by_dir = if same_dir { Ordering::Equal } else { dirs(&self.dir(a).path, &self.dir(b).path) };
-        by_dir.then_with(|| natural::compare(self.name(a), self.name(b)))
+        if self.items[a as usize].dir == self.items[b as usize].dir {
+            return natural::compare(self.name(a), self.name(b));
+        }
+        self.against(a, &self.dir(b).path, self.name(b), dirs)
+    }
+
+    /// How `id` compares with the file `name` in `dir`, as `by_path` does.
+    fn against(&self, id: u32, dir: &str, name: &str, dirs: fn(&str, &str) -> Ordering) -> Ordering {
+        dirs(&self.dir(id).path, dir).then_with(|| natural::compare(self.name(id), name))
     }
 }
 
@@ -674,6 +680,11 @@ impl Collection {
         self.st.name(id)
     }
 
+    /// The number of the folder it is in.
+    pub fn dir_id(&self, id: u32) -> u32 {
+        self.st.items[id as usize].dir
+    }
+
     pub fn format(&self, id: u32) -> Format {
         Format::from_u8(self.st.items[id as usize].format)
     }
@@ -830,24 +841,36 @@ impl Collection {
         found.and_then(|p| ix.get(p))
     }
 
-    /// The file `path`, or while it is not there (its drive is not
-    /// connected, say) the one after it in the order, wrapping around at the
-    /// end.  None in an order that `path` alone has no place in.
-    pub fn at_or_after(&self, path: &Path, mask: Mask) -> Option<u32> {
+    /// Items matching `mask` in the order, from the one after `id` round to
+    /// where that started, each once.
+    pub fn following(&self, id: u32, mask: Mask, hint: Option<usize>) -> impl Iterator<Item = u32> + '_ {
+        let first = self.neighbour(id, mask, true, hint, true).and_then(|next| self.rank(next, mask));
+        let n = first.map_or(0, |_| self.count(mask));
+        (0..n).filter_map(move |k| self.at_rank((first? + k) % n, mask))
+    }
+
+    /// Where in the order the file `path` is, or would be if it were there
+    /// (its drive is not connected, say): what `from` goes by.  None in an
+    /// order that a path alone has no place in.
+    pub fn place(&self, path: &Path) -> Option<usize> {
         let (dir, name) = (path.parent()?.to_str()?, path.file_name()?.to_str()?);
         let (st, ix) = (&self.st, &self.index);
-        let at = match st.sort {
+        match st.sort {
             Sort::Random => {
                 let hash = path_hash(self.seed, dir, name);
-                ix.partition(|x| st.items[x as usize].hash < hash)
+                Some(ix.partition(|x| st.items[x as usize].hash < hash))
             }
-            Sort::Name => {
-                let by_dir = |x| natural::compare(&st.dir(x).path, dir);
-                ix.partition(|x| by_dir(x).then_with(|| natural::compare(st.name(x), name)) == Ordering::Less)
-            }
-            Sort::Date | Sort::Native => return None,
-        };
-        ix.next_match(at, mask).or_else(|| ix.next_match(0, mask)).and_then(|p| ix.get(p))
+            Sort::Name => Some(ix.partition(|x| st.against(x, dir, name, natural::compare) == Ordering::Less)),
+            Sort::Date | Sort::Native => None,
+        }
+    }
+
+    /// The item at `place`, or the first after it that matches `mask`: once
+    /// everything is found, round again from the start.
+    pub fn from(&self, place: usize, mask: Mask) -> Option<u32> {
+        let ix = &self.index;
+        let again = || if self.done { ix.next_match(0, mask) } else { None };
+        ix.next_match(place, mask).or_else(again).and_then(|p| ix.get(p))
     }
 
     /// Take an item out of the order (its file was deleted).  Returns false
@@ -1141,21 +1164,24 @@ mod tests {
         let of = |sort, files: &[&str]| {
             let mut c = Collection::for_folders(&["/r".into()], sort, 1);
             c.apply(batch(0, "/r", &[0], files, vec![]));
+            assert_eq!(c.from(files.len(), 0xff), None, "more may come");
+            c.apply(Msg::Done);
             c
         };
         for sort in [Sort::Name, Sort::Random] {
             let whole = names(&of(sort, &all));
             for (i, gone) in whole.iter().enumerate() {
-                let at = |c: &Collection| c.at_or_after(&Path::new("/r").join(gone), 0xff).map(|id| c.name(id).to_owned());
+                let at =
+                    |c: &Collection| c.place(&Path::new("/r").join(gone)).and_then(|at| c.from(at, 0xff)).map(|id| c.name(id).to_owned());
                 assert_eq!(at(&of(sort, &all)).as_ref(), Some(gone), "{sort:?}");
                 let rest: Vec<&str> = all.into_iter().filter(|n| n != gone).collect();
                 assert_eq!(at(&of(sort, &rest)).as_ref(), Some(&whole[(i + 1) % all.len()]), "{sort:?}");
             }
         }
         for sort in [Sort::Date, Sort::Native] {
-            assert_eq!(of(sort, &all).at_or_after(Path::new("/r/b.jpg"), 0xff), None, "{sort:?}");
+            assert_eq!(of(sort, &all).place(Path::new("/r/b.jpg")), None, "{sort:?}");
         }
-        assert_eq!(of(Sort::Name, &[]).at_or_after(Path::new("/r/b.jpg"), 0xff), None);
+        assert_eq!(of(Sort::Name, &[]).from(0, 0xff), None);
     }
 
     #[test]

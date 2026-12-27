@@ -9,6 +9,7 @@ use crate::update::{self, Version};
 
 use super::Cmd;
 use super::chrome::{BAR_HEIGHT, Icon, WinState, double_clicked, icon_atom, icon_button, icon_button_enabled, paint_icon};
+use super::panel::RED;
 use super::phone;
 use super::updates::{Ask, Status};
 
@@ -301,7 +302,7 @@ fn show_error(ctx: &egui::Context, rect: egui::Rect, width: f32, e: &str) {
                 .inner_margin(egui::Margin::symmetric(14, 8))
                 .show(ui, |ui| {
                     ui.set_max_width(width);
-                    ui.label(RichText::new(e).color(Color32::from_rgb(240, 120, 110)));
+                    ui.label(RichText::new(e).color(RED));
                 });
         });
 }

@@ -22,7 +22,7 @@
 //!   reading (a paused video, a phone that left the network) or a decoder
 //!   that panics holds up only that request.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
@@ -40,7 +40,7 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use xxhash_rust::xxh3::Xxh3Default;
 
 use crate::app::ops;
-use crate::collection::{Collection, Missing, Sort};
+use crate::collection::{Collection, Sort};
 use crate::drives;
 use crate::media::anim;
 use crate::media::format::Format;
@@ -232,6 +232,12 @@ impl PhoneView {
         (w.off, w.play) = (false, play);
     }
 
+    /// The window took the slideshow of the folders `before` off the recent
+    /// list for one of the folders `now` (see `State::change_folders`).
+    pub fn folders_changed(&self, before: &Roots, now: &Roots) {
+        lock(&self.shared.window).changed(before, now);
+    }
+
     pub fn turn_off(&self) {
         lock(&self.shared.window).off = true;
         log::info!("phone view off");
@@ -335,6 +341,9 @@ struct Window {
     off: bool,
     /// What a link with `play` opens: the slideshow that was on screen.
     play: Option<(Roots, Sort)>,
+    /// Slideshows whose folders the window changed, as `Roots::key` tells
+    /// them, and what each is now: pages that play one go on with that.
+    changed: Vec<(String, Roots)>,
     /// When a phone last opened a link, or began to play what one opens.
     came: Option<Instant>,
     /// Who asked for something.
@@ -380,6 +389,19 @@ impl Window {
         }
     }
 
+    /// The slideshow of the folders `before` has the folders `now` instead.
+    fn changed(&mut self, before: &Roots, now: &Roots) {
+        self.changed.push((before.key(), now.clone()));
+        if let Some((play, _)) = self.play.as_mut().filter(|(play, _)| play.same(before)) {
+            *play = now.clone();
+        }
+    }
+
+    /// The `Roots::key` that the slideshow once of `key` has now.
+    fn now(&self, key: String) -> String {
+        self.changed.iter().fold(key, |key, (before, now)| if key == *before { now.key() } else { key })
+    }
+
     /// Whether `s` is what a link opens.
     fn opens(&self, s: &Option<Session>) -> bool {
         self.play.as_ref().zip(s.as_ref()).is_some_and(|((source, sort), s)| s.same_as(source, *sort))
@@ -400,7 +422,15 @@ fn device_name(agent: &str) -> &'static str {
     names.iter().find(|(mark, _)| agent.contains(mark)).map_or("Device", |(_, name)| name)
 }
 
-type Slot = Arc<Mutex<Option<Playlist>>>;
+type Slot = Arc<PlaylistSlot>;
+
+#[derive(Default)]
+struct PlaylistSlot {
+    playlist: Mutex<Option<Playlist>>,
+    /// Held by an open that looks whether missing folders are back: others
+    /// wait for what it finds.
+    looking: Mutex<()>,
+}
 
 /// A file the web view moved to the trash.
 struct Deleted {
@@ -672,24 +702,27 @@ fn encode_id(source: &Roots) -> String {
     URL_SAFE_NO_PAD.encode(source.to_text())
 }
 
-fn decode_id(id: &str) -> Result<Roots, ApiError> {
+/// The `Roots::key` an id names.
+fn decode_id(id: &str) -> Result<String, ApiError> {
     URL_SAFE_NO_PAD
         .decode(id.trim_end_matches('='))
         .ok()
         .and_then(|b| String::from_utf8(b).ok())
-        .map(|text| Roots::from_text(&text))
+        .map(|text| Roots::key_of_text(&text))
         .ok_or_else(|| api(400, "invalid slideshow id"))
 }
 
-/// The session a request names by `id` and `sort`, and the settings.  A
-/// session no longer listed is 410 Gone, which the page tells apart from a
-/// missing file.
+/// The session a request names by `id` and `sort`, and the settings: its
+/// most recent one without a `sort`.  A session no longer listed is 410
+/// Gone, which the page tells apart from a missing file.
 fn session(shared: &Shared, args: &Args) -> Result<(Session, Settings), ApiError> {
     let id = args.str("id").filter(|s| !s.is_empty()).ok_or_else(|| api(400, "missing \"id\""))?;
-    let source = decode_id(id)?;
+    let key = decode_id(id)?;
+    let sort = args.str("sort").and_then(Sort::parse);
     let state = shared.store.load();
-    let s = state.find_any(&source, args.str("sort").and_then(Sort::parse)).cloned();
-    Ok((s.ok_or_else(|| api(410, "this slideshow is no longer in the recent list"))?, state.settings))
+    let find = |key: &str| state.recents.iter().find(|s| sort.is_none_or(|sort| s.sort == sort) && s.source.key() == key);
+    let s = find(&key).or_else(|| find(&lock(&shared.window).now(key)));
+    Ok((s.cloned().ok_or_else(|| api(410, "this slideshow is no longer in the recent list"))?, state.settings))
 }
 
 /// What makes two sessions play the same slides in the same order.
@@ -890,21 +923,21 @@ impl Playlist {
     fn resume(&self, s: &Session) -> usize {
         let hint = s.last_index.unwrap_or(0).min(self.total().saturating_sub(1));
         let Some(want) = &s.last_path else { return hint };
-        let after = || self.coll.at_or_after(want, self.mask).and_then(|id| self.coll.rank(id, self.mask)).unwrap_or(hint);
-        if !want.is_file() {
-            return after();
-        }
+        let rank = |id| self.coll.rank(id, self.mask);
         let is_want = self.is(want);
-        // Usually the saved position still holds the file, or the file is
-        // the one registered when the playlist was built; searching every
-        // position is the rare fallback.
+        // Usually the saved position still holds the file.
         if self.coll.at_rank(hint, self.mask).is_some_and(&is_want) {
             return hint;
         }
-        if let Some(k) = self.start.filter(|&id| is_want(id)).and_then(|id| self.coll.rank(id, self.mask)) {
+        if let Some(place) = self.coll.place(want) {
+            return self.coll.from(place, self.mask).and_then(rank).unwrap_or(hint);
+        }
+        // Or the file is the one registered when the playlist was built;
+        // searching every position is the rare fallback.
+        if let Some(k) = self.start.filter(|&id| is_want(id)).and_then(rank) {
             return k;
         }
-        self.search(is_want).map_or_else(after, |(k, _)| k)
+        if want.is_file() { self.search(is_want).map_or(hint, |(k, _)| k) } else { hint }
     }
 
     /// Whether a file is `want`, as this system compares paths.  The name
@@ -971,6 +1004,14 @@ fn build(s: &Session, settings: &Settings) -> Result<Playlist, ApiError> {
     })
 }
 
+/// A new playlist for `adopt`, and its `listing`, worked out here like the
+/// scan: outside any lock.
+fn rebuild(s: &Session, settings: &Settings) -> Result<(Playlist, u64), ApiError> {
+    let p = build(s, settings)?;
+    let listing = p.listing();
+    Ok((p, listing))
+}
+
 /// Run `f` on the session's playlist, built first if need be.  One whose
 /// source may have changed, as `refresh` asks, is rescanned in the
 /// background: a big folder takes a while, and until the new playlist is
@@ -999,27 +1040,18 @@ fn with_playlist<T>(
         }
         slot
     };
-    let back = refresh == Refresh::Open && any_back(&slot);
+    if refresh == Refresh::Open {
+        play_what_is_back(&slot, s, settings);
+    }
     let mut p = lock_slot(&slot);
     match p.as_mut() {
         None => *p = Some(build(s, settings)?),
-        // This open plays it already, however long that takes to scan.
-        Some(old) if back => {
-            let since = old.since();
-            let fresh = build(s, settings)?;
-            let listing = fresh.listing();
-            adopt(&mut p, Ok((fresh, listing)), since);
-        }
         Some(old) if !old.rebuilding && old.stale(refresh, listed) => {
             old.rebuilding = true;
             let since = old.since();
             let (slot, s, settings) = (slot.clone(), s.clone(), settings.clone());
             std::thread::spawn(move || {
-                // Fingerprinted here, outside the lock, like the scan.
-                let fresh = build(&s, &settings).map(|p| {
-                    let listing = p.listing();
-                    (p, listing)
-                });
+                let fresh = rebuild(&s, &settings);
                 adopt(&mut lock_slot(&slot), fresh, since);
             });
         }
@@ -1028,16 +1060,25 @@ fn with_playlist<T>(
     f(p.as_mut().expect("built above"))
 }
 
-/// Whether a folder the playlist was made without can be read now: its
-/// drive is connected again.  The drives are asked with the slot unlocked,
-/// so a slow one holds up only this request.
-fn any_back(slot: &Slot) -> bool {
-    let missing = lock_slot(slot).as_ref().map(|p| p.coll.stats.missing.clone()).unwrap_or_default();
-    let ask = |m: &Missing| {
-        let path = m.path.clone();
-        move || std::fs::read_dir(path).is_ok()
-    };
-    drives::answers(missing.iter().map(ask), Instant::now() + drives::ANSWER).any(|(_, there)| there)
+/// If the playlist was made without a folder that can be read now (its
+/// drive is connected again), make it anew: this open plays that already,
+/// however long it takes to scan.  Requests of pages that play the old one
+/// are served meanwhile.
+fn play_what_is_back(slot: &Slot, s: &Session, settings: &Settings) {
+    let missing = || lock_slot(slot).as_ref().map(|p| p.coll.stats.missing.clone()).unwrap_or_default();
+    if missing().is_empty() {
+        return;
+    }
+    let _turn = lock(&slot.looking);
+    let asks = missing().into_iter().map(|m| move || std::fs::read_dir(m.path).is_ok());
+    if !drives::ask(asks).by(Instant::now() + drives::ANSWER).any(|(_, there)| there) {
+        return;
+    }
+    let since = lock_slot(slot).as_ref().map(Playlist::since);
+    if let Some(since) = since {
+        let fresh = rebuild(s, settings);
+        adopt(&mut lock_slot(slot), fresh, since);
+    }
 }
 
 /// Put a rescan's playlist (and its `listing`) in the slot, in place of the
@@ -1085,8 +1126,8 @@ fn adopt(slot: &mut Option<Playlist>, fresh: Result<(Playlist, u64), ApiError>, 
 /// A playlist's slot, locked.  A request that panicked while holding it may
 /// have left the playlist half changed, so it is dropped and built again.
 fn lock_slot(slot: &Slot) -> MutexGuard<'_, Option<Playlist>> {
-    slot.lock().unwrap_or_else(|poisoned| {
-        slot.clear_poison();
+    slot.playlist.lock().unwrap_or_else(|poisoned| {
+        slot.playlist.clear_poison();
         let mut p = poisoned.into_inner();
         *p = None;
         p
@@ -1102,14 +1143,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn recents(shared: &Shared) -> Result<Reply, ApiError> {
     let play = lock(&shared.window).play.clone();
-    let items: Vec<Value> = shared
-        .store
-        .load()
-        .recents
+    let recents = shared.store.load().recents;
+    // A drive that does not answer may have its folders: opening one tells.
+    let folders: HashSet<&PathBuf> = recents.iter().flat_map(|s| s.source.iter()).collect();
+    let asks = folders.into_iter().cloned().map(|path| move || (!path.exists()).then_some(path));
+    let gone: HashSet<PathBuf> = drives::ask(asks).by(Instant::now() + drives::ANSWER).filter_map(|(_, gone)| gone).collect();
+    let items: Vec<Value> = recents
         .iter()
         .map(|s| {
             let paths: Vec<String> = s.source.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-            let there: Vec<bool> = s.source.iter().map(|p| p.exists()).collect();
+            let there: Vec<bool> = s.source.iter().map(|p| !gone.contains(p)).collect();
             let exists = there.contains(&true);
             let mut details = paths.clone();
             if !exists {
@@ -1770,9 +1813,11 @@ fn look_for_returns(shared: &Shared, s: &Session, settings: &Settings) -> Result
 
 /// Whether another program deleted or moved `path` out of the session's
 /// folder that held it, which is still there: one whose drive was
-/// unplugged, or whose share is down, has not lost its files.
+/// unplugged, or whose share is down, has not lost its files.  Of folders in
+/// each other, any may be a drive of its own.
 fn left_folder(s: &Session, path: &Path) -> bool {
-    ops::gone(path) && s.source.holding(path, true).any(|root| root.is_dir())
+    let mut holding = s.source.holding(path, true).peekable();
+    holding.peek().is_some() && ops::gone(path) && holding.all(|root| root.is_dir())
 }
 
 // --- HTTP helpers ----------------------------------------------------------------
@@ -2099,7 +2144,7 @@ mod tests {
         assert!(valid_token("a-Z_0.~"));
         assert!(!valid_token("a b"));
         let p = Path::new("/photos/été 2024");
-        assert_eq!(decode_id(&encode_id(&p.into())).ok(), Some(p.into()));
+        assert_eq!(decode_id(&encode_id(&p.into())).ok(), Some(Roots::from(p).key()));
         assert!(decode_id("%%%").is_err());
         let q = Args::from_query("id=a%20b+c&i=7");
         assert_eq!(q.str("id"), Some("a b c"));
@@ -2666,6 +2711,31 @@ mod tests {
         assert_eq!((&saved["version"], &saved["total"]), (&before["version"], &json!(2)));
     }
 
+    /// An id is only compared, however much it holds.
+    #[test]
+    fn an_id_of_very_many_folders_is_turned_down_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, _) = serving(dir.path(), &["a.jpg"]);
+        let many: Vec<String> = (0..150_000).map(|n| n.to_string()).collect();
+        let start = Instant::now();
+        assert_eq!(call(info, &shared, json!({ "id": URL_SAFE_NO_PAD.encode(many.join("\0")), "sort": "name" })).0, 410);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    }
+
+    /// A folder in another may be a drive of its own: unplugged, it takes
+    /// its files along, though the other is still there.
+    #[test]
+    fn files_of_an_unplugged_folder_in_another_are_not_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let usb = dir.path().join("usb");
+        std::fs::create_dir(&usb).unwrap();
+        let s = Session::new(Roots::from(dir.path()).with([usb.clone()]), SourceKind::Folder, Sort::Name, 5.0, true);
+        assert!(left_folder(&s, &usb.join("a.jpg")) && left_folder(&s, &dir.path().join("b.jpg")));
+        std::fs::remove_dir(&usb).unwrap();
+        assert!(!left_folder(&s, &usb.join("a.jpg")) && left_folder(&s, &dir.path().join("b.jpg")));
+        assert!(!left_folder(&s, Path::new("/elsewhere/c.jpg")));
+    }
+
     #[test]
     fn several_folders_play_as_one_slideshow() {
         let dir = tempfile::tempdir().unwrap();
@@ -2697,6 +2767,18 @@ mod tests {
         std::fs::rename(dir.path().join("away"), &camera).unwrap();
         let (_, open) = call(info, &shared, args(0));
         assert_eq!((&open["total"], &open["note"]), (&json!(3), &Value::Null));
+        // Its folders changed in the window: the page plays on with those.
+        let phone = Roots::from(photos.clone()).with([dir.path().join("phone")]);
+        lock(&shared.window).play = Some((both.clone(), Sort::Name));
+        shared.store.edit(|st| st.change_folders(&both, Session::new(phone.clone(), SourceKind::Folder, Sort::Name, 5.0, false)));
+        assert_eq!(call(save, &shared, args(0)).0, 410);
+        lock(&shared.window).changed(&both, &phone);
+        let (status, saved) = call(save, &shared, args(0));
+        assert!(status == 200 && saved["version"] != open["version"]);
+        assert_eq!((&row()["id"], &row()["play"]), (&json!(encode_id(&phone)), &json!(true)));
+        lock(&shared.window).changed(&phone, &both);
+        shared.store.edit(|st| st.change_folders(&phone, Session::new(both.clone(), SourceKind::Folder, Sort::Name, 5.0, false)));
+        assert_eq!(call(info, &shared, args(0)).1["id"], json!(encode_id(&both)));
         // Without any, it does not open, and its row says so.
         for folder in [&camera, &photos] {
             std::fs::rename(folder, folder.with_extension("away")).unwrap();
